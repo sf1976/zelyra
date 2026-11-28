@@ -310,6 +310,375 @@ fn schema_plan_preflights_json(plan: &zelyra_database::SchemaPlan) -> Vec<Value>
         .collect()
 }
 
+const ZERO_DOWNTIME_BATCH_SIZE: usize = 500;
+
+fn zero_downtime_plan_json(
+    desired: &Schema,
+    current: &Schema,
+    plan: &zelyra_database::SchemaPlan,
+) -> Value {
+    let backend = desired.backend();
+    let mut current = current.clone();
+    if current.database.is_none() {
+        current.database = desired.database.clone();
+    }
+    let mut expand = Vec::new();
+    let mut backfill = Vec::new();
+    let mut contract = Vec::new();
+    let mut unsupported = Vec::new();
+    let current_tables = current
+        .tables
+        .iter()
+        .map(|table| (table.name.as_str(), table))
+        .collect::<HashMap<_, _>>();
+    let mut handled_changes = HashSet::new();
+
+    if !matches!(backend, Backend::MariaDb | Backend::Postgres)
+        || !matches!(schema_backend_name(desired), "mariadb" | "postgres")
+    {
+        unsupported.push(json!({
+            "reason": "zero-downtime phases are supported only for MariaDB and PostgreSQL",
+            "backend": schema_backend_name(desired),
+        }));
+    } else {
+        for desired_table in &desired.tables {
+            if !is_safe_migration_identifier(&desired_table.name) {
+                unsupported.push(json!({
+                    "reason": "table name is outside the supported identifier subset",
+                    "table": desired_table.name,
+                }));
+                continue;
+            }
+            let Some(current_table) = current_tables.get(desired_table.name.as_str()) else {
+                let description = format!("create table {}", desired_table.name);
+                if let Some((index, change)) = plan
+                    .changes
+                    .iter()
+                    .enumerate()
+                    .find(|(_, change)| change.description == description)
+                {
+                    handled_changes.insert(index);
+                    expand.push(json!({
+                        "kind": "create_table",
+                        "table": desired_table.name,
+                        "sql": change.sql,
+                        "compatibility": "new table is not used until the compatible application is deployed",
+                    }));
+                }
+                continue;
+            };
+            let current_columns = current_table
+                .columns
+                .iter()
+                .map(|column| (column.name.as_str(), column))
+                .collect::<HashMap<_, _>>();
+            for desired_column in &desired_table.columns {
+                if current_columns.contains_key(desired_column.name.as_str()) {
+                    continue;
+                }
+                let description = if !desired_column.nullable && desired_column.default.is_none() {
+                    format!(
+                        "add required column {}.{} without a default; review existing rows",
+                        desired_table.name, desired_column.name
+                    )
+                } else {
+                    format!("add column {}.{}", desired_table.name, desired_column.name)
+                };
+                if let Some((index, _)) = plan
+                    .changes
+                    .iter()
+                    .enumerate()
+                    .find(|(_, change)| change.description == description)
+                {
+                    handled_changes.insert(index);
+                }
+                if !is_safe_migration_identifier(&desired_column.name) {
+                    unsupported.push(json!({
+                        "reason": "column name is outside the supported identifier subset",
+                        "table": desired_table.name,
+                        "column": desired_column.name,
+                    }));
+                    continue;
+                }
+                if desired_column.primary_key || desired_column.auto || desired_column.unique {
+                    unsupported.push(json!({
+                        "reason": "adding key, auto-increment, or unique constraints requires a separate reviewed online index strategy",
+                        "table": desired_table.name,
+                        "column": desired_column.name,
+                    }));
+                    continue;
+                }
+                if !is_safe_migration_sql_type(&desired_column.sql_type) {
+                    unsupported.push(json!({
+                        "reason": "column type is outside the supported SQL type subset",
+                        "table": desired_table.name,
+                        "column": desired_column.name,
+                    }));
+                    continue;
+                }
+                let table = migration_identifier(&desired_table.name, backend);
+                let column = migration_identifier(&desired_column.name, backend);
+                let expand_sql = format!(
+                    "ALTER TABLE {table} ADD COLUMN {column} {} NULL;",
+                    desired_column.sql_type
+                );
+                if desired_column.nullable {
+                    expand.push(json!({
+                        "kind": "add_nullable_column",
+                        "table": desired_table.name,
+                        "column": desired_column.name,
+                        "sql": expand_sql,
+                        "compatibility": "old and new application versions may coexist",
+                    }));
+                    continue;
+                }
+                let Some(default) = desired_column.default.as_deref() else {
+                    unsupported.push(json!({
+                        "reason": "a required added column needs a literal default for a bounded automatic backfill",
+                        "table": desired_table.name,
+                        "column": desired_column.name,
+                    }));
+                    continue;
+                };
+                if !is_safe_backfill_literal(default) {
+                    unsupported.push(json!({
+                        "reason": "the default is not a supported deterministic SQL literal",
+                        "table": desired_table.name,
+                        "column": desired_column.name,
+                    }));
+                    continue;
+                }
+                expand.push(json!({
+                    "kind": "add_nullable_column",
+                    "table": desired_table.name,
+                    "column": desired_column.name,
+                    "sql": expand_sql,
+                    "compatibility": "old and new application versions may coexist while the column remains nullable",
+                }));
+                let primary_keys = current_table
+                    .columns
+                    .iter()
+                    .filter(|column| column.primary_key)
+                    .collect::<Vec<_>>();
+                if primary_keys.len() != 1 || !is_safe_migration_identifier(&primary_keys[0].name) {
+                    unsupported.push(json!({
+                        "reason": "bounded resumable backfill requires exactly one supported primary-key column",
+                        "table": desired_table.name,
+                        "column": desired_column.name,
+                    }));
+                    continue;
+                }
+                let key = migration_identifier(&primary_keys[0].name, backend);
+                let progress_key = format!("{}.{}", desired_table.name, primary_keys[0].name);
+                let batch_sql = match backend {
+                    Backend::MariaDb => format!(
+                        "UPDATE {table} SET {column} = {default} WHERE {column} IS NULL ORDER BY {key} LIMIT {ZERO_DOWNTIME_BATCH_SIZE};"
+                    ),
+                    Backend::Postgres => format!(
+                        "WITH batch AS (SELECT {key} FROM {table} WHERE {column} IS NULL ORDER BY {key} LIMIT {ZERO_DOWNTIME_BATCH_SIZE} FOR UPDATE SKIP LOCKED) UPDATE {table} AS target SET {column} = {default} FROM batch WHERE target.{key} = batch.{key};"
+                    ),
+                    Backend::Sqlite => unreachable!("SQLite was rejected above"),
+                };
+                backfill.push(json!({
+                    "kind": "fill_nulls_in_bounded_batches",
+                    "table": desired_table.name,
+                    "column": desired_column.name,
+                    "progress_key": progress_key,
+                    "batch_size": ZERO_DOWNTIME_BATCH_SIZE,
+                    "idempotent": true,
+                    "repeat_until_rows_affected_is_zero": true,
+                    "sql": batch_sql,
+                    "value_source": "declared literal default",
+                    "risk_estimate": "unknown; row counts and lock duration were not measured",
+                }));
+                let contract_sql = match backend {
+                    Backend::MariaDb => format!(
+                        "ALTER TABLE {table} MODIFY COLUMN {column} {} NOT NULL DEFAULT {default};",
+                        desired_column.sql_type
+                    ),
+                    Backend::Postgres => format!(
+                        "ALTER TABLE {table} ALTER COLUMN {column} SET DEFAULT {default}; ALTER TABLE {table} ALTER COLUMN {column} SET NOT NULL;"
+                    ),
+                    Backend::Sqlite => unreachable!("SQLite was rejected above"),
+                };
+                contract.push(json!({
+                    "kind": "require_column_and_set_default",
+                    "table": desired_table.name,
+                    "column": desired_column.name,
+                    "precondition": "a live database check confirms no NULL values remain",
+                    "sql": contract_sql,
+                    "compatibility": "operator must confirm deployed writers do not explicitly insert NULL",
+                    "rollback_boundary": "restoring the prior schema can discard values written after contraction; require a verified backup",
+                }));
+            }
+        }
+    }
+
+    for (index, change) in plan.changes.iter().enumerate() {
+        if !handled_changes.contains(&index) {
+            unsupported.push(json!({
+                "reason": "change has no reviewed online migration strategy",
+                "description": change.description,
+                "risk": match change.risk {
+                    Risk::Safe => "safe",
+                    Risk::RequiresApproval => "requires_approval",
+                    Risk::Destructive => "destructive",
+                    Risk::Unsupported => "unsupported",
+                },
+            }));
+        }
+    }
+
+    let identity = json!({
+        "format": "zelyra.zero-downtime-plan/v1",
+        "backend": schema_backend_name(desired),
+        "from_schema_sha256": schema_fingerprint(&current),
+        "to_schema_sha256": schema_fingerprint(desired),
+        "batch_size": ZERO_DOWNTIME_BATCH_SIZE,
+        "phases": [
+            {"name": "expand", "actions": expand},
+            {"name": "backfill", "actions": backfill},
+            {"name": "contract", "actions": contract},
+        ],
+        "unsupported": unsupported,
+        "execution": "planning_only",
+        "application_compatibility": {
+            "status": "requires_operator_review",
+            "versions_checked": false,
+            "incompatible_application_versions": null,
+            "contract_requires_explicit_operator_confirmation": true,
+        },
+        "assumptions": [
+            "DDL lock duration depends on database version, table shape, and server load and was not measured",
+            "application-version compatibility must be checked by the operator before contract",
+            "backfill values come only from deterministic literal defaults in the source schema",
+        ],
+    });
+    let id = format!(
+        "sha256:{:x}",
+        Sha256::digest(serde_json::to_vec(&identity).expect("zero-downtime plan is serializable"))
+    );
+    let mut output = identity;
+    output
+        .as_object_mut()
+        .expect("zero-downtime plan JSON is an object")
+        .insert("plan_id".into(), json!(id));
+    output
+}
+
+fn is_safe_migration_identifier(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        && value.len() <= 63
+}
+
+fn migration_identifier(value: &str, backend: Backend) -> String {
+    match backend {
+        Backend::Postgres => format!("\"{value}\""),
+        Backend::MariaDb => format!("`{value}`"),
+        Backend::Sqlite => format!("\"{value}\""),
+    }
+}
+
+fn is_safe_migration_sql_type(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'(' | b')' | b',' | b' ')
+        })
+        && !value.contains("--")
+}
+
+fn is_safe_backfill_literal(value: &str) -> bool {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false") {
+        return true;
+    }
+    let numeric = value.strip_prefix(['+', '-']).unwrap_or(value);
+    if !numeric.is_empty()
+        && numeric
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        && numeric.bytes().filter(|byte| *byte == b'.').count() <= 1
+        && numeric.bytes().any(|byte| byte.is_ascii_digit())
+    {
+        return true;
+    }
+    if value.len() < 2 || !value.starts_with('\'') || !value.ends_with('\'') {
+        return false;
+    }
+    let interior = &value[1..value.len() - 1];
+    let bytes = interior.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\'' {
+            if bytes.get(index + 1) != Some(&b'\'') {
+                return false;
+            }
+            index += 2;
+        } else if bytes[index].is_ascii_control() || bytes[index] == b'\\' {
+            return false;
+        } else {
+            index += 1;
+        }
+    }
+    true
+}
+
+fn print_zero_downtime_plan(plan: &Value) {
+    println!(
+        "Zero-downtime plan {} ({})",
+        plan["plan_id"].as_str().unwrap_or("unavailable"),
+        plan["backend"].as_str().unwrap_or("unknown backend")
+    );
+    for phase in plan["phases"].as_array().into_iter().flatten() {
+        println!("\n[{}]", phase["name"].as_str().unwrap_or("unknown"));
+        let actions = phase["actions"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if actions.is_empty() {
+            println!("  No actions.");
+        }
+        for action in actions {
+            println!(
+                "  {} {}{}",
+                action["kind"].as_str().unwrap_or("action"),
+                action["table"].as_str().unwrap_or(""),
+                action["column"]
+                    .as_str()
+                    .map(|column| format!(".{column}"))
+                    .unwrap_or_default()
+            );
+            if let Some(sql) = action["sql"].as_str() {
+                println!("    {sql}");
+            }
+            if let Some(compatibility) = action["compatibility"].as_str() {
+                println!("    Compatibility: {compatibility}");
+            }
+        }
+    }
+    let unsupported = plan["unsupported"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if !unsupported.is_empty() {
+        println!("\n[UNSUPPORTED]");
+        for item in unsupported {
+            println!(
+                "  {}: {}",
+                item["description"]
+                    .as_str()
+                    .or_else(|| item["table"].as_str())
+                    .unwrap_or("schema change"),
+                item["reason"].as_str().unwrap_or("unsupported change")
+            );
+        }
+    }
+    println!("\nExecution: planning only; no database changes were made.");
+    println!("Risk estimate: unknown; database lock duration and row counts were not measured.");
+}
+
 fn schema_plan_identifier(
     backend: &str,
     current_fingerprint: &str,
@@ -1122,15 +1491,23 @@ pub(super) fn database_command(mut args: impl Iterator<Item = String>) -> ExitCo
             }
         }
         "plan" => {
-            let json_format = match remaining_args.as_slice() {
-                [] => false,
-                [format] if format == "--format=text" => false,
-                [format] if format == "--format=json" => true,
-                _ => {
-                    database_usage();
-                    return ExitCode::from(2);
+            let mut zero_downtime = false;
+            let mut json_format = false;
+            let mut format_seen = false;
+            for argument in &remaining_args {
+                match argument.as_str() {
+                    "--zero-downtime" if !zero_downtime => zero_downtime = true,
+                    "--format=text" if !format_seen => format_seen = true,
+                    "--format=json" if !format_seen => {
+                        format_seen = true;
+                        json_format = true;
+                    }
+                    _ => {
+                        database_usage();
+                        return ExitCode::from(2);
+                    }
                 }
-            };
+            }
             let current = match database_url_from_schema(&schema) {
                 Some(url) => match inspect_for_backend(schema.backend(), &url) {
                     Ok(current) => current,
@@ -1148,7 +1525,18 @@ pub(super) fn database_command(mut args: impl Iterator<Item = String>) -> ExitCo
                 }
             };
             let plan = diff(&schema, &current);
-            if json_format {
+            if zero_downtime {
+                let plan = zero_downtime_plan_json(&schema, &current, &plan);
+                if json_format {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&plan)
+                            .expect("zero-downtime plan JSON is serializable")
+                    );
+                } else {
+                    print_zero_downtime_plan(&plan);
+                }
+            } else if json_format {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&schema_plan_json(&schema, &current, &plan))
@@ -2363,6 +2751,146 @@ pub(super) fn inspect_for_backend(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn migration_schema(columns: Vec<zelyra_database::Column>) -> Schema {
+        Schema {
+            database: Some(zelyra_database::DatabaseConfig {
+                name: "main".into(),
+                engine: "mariadb".into(),
+                database: Some("zelyra_test".into()),
+            }),
+            tables: vec![zelyra_database::Table {
+                name: "customers".into(),
+                tenant_scope_column: None,
+                columns,
+                foreign_keys: Vec::new(),
+                indexes: Vec::new(),
+                uniques: Vec::new(),
+            }],
+        }
+    }
+
+    fn migration_id_column() -> zelyra_database::Column {
+        zelyra_database::Column {
+            name: "id".into(),
+            sql_type: "BIGINT".into(),
+            nullable: false,
+            primary_key: true,
+            auto: true,
+            unique: false,
+            default: None,
+        }
+    }
+
+    #[test]
+    fn zero_downtime_plan_is_stable_and_splits_literal_backfill_into_three_phases() {
+        let current = migration_schema(vec![migration_id_column()]);
+        let desired = migration_schema(vec![
+            migration_id_column(),
+            zelyra_database::Column {
+                name: "status".into(),
+                sql_type: "VARCHAR(60)".into(),
+                nullable: false,
+                primary_key: false,
+                auto: false,
+                unique: false,
+                default: Some("'active'".into()),
+            },
+        ]);
+        let schema_diff = diff(&desired, &current);
+        let first = zero_downtime_plan_json(&desired, &current, &schema_diff);
+        let second = zero_downtime_plan_json(&desired, &current, &schema_diff);
+
+        assert_eq!(first, second);
+        assert_eq!(first["format"], "zelyra.zero-downtime-plan/v1");
+        assert_eq!(first["execution"], "planning_only");
+        assert!(first["unsupported"].as_array().unwrap().is_empty());
+        assert_eq!(first["phases"][0]["name"], "expand");
+        assert!(first["phases"][0]["actions"][0]["sql"]
+            .as_str()
+            .unwrap()
+            .contains("ADD COLUMN `status` VARCHAR(60) NULL"));
+        assert_eq!(first["phases"][1]["name"], "backfill");
+        assert_eq!(
+            first["phases"][1]["actions"][0]["batch_size"],
+            ZERO_DOWNTIME_BATCH_SIZE
+        );
+        assert_eq!(first["phases"][1]["actions"][0]["idempotent"], true);
+        assert!(first["phases"][1]["actions"][0]["sql"]
+            .as_str()
+            .unwrap()
+            .contains("ORDER BY `id` LIMIT 500"));
+        assert_eq!(first["phases"][2]["name"], "contract");
+        assert!(first["plan_id"].as_str().unwrap().starts_with("sha256:"));
+
+        let mut postgres_current = current.clone();
+        postgres_current.database.as_mut().unwrap().engine = "postgres".into();
+        let mut postgres_desired = desired.clone();
+        postgres_desired.database.as_mut().unwrap().engine = "postgres".into();
+        let postgres_diff = diff(&postgres_desired, &postgres_current);
+        let postgres_plan =
+            zero_downtime_plan_json(&postgres_desired, &postgres_current, &postgres_diff);
+        assert!(postgres_plan["unsupported"].as_array().unwrap().is_empty());
+        assert!(postgres_plan["phases"][1]["actions"][0]["sql"]
+            .as_str()
+            .unwrap()
+            .contains("FOR UPDATE SKIP LOCKED"));
+        assert_eq!(
+            postgres_plan["application_compatibility"]["versions_checked"],
+            false
+        );
+    }
+
+    #[test]
+    fn zero_downtime_plan_fails_closed_for_expression_defaults_and_unsupported_backends() {
+        let current = migration_schema(vec![migration_id_column()]);
+        let expression_default = migration_schema(vec![
+            migration_id_column(),
+            zelyra_database::Column {
+                name: "created_at".into(),
+                sql_type: "DATETIME(6)".into(),
+                nullable: false,
+                primary_key: false,
+                auto: false,
+                unique: false,
+                default: Some("CURRENT_TIMESTAMP(6)".into()),
+            },
+        ]);
+        let expression_plan = zero_downtime_plan_json(
+            &expression_default,
+            &current,
+            &diff(&expression_default, &current),
+        );
+        assert_eq!(
+            expression_plan["phases"][1]["actions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert!(
+            expression_plan["unsupported"].as_array().unwrap()[0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("deterministic SQL literal")
+        );
+
+        let mut sqlite = current.clone();
+        sqlite.database.as_mut().unwrap().engine = "sqlite".into();
+        let sqlite_plan = zero_downtime_plan_json(&sqlite, &sqlite, &diff(&sqlite, &sqlite));
+        assert!(sqlite_plan["unsupported"].as_array().unwrap()[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("only for MariaDB and PostgreSQL"));
+
+        let mut mysql = current.clone();
+        mysql.database.as_mut().unwrap().engine = "mysql".into();
+        let mysql_plan = zero_downtime_plan_json(&mysql, &mysql, &diff(&mysql, &mysql));
+        assert!(mysql_plan["unsupported"].as_array().unwrap()[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("only for MariaDB and PostgreSQL"));
+    }
 
     #[test]
     fn accepts_one_statement_with_trailing_semicolon_and_quoted_semicolons() {

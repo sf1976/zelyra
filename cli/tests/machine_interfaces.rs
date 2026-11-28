@@ -3733,6 +3733,100 @@ fn db_plan_json_emits_a_stable_versioned_fingerprint_and_approval_gate() {
 }
 
 #[test]
+fn db_plan_zero_downtime_is_versioned_deterministic_and_read_only() {
+    let (directory, source) = temporary_project_source(
+        "zero-downtime-plan",
+        "table customers { id: Id primary auto name: String(30) required }\nfn main() {}\n",
+    );
+    let run_plan = || {
+        Command::new(binary())
+            .args([
+                "db",
+                "plan",
+                source.to_str().unwrap(),
+                "--zero-downtime",
+                "--format=json",
+            ])
+            .env_remove("DATABASE_URL")
+            .env_remove("ZELYRA_DATABASE_MAIN_URL")
+            .output()
+            .unwrap()
+    };
+    let first = run_plan();
+    let second = run_plan();
+    assert!(
+        first.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(first.stdout, second.stdout);
+    let plan: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(plan["format"], "zelyra.zero-downtime-plan/v1");
+    assert_eq!(plan["backend"], "mariadb");
+    assert_eq!(plan["execution"], "planning_only");
+    assert_eq!(plan["phases"][0]["name"], "expand");
+    assert_eq!(plan["phases"][0]["actions"][0]["kind"], "create_table");
+    assert!(plan["unsupported"].as_array().unwrap().is_empty());
+    assert!(plan["plan_id"].as_str().unwrap().starts_with("sha256:"));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn db_plan_zero_downtime_marks_unsupported_database_backends_without_applying() {
+    let directory = temporary_directory("zero-downtime-unsupported-backend");
+    fs::create_dir_all(&directory).unwrap();
+    let database_path = directory.join("current.sqlite");
+    let database_url = format!("sqlite://{}", database_path.display());
+    zelyra_database::apply_sqlite(
+        &database_url,
+        "CREATE TABLE customers (id INTEGER PRIMARY KEY AUTOINCREMENT);",
+    )
+    .unwrap();
+    let source = temporary_source(
+        "zero-downtime-unsupported-backend",
+        "database main { engine: sqlite database: \"zelyra_test\" }\ntable customers { id: Id primary auto name: String(30) required }\n",
+    );
+    let output = Command::new(binary())
+        .args([
+            "db",
+            "plan",
+            source.to_str().unwrap(),
+            "--zero-downtime",
+            "--format=json",
+        ])
+        .env("DATABASE_URL", &database_url)
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plan["backend"], "sqlite");
+    assert!(plan["unsupported"].as_array().unwrap().iter().any(|entry| {
+        entry["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("only for MariaDB and PostgreSQL")
+    }));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("planning_only"));
+    assert_eq!(
+        zelyra_database::inspect_sqlite(&database_url)
+            .unwrap()
+            .tables[0]
+            .columns
+            .len(),
+        1,
+        "planning must not add the declared column"
+    );
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn db_plan_reverse_id_applies_only_after_restoring_source_and_reviewing_it() {
     let directory = temporary_directory("reviewed-reverse-plan");
     fs::create_dir_all(&directory).unwrap();
