@@ -8,56 +8,22 @@ Welcome to the complete Zelyra Handbook. It includes both the introductory textb
 
 ## Version status
 
-**Zelyra 1.8.0 is the latest published stable release.** Version 1.9.0 is
-still under development and has not been approved for release. The language
-compatibility line remains `0.1`. Version numbers in learning examples may
-refer to the sample application; they are not necessarily compiler versions.
-The experimental Laravel migrator (`zelyra migrate laravel`) was removed from
-the product in Zelyra 1.1.2.
+**Zelyra product release 1.8.0 (November 2026) is the latest published stable release.**
+Version 1.9.0 is under development and has not been approved for release. This
+handbook describes the published 1.8.0 scope. The authoritative chronological
+release list and mapping of development focus to releases are maintained in the
+[roadmap](../../ROADMAP.md), rather than repeated here.
 
-### Published versions in chronological order
+`Zelyra x.y.z` denotes a product release. The language compatibility line `0.1`
+is a separate version. Version numbers in learning examples may refer to the
+sample application rather than the Zelyra compiler. Bytecode format numbers,
+the CSS version of the Zelyra UI design system, and database server versions
+use independent numbering schemes. The former `zelyra migrate laravel` tool
+was removed in Zelyra 1.1.2.
 
-This sequence follows stable published GitHub releases and tags as of
-28 November 2026. Pre-releases such as `rc` and `alpha` are omitted. Patch
-releases are grouped; skipped version numbers are not presented as releases.
-
-| Sequence | Published versions | Development focus |
-| --- | --- | --- |
-| Before 1.0 | `0.1.38`, `0.1.40`–`0.1.43`, `0.1.43.1`, `0.1.45`, `0.1.50`; then `0.2.0`, `0.3.0`, `0.4.0`, `0.5.0`, `0.6.0`, `0.7.0`, `0.8.0`, `0.9.0`–`0.9.9` | Language and compiler foundations, Studio, and early application workflows; see the [`v0.9.9` release](https://github.com/sf1976/zelyra/releases/tag/v0.9.9). |
-| 1 | `1.0.0` | First productive release. |
-| 2 | `1.0.1`–`1.0.7` | Installer and tutorial improvements, standard library, and language extensions; see [1.0.7](../../release-notes/1.0.7.en.md). |
-| 3 | `1.1.0`–`1.1.2`, `1.1.5` | Studio, language services, removal of the Laravel migrator, and native package/module support; see [1.1.5](../../release-notes/1.1.5.en.md). |
-| 4 | `1.2.5`–`1.2.17`, `1.2.21`–`1.2.29`, `1.2.31`–`1.2.56` | Operations, packages, tenant isolation, CRUD actions, import tools, and Studio; see [1.2.56](../../release-notes/1.2.56.en.md). |
-| 5 | `1.3.0`, `1.3.1`, `1.3.5`, `1.3.6` | Canonical project layout, architecture checks, and maintenance releases; see [1.3.0](../../release-notes/1.3.0.en.md). |
-| 6 | `1.4.0` | Declarative tests, LSP, and compiler/runtime assertion parity; see [release notes](../../release-notes/1.4.0.en.md). |
-| 7 | `1.5.0` | State machines, roles, four-eyes rules, and declarative workflows; see [release notes](../../release-notes/1.5.0.en.md). |
-| 8 | `1.6.0` | Currency-safe money, ledger, audit data, and e-invoice XML; see [release notes](../../release-notes/1.6.0.en.md). |
-| 9 | `1.7.0` | Information flow, privacy, resource-scoped capabilities, and verified authorization; see [release notes](../../release-notes/1.7.0.en.md). |
-| 10 | `1.8.0` | Independent proof checking, semantic security diffs, signed deployment bundles, explainable decision traces, and opt-in Wasm; see [release notes](../../release-notes/1.8.0.en.md). |
-
-The published sequence skips `1.1.3`–`1.1.4`, `1.2.0`–`1.2.4`,
-`1.2.18`–`1.2.20`, `1.2.30`, and `1.3.2`–`1.3.4`; these are not stable
-published GitHub releases. Notes for planned or unreleased versions do not
-change this sequence. The [complete GitHub release list](https://github.com/sf1976/zelyra/releases)
-contains the individual published artifacts.
-
-### Stable feature scope in 1.8.0
-
-- **Language and type system:** typed functions, immutable bindings, generic records and enums, payload-carrying enums, named function values (`&name`), exhaustive `match` checking, exact decimal arithmetic, temporal types, contracts (`requires`, `ensures`), and declared capabilities.
-- **Language and runtime:** value-producing `if`, record updates, typed lambdas and pipelines, match guards, tuples, nominal Id aliases, execution step limits, local text-PDF rendering, and transactional PDF mail attachments.
-- **Databases and CRUD:** typed parameterized SQL, relational joins, tenant isolation, foreign keys, validations, lifecycle guards, transactional master-detail forms, and controlled schema changes. Tested database paths are defined in the [database matrix](../../database-support.en.md).
-- **Business processes:** declarative state machines and workflows, roles and four-eyes rules, currency-safe values, ledger, and bitemporal audit data.
-- **Verification and privacy:** `zelyra test`, LSP, `zelyra verify`, the six evidence classes, privacy and authorization analysis, and the independent `zelyra-proof-check` checker.
-- **Deployment and Studio:** reproducible source bundles with SBOM and attestation, `zelyra diff-verify`, explainable decision traces, local Zelyra Studio, and opt-in Wasm without host capabilities.
-- **Execution:** The AST interpreter remains the default. MIR and bytecode are opt-in; bytecode becomes the default only after full parity and measured benefit are demonstrated for the release scope.
-
-### 1.9.0 development status
-
-The 1.9.0 work is unreleased. Its current scope includes formal semantics,
-bounded SMT preconditions, resilience, reviewed additive schema changes, and
-Studio improvements. Open limits and approval gates are documented in the
-[1.9 supplement](release-1.9.0.md), the [release notes](../../release-notes/1.9.0.en.md),
-and the [roadmap](../../ROADMAP.md).
+The [1.9.0 supplement](release-1.9.0.md) records development status and limits,
+not released availability. Release criteria are listed in the
+[1.9.0 release notes](../../release-notes/1.9.0.en.md).
 
 Additional installation, database, mail, and operations limits are described
 in the [Studio guide](../../studio.en.md), the [mail guide](../../mail.en.md),

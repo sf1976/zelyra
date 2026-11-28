@@ -8,58 +8,24 @@ Willkommen beim vollständigen Zelyra-Handbuch. Es umfasst sowohl das didaktisch
 
 ## Versionsstand
 
-**Zelyra 1.8.0 ist das letzte veröffentlichte stabile Release.** Version 1.9.0
-ist ein Entwicklungszweig und noch nicht freigegeben. Die Sprachkompatibilitäts-
-linie bleibt `0.1`. Versionsnummern in den Lernbeispielen bezeichnen teilweise
-das Beispielprojekt; sie sind nicht automatisch Zelyra-Compiler-Versionen.
-Der experimentelle Laravel-Migrator (`zelyra migrate laravel`) wurde mit
-Zelyra 1.1.2 aus dem Produkt entfernt.
+**Zelyra-Produktrelease 1.8.0 (November 2026) ist das letzte veröffentlichte stabile Release.**
+Version 1.9.0 befindet sich in Entwicklung und ist noch nicht freigegeben. Dieses
+Handbuch beschreibt den veröffentlichten Stand von 1.8.0. Die verbindliche,
+chronologische Release-Folge und die Zuordnung der Entwicklungsschwerpunkte
+werden zentral in der [Roadmap](../../ROADMAP.de.md) gepflegt; sie werden hier
+nicht parallel wiederholt.
 
-### Chronologische Release-Folge
+`Zelyra x.y.z` bezeichnet ein Produkt-Release. Die Sprachkompatibilitätslinie
+`0.1` ist eine getrennte Versionsangabe. Versionsnummern in Lernbeispielen
+können das Beispielprojekt bezeichnen und sind nicht automatisch
+Zelyra-Compiler-Versionen. Bytecode-Formatnummern, die CSS-Version des
+Zelyra-UI-Designsystems und Datenbankserver-Versionen folgen eigenen
+Versionsreihen. Das frühere Werkzeug `zelyra migrate laravel` wurde mit
+Zelyra 1.1.2 entfernt.
 
-Die folgende Übersicht richtet sich nach den stabilen, veröffentlichten
-GitHub-Releases und -Tags, Stand 28. November 2026. Vorabversionen wie `rc`
-oder `alpha` sind nicht enthalten. Patch-Releases sind zusammengefasst;
-übersprungene Versionsnummern erscheinen nicht als Releases.
-
-| Reihenfolge | Veröffentlichte Versionen | Entwicklungsschwerpunkt |
-| --- | --- | --- |
-| Vor 1.0 | `0.1.38`, `0.1.40`–`0.1.43`, `0.1.43.1`, `0.1.45`, `0.1.50`; danach `0.2.0`, `0.3.0`, `0.4.0`, `0.5.0`, `0.6.0`, `0.7.0`, `0.8.0`, `0.9.0`–`0.9.9` | Sprachkern, Compiler, Studio und erste Anwendungsabläufe; siehe [Release `v0.9.9`](https://github.com/sf1976/zelyra/releases/tag/v0.9.9). |
-| 1 | `1.0.0` | Erste produktive Veröffentlichung. |
-| 2 | `1.0.1`–`1.0.7` | Installations- und Tutorialpflege, Standardbibliothek und Spracherweiterungen; siehe [1.0.7](../../release-notes/1.0.7.de.md). |
-| 3 | `1.1.0`–`1.1.2`, `1.1.5` | Studio, Sprachdienste, Entfernung des Laravel-Migrators und natives Paket-/Modulsystem; siehe [1.1.5](../../release-notes/1.1.5.de.md). |
-| 4 | `1.2.5`–`1.2.17`, `1.2.21`–`1.2.29`, `1.2.31`–`1.2.56` | Betrieb, Pakete, Mandantensicherheit, CRUD-Aktionen, Importwerkzeuge und Studio; siehe [1.2.56](../../release-notes/1.2.56.de.md). |
-| 5 | `1.3.0`, `1.3.1`, `1.3.5`, `1.3.6` | Kanonisches Projektlayout, Architekturprüfung und anschließende Wartungsreleases; siehe [1.3.0](../../release-notes/1.3.0.de.md). |
-| 6 | `1.4.0` | Deklarative Tests, LSP und Compiler-/Laufzeitparität für Assertions; siehe [Release-Notizen](../../release-notes/1.4.0.de.md). |
-| 7 | `1.5.0` | Zustandsmaschinen, Rollen, Vier-Augen-Prinzip und deklarative Workflows; siehe [Release-Notizen](../../release-notes/1.5.0.de.md). |
-| 8 | `1.6.0` | Währungssichere Geldwerte, Ledger, Auditdaten und E-Rechnungs-XML; siehe [Release-Notizen](../../release-notes/1.6.0.de.md). |
-| 9 | `1.7.0` | Informationsfluss, Datenschutz, ressourcengenaue Capabilities und geprüfte Autorisierung; siehe [Release-Notizen](../../release-notes/1.7.0.de.md). |
-| 10 | `1.8.0` | Unabhängige Proof-Prüfung, semantische Sicherheits-Diffs, signierte Deployment-Bundles, Erklärprotokolle und opt-in Wasm; siehe [Release-Notizen](../../release-notes/1.8.0.de.md). |
-
-Die veröffentlichten Reihen überspringen `1.1.3`–`1.1.4`, `1.2.0`–`1.2.4`,
-`1.2.18`–`1.2.20`, `1.2.30` und `1.3.2`–`1.3.4`; diese Nummern sind keine
-veröffentlichten stabilen GitHub-Releases.
-Release-Notizen zu geplanten oder unveröffentlichten Versionsständen ändern
-diese Reihenfolge nicht. Die [vollständige Release-Übersicht auf GitHub](https://github.com/sf1976/zelyra/releases)
-enthält die einzelnen veröffentlichten Artefakte.
-
-### Funktionsumfang des stabilen Stands 1.8.0
-
-- **Sprache und Typsystem:** typisierte Funktionen, unveränderliche Bindings, generische Records und Enums, payloadtragende Enums, benannte Funktionsreferenzen (`&name`), exhaustive `match`-Prüfung, exakte Dezimalrechnung, Datums-/Zeittypen, Contracts (`requires`, `ensures`) und deklarierte Capabilities.
-- **Spracherweiterungen und Laufzeit:** wertliefernde `if`-Ausdrücke, Record-Updates, typisierte Lambdas und Pipelines, Match-Guards, Tupel, nominale Id-Aliase, globale Schrittbegrenzung, lokales Text-PDF-Rendering und transaktionale PDF-Mail-Anhänge.
-- **Datenbanken und CRUD:** typisiertes parametrisiertes SQL, relationale Joins, Mandantenisolation, Fremdschlüssel, Validierungen, Lifecycle-Guards, transaktionale Master-Detail-Formulare und kontrollierte Schemaänderungen. Die geprüften Datenbankpfade sind in der [Datenbankmatrix](../../database-support.de.md) abgegrenzt.
-- **Geschäftsprozesse:** deklarative Zustandsmaschinen und Workflows, Rollen- und Vier-Augen-Regeln, währungssichere Werte, Ledger und bitemporale Auditdaten.
-- **Prüfung und Datenschutz:** `zelyra test`, LSP, `zelyra verify`, die sechs Evidenzklassen, Datenschutz- und Autorisierungsanalysen sowie der unabhängige Checker `zelyra-proof-check`.
-- **Deployment und Studio:** reproduzierbare Quellcode-Bundles mit SBOM und Attestierung, `zelyra diff-verify`, erklärbare Entscheidungsprotokolle, lokales Zelyra Studio und opt-in Wasm ohne Host-Capabilities.
-- **Ausführung:** Der AST-Interpreter bleibt Standard. MIR und Bytecode sind opt-in; Bytecode wird erst Standard, wenn volle Parität und ein gemessener Nutzen für den freizugebenden Umfang belegt sind.
-
-### Entwicklungsstand 1.9.0
-
-Die 1.9.0-Arbeit ist unveröffentlicht. Der aktuelle Umfang umfasst formale
-Semantik, begrenzte SMT-Vorbedingungen, Resilienz, geprüfte additive
-Schemaänderungen und Studio-Erweiterungen. Offene Grenzen und Freigaben stehen
-in der [1.9-Ergänzung](release-1.9.0.md), den [Release-Notizen](../../release-notes/1.9.0.de.md)
-und der [Roadmap](../../ROADMAP.de.md).
+Die [1.9.0-Ergänzung](release-1.9.0.md) dokumentiert Entwicklungsstand und
+Grenzen, nicht veröffentlichte Verfügbarkeit. Release-Kriterien stehen in den
+[1.9.0-Release-Notizen](../../release-notes/1.9.0.de.md).
 
 Weitere Installations-, Datenbank-, Mail- und Betriebsgrenzen stehen in der
 [Studio-Anleitung](../../studio.de.md), der [Mail-Anleitung](../../mail.de.md)
