@@ -1,9 +1,23 @@
 ## Unreleased
 
-- Continue development of formal verification, resilience, zero-downtime
-  migrations, Studio, and operations for 1.9.0. Release gates remain open. /
-  Formale Verifikation, Resilienz, unterbrechungsarme Migrationen, Studio und
-  Betrieb für 1.9.0 weiterentwickeln. Release-Gates bleiben offen.
+- Fix interactive `print()` output so AST, MIR, and Bytecode applications show
+  each line immediately and preserve ordering around console input. Add the
+  official number-guessing example and regression coverage. /
+  Interaktive `print()`-Ausgabe korrigieren: AST-, MIR- und Bytecode-Programme
+  zeigen Zeilen sofort und behalten die Reihenfolge rund um Konsoleneingaben.
+  Offizielles Zahlenratespiel und Regressionstests ergänzen.
+- Add safe `zelyra init` project files, optional MariaDB/PostgreSQL setup,
+  project `.env` loading, and read-only `zelyra db check`; keep app database
+  credentials out of diagnostics and PostgreSQL client arguments. /
+  Sichere Projektdateien für `zelyra init`, optionale MariaDB-/PostgreSQL-
+  Konfiguration, projektweites `.env`-Laden und schreibgeschütztes
+  `zelyra db check` ergänzen; Zugangsdaten aus Diagnosen und PostgreSQL-
+  Prozessargumenten heraushalten.
+- Parse bare `None` as the `Option` constructor and exhaustively check nested
+  finite payload patterns, so missing `None` cases are rejected instead of
+  being treated as bindings. / Das einzelne Muster `None` als `Option`-
+  Konstruktor parsen und endliche verschachtelte Payload-Muster vollständig
+  prüfen; fehlende `None`-Fälle werden nicht als Bindungen fehlinterpretiert.
 
 ## 1.8.0 — Independent Proof Verification, Proof-Carrying Deployment & Explainable Decisions
 

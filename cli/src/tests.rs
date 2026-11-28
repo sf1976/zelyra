@@ -1843,6 +1843,36 @@ fn reads_database_url_from_an_env_file_without_normalizing_secrets() {
 }
 
 #[test]
+fn dotenv_parser_preserves_quoted_special_characters_and_strips_only_inline_comments() {
+    let values = parse_env_source(
+        "# comment\nEMPTY=\nSINGLE='space # and = stay' # note\nDOUBLE=\"quote \\\" slash \\\\ # stay\" # note\nUNQUOTED=plain-value # note\nexport PORT=3306\n",
+        ".env",
+    )
+    .unwrap();
+    assert_eq!(values.get("EMPTY").map(String::as_str), Some(""));
+    assert_eq!(
+        values.get("SINGLE").map(String::as_str),
+        Some("space # and = stay")
+    );
+    assert_eq!(
+        values.get("DOUBLE").map(String::as_str),
+        Some("quote \" slash \\ # stay")
+    );
+    assert_eq!(
+        values.get("UNQUOTED").map(String::as_str),
+        Some("plain-value")
+    );
+    assert_eq!(values.get("PORT").map(String::as_str), Some("3306"));
+}
+
+#[test]
+fn dotenv_parser_rejects_unclosed_quotes_without_echoing_values() {
+    let error = parse_env_source("DATABASE_URL=\"secret-without-close\n", ".env").unwrap_err();
+    assert!(error.contains("line 1"));
+    assert!(!error.contains("secret-without-close"));
+}
+
+#[test]
 fn formats_doctor_json_without_database_credentials() {
     let checks = vec![
         DoctorCheck {

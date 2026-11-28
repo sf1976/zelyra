@@ -401,6 +401,18 @@ jobs:
           ZELYRA_DB_CLI_POSTGRES_TEST_URL: postgresql://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_ci
           ZELYRA_BIN: target/debug/zelyra
         run: ./tests/cli-db-postgres.sh
+      - name: Verify project initialization and repeatable database setup on MariaDB
+        env:
+          ZELYRA_DB_USER: root
+          ZELYRA_DB_PASSWORD: root
+          ZELYRA_BIN: target/debug/zelyra
+        run: ./tests/cli-init-database-e2e.sh mariadb
+      - name: Verify project initialization and repeatable database setup on PostgreSQL
+        env:
+          ZELYRA_DB_USER: zelyra_ci
+          ZELYRA_DB_PASSWORD: zelyra_ci
+          ZELYRA_BIN: target/debug/zelyra
+        run: ./tests/cli-init-database-e2e.sh postgres
       - name: Run SQLite schema integration test
         env:
           ZELYRA_BIN: target/debug/zelyra

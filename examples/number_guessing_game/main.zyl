@@ -1,0 +1,35 @@
+fn main() uses Console, Random {
+    target = random_int(1, 100)
+    print("I picked a number from 1 to 100.")
+    play(target)
+}
+
+fn play(target: Int) uses Console {
+    mutable finished = false
+    while !finished {
+        raw = read_console("Your guess: ")
+        match raw {
+            Some(text) => {
+                match parse_int(text) {
+                    Err(_) => {
+                        print("Enter a whole number.")
+                    }
+                    Ok(guess) => {
+                        if guess < target {
+                            print("Too low.")
+                        } else if guess > target {
+                            print("Too high.")
+                        } else {
+                            print("Correct!")
+                            finished = true
+                        }
+                    }
+                }
+            }
+            _ => {
+                print("No more input; the game is over.")
+                finished = true
+            }
+        }
+    }
+}

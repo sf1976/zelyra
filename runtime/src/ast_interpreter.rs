@@ -234,6 +234,7 @@ pub(super) struct ExecutionContext {
     pub(super) mail_policy: Option<MailPolicy>,
     pub(super) package_settings: Option<PackageSettings>,
     pub(super) host_services: Arc<dyn HostServices>,
+    pub(super) stream_console_output: bool,
     pub(super) sql_tenant: SqlTenantContext,
 }
 
@@ -246,6 +247,7 @@ pub(super) enum SqlTenantContext {
 /// Per-execution host resources shared by every AST entry point.
 pub(super) struct RuntimeServices<'services> {
     pub(super) host_services: Arc<dyn HostServices>,
+    pub(super) stream_console_output: bool,
     pub(super) sql_tenant: SqlTenantContext,
     pub(super) database_transaction:
         Option<Arc<Mutex<zelyra_database::MariaDbInteractiveTransaction>>>,
@@ -285,6 +287,7 @@ impl<'program, 'services> AstInterpreter<'program, 'services> {
                 mail_policy: policy.as_ref().and_then(|policy| policy.mail.clone()),
                 package_settings: policy.and_then(|policy| policy.package_settings),
                 host_services: services.host_services,
+                stream_console_output: services.stream_console_output,
                 sql_tenant: services.sql_tenant,
             },
             active_capabilities: Vec::new(),

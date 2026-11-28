@@ -13,8 +13,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+static CONSOLE_IO_LOCK: Mutex<()> = Mutex::new(());
+
 /// Semantic API version for the host-service contract (not a native ABI).
-pub const HOST_SERVICES_API_VERSION: u32 = 8;
+pub const HOST_SERVICES_API_VERSION: u32 = 9;
 
 /// Metadata returned by an injected filesystem provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +55,12 @@ pub trait HostServices: Send + Sync {
 
     /// Fill a caller-owned buffer with cryptographically secure random bytes.
     fn fill_random(&self, output: &mut [u8]) -> Result<(), String>;
+
+    /// Write one `print()` value followed by a newline and make it visible
+    /// before returning. Captured-output runtimes do not call this method.
+    fn write_console_output(&self, _line: &str) -> Result<(), String> {
+        Err("console output is unavailable in this host".into())
+    }
 
     /// Read one UTF-8 console line after displaying a prompt.
     fn read_console_line(&self, _prompt: &str) -> Result<Option<String>, String> {
@@ -259,9 +267,20 @@ impl HostServices for SystemHostServices {
             .map_err(|error| format!("random access failed: {error}"))
     }
 
+    fn write_console_output(&self, line: &str) -> Result<(), String> {
+        let _guard = CONSOLE_IO_LOCK
+            .lock()
+            .map_err(|_| "console output lock is unavailable".to_owned())?;
+        let mut stdout = io::stdout().lock();
+        stdout
+            .write_all(line.as_bytes())
+            .and_then(|()| stdout.write_all(b"\n"))
+            .and_then(|()| stdout.flush())
+            .map_err(|error| error.to_string())
+    }
+
     fn read_console_line(&self, prompt: &str) -> Result<Option<String>, String> {
-        static CONSOLE_INPUT_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = CONSOLE_INPUT_LOCK
+        let _guard = CONSOLE_IO_LOCK
             .lock()
             .map_err(|_| "console input lock is unavailable".to_owned())?;
 

@@ -91,6 +91,7 @@ pub fn explain_decision(program: &Program, name: &str, args: Vec<Value>) -> Deci
                 Some(policy),
                 RuntimeServices {
                     host_services: Arc::new(TraceHost),
+                    stream_console_output: false,
                     sql_tenant: SqlTenantContext::Caller,
                     database_transaction: None,
                     transactional_query: None,

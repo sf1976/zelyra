@@ -36,6 +36,7 @@ use zelyra_runtime::{
     check, check_apis, check_capabilities_with_grants, check_privacy,
     execute_api_function_with_capabilities_and_policies,
     execute_function_captured_with_capabilities_and_policies,
+    execute_function_streaming_captured_with_host_services_and_capabilities_and_policies,
     execute_function_with_capabilities_and_policies, verify as verify_program, FileSystemPolicy,
     HostFileMetadata, HostHttpResponse, HostServices, MailPolicy, NetworkPolicy, ProcessPolicy,
     RuntimePolicy, SystemHostServices, Value as RuntimeValue, VerificationResult,
@@ -279,7 +280,7 @@ thread_local! {
 
 fn database_usage() {
     eprintln!(
-        "Usage:\n  zelyra db create <file.zyl>\n  zelyra db setup <file.zyl>\n  zelyra db bootstrap <file.zyl>\n  zelyra db inspect <file.zyl>\n  zelyra db map <file.zyl> [--format=text|json]\n  zelyra db plan <file.zyl> [--format=text|json] [--zero-downtime]\n  zelyra db apply <file.zyl> [--plan-id <sha256:...>] [--allow-risky]\n  zelyra db apply <file.zyl> --zero-downtime --phase <expand|backfill|contract> --plan-id <sha256:...> [--confirm-contract]\n  zelyra db history <file.zyl> [--format=text|json]\n  zelyra db console [file.zyl]\n  zelyra db query <file.zyl> <SQL> [--format table|json|csv] [--tenant <id>] [--limit <n>] [--allow-mutation]\n\n`db create` prints checked CREATE SQL and does not connect to or create a database. `db setup` supports MariaDB, MySQL, and SQLite; for PostgreSQL use `db apply`.\nFor a generated local MariaDB project, `zelyra setup <directory> --all` starts its Docker stack and applies the schema.\nUse a plan id from `db plan --format=json` to refuse applying a plan if the database schema changed after review.\n`db plan --zero-downtime` emits a versioned, read-only expand/backfill/contract plan. Apply one phase at a time with the reviewed plan id; backfill runs at most 100 batches of 500 rows per invocation and can be resumed. Contract requires `--confirm-contract`. Unsupported schema changes fail closed. Row counts and lock duration are not estimated.\nThe read-only database map groups declared tables by source module and reports live tables without a declaration; module ownership is advisory.\nMariaDB and MySQL schema migrations are journaled; use `db history` to inspect progress and interrupted runs.\n`db console` starts the host database client with project credentials supplied through environment variables, never command-line password arguments. `db query` uses a database-enforced read-only transaction by default; `--allow-mutation` permits transactional INSERT, UPDATE, DELETE, and REPLACE. DDL and administrative SQL are rejected because some engines commit DDL implicitly. `--tenant` binds an explicit `:tenant_id` parameter and does not add row filters.\n--allow-destructive remains available for DESTRUCTIVE plans only.\nA project database uses ZELYRA_DATABASE_<NAME>_URL (for example ZELYRA_DATABASE_MAIN_URL); DATABASE_URL remains a compatibility fallback."
+        "Usage:\n  zelyra db create <file.zyl>\n  zelyra db setup <file.zyl>\n  zelyra db check <file.zyl>\n  zelyra db bootstrap <file.zyl>\n  zelyra db inspect <file.zyl>\n  zelyra db map <file.zyl> [--format=text|json]\n  zelyra db plan <file.zyl> [--format=text|json] [--zero-downtime]\n  zelyra db apply <file.zyl> [--plan-id <sha256:...>] [--allow-risky]\n  zelyra db apply <file.zyl> --zero-downtime --phase <expand|backfill|contract> --plan-id <sha256:...> [--confirm-contract]\n  zelyra db history <file.zyl> [--format=text|json]\n  zelyra db console [file.zyl]\n  zelyra db query <file.zyl> <SQL> [--format table|json|csv] [--tenant <id>] [--limit <n>] [--allow-mutation]\n\n`db create` prints checked CREATE SQL and does not connect to or create a database. `db setup` applies declared schemas idempotently on MariaDB, PostgreSQL, and SQLite.\n`db check` diagnoses configuration, connection, authentication, database existence, schema permissions, and initialization without changing the database.\nFor a generated local MariaDB project, `zelyra setup <directory> --all` starts its Docker stack and applies the schema.\nUse a plan id from `db plan --format=json` to refuse applying a plan if the database schema changed after review.\n`db plan --zero-downtime` emits a versioned, read-only expand/backfill/contract plan. Apply one phase at a time with the reviewed plan id; backfill runs at most 100 batches of 500 rows per invocation and can be resumed. Contract requires `--confirm-contract`. Unsupported schema changes fail closed. Row counts and lock duration are not estimated.\nThe read-only database map groups declared tables by source module and reports live tables without a declaration; module ownership is advisory.\nMariaDB and MySQL schema migrations are journaled; use `db history` to inspect progress and interrupted runs.\n`db console` starts the host database client with project credentials supplied through environment variables, never command-line password arguments. `db query` uses a database-enforced read-only transaction by default; `--allow-mutation` permits transactional INSERT, UPDATE, DELETE, and REPLACE. DDL and administrative SQL are rejected because some engines commit DDL implicitly. `--tenant` binds an explicit `:tenant_id` parameter and does not add row filters.\n--allow-destructive remains available for DESTRUCTIVE plans only.\nA project database uses ZELYRA_DATABASE_<NAME>_URL (for example ZELYRA_DATABASE_MAIN_URL); DATABASE_URL remains a compatibility fallback. Project `.env` values load automatically, with process environment taking precedence."
     );
 }
 
@@ -668,12 +669,28 @@ fn protect_env_file(_path: &std::path::Path) -> Result<(), String> {
 }
 
 fn write_local_env_file(path: &std::path::Path, template: &str) -> Result<bool, String> {
-    if path.exists() {
-        return Ok(false);
-    }
     let contents = render_local_env(template)?;
-    fs::write(path, contents)
-        .map_err(|error| format!("cannot write `{}`: {error}", path.display()))?;
+    write_protected_env_file(path, &contents)
+}
+
+fn write_protected_env_file(path: &std::path::Path, contents: &str) -> Result<bool, String> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(error) => return Err(format!("cannot create `{}`: {error}", path.display())),
+    };
+    if let Err(error) = file.write_all(contents.as_bytes()) {
+        let _ = fs::remove_file(path);
+        return Err(format!("cannot write `{}`: {error}", path.display()));
+    }
+    drop(file);
     protect_env_file(path)?;
     Ok(true)
 }
@@ -808,6 +825,171 @@ fn create_project(path: &str, options: ProjectOptions) -> ExitCode {
     create_project_with_setup_hint(path, options, true)
 }
 
+#[derive(Clone, Copy)]
+struct ExistingProjectFiles {
+    config: bool,
+    main: bool,
+    env: bool,
+    env_example: bool,
+}
+
+#[derive(Clone, Copy)]
+struct InitializedDatabaseConfig<'a> {
+    engine: &'a str,
+    host: &'a str,
+    port: u16,
+    database_name: &'a str,
+    username: &'a str,
+    password: &'a str,
+    existing_files: ExistingProjectFiles,
+}
+
+fn configure_initialized_database(
+    path: &Path,
+    config: &InitializedDatabaseConfig<'_>,
+) -> Result<(), String> {
+    let InitializedDatabaseConfig {
+        engine,
+        host,
+        port,
+        database_name,
+        username,
+        password,
+        existing_files,
+    } = *config;
+    let ExistingProjectFiles {
+        config: had_config,
+        main: had_main,
+        env: had_env,
+        env_example: had_example,
+    } = existing_files;
+    if !matches!(engine, "mariadb" | "postgres") {
+        return Err("database engine must be mariadb or postgres".to_owned());
+    }
+    if database_name.is_empty()
+        || !database_name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'$'))
+    {
+        return Err(
+            "database name may contain only ASCII letters, digits, `_`, `-`, and `$`".to_owned(),
+        );
+    }
+    let default_port = if engine == "postgres" { 5432 } else { 3306 };
+    if port == 0 {
+        return Err(format!(
+            "database port must be between 1 and 65535 (default {default_port})"
+        ));
+    }
+    let scheme = if engine == "postgres" {
+        "postgresql"
+    } else {
+        "mariadb"
+    };
+    let mut url = url::Url::parse(&format!("{scheme}://{host}:{port}/"))
+        .map_err(|_| "database host is not a valid hostname or IP address".to_owned())?;
+    url.set_username(username)
+        .map_err(|()| "database username cannot be encoded".to_owned())?;
+    url.set_password(Some(password))
+        .map_err(|()| "database password cannot be encoded".to_owned())?;
+    url.set_path(&format!("/{database_name}"));
+    let database_url = url.to_string();
+    let env_path = path.join(".env");
+    let existing_env = if had_env {
+        let contents = fs::read_to_string(&env_path)
+            .map_err(|error| format!("cannot read `{}`: {error}", env_path.display()))?;
+        parse_env_source(&contents, &env_path.display().to_string())?
+    } else {
+        BTreeMap::new()
+    };
+    if existing_env.contains_key("ZELYRA_DATABASE_MAIN_URL") {
+        return Err(
+            "the existing `.env` already defines ZELYRA_DATABASE_MAIN_URL; refusing to replace it"
+                .to_owned(),
+        );
+    }
+
+    if !had_config {
+        let config_path = path.join("zelyra.toml");
+        let config = fs::read_to_string(&config_path)
+            .map_err(|error| format!("cannot read `{}`: {error}", config_path.display()))?;
+        let updated = config.replacen(
+            "[capabilities]",
+            &format!("[database.main]\nengine = \"{engine}\"\n\n[capabilities]"),
+            1,
+        );
+        if updated == config {
+            return Err("generated zelyra.toml has no capabilities section to anchor the database configuration".to_owned());
+        }
+        fs::write(&config_path, updated)
+            .map_err(|error| format!("cannot update `{}`: {error}", config_path.display()))?;
+    }
+    if !had_main {
+        let main_path = path.join("main.zyl");
+        let source = fs::read_to_string(&main_path)
+            .map_err(|error| format!("cannot read `{}`: {error}", main_path.display()))?;
+        fs::write(
+            &main_path,
+            format!("database main {{\n    engine: {engine}\n}}\n\n{source}"),
+        )
+        .map_err(|error| format!("cannot update `{}`: {error}", main_path.display()))?;
+    }
+
+    if !had_env {
+        let contents =
+            format!("ZELYRA_DATABASE_MAIN_URL={database_url}\nDATABASE_URL={database_url}\n");
+        fs::write(&env_path, contents)
+            .map_err(|error| format!("cannot write `{}`: {error}", env_path.display()))?;
+    } else {
+        let existing = fs::read_to_string(&env_path)
+            .map_err(|error| format!("cannot read `{}`: {error}", env_path.display()))?;
+        let mut additions = String::new();
+        for key in ["ZELYRA_DATABASE_MAIN_URL", "DATABASE_URL"] {
+            if !existing_env.contains_key(key) {
+                additions.push_str(&format!("{key}={database_url}\n"));
+            }
+        }
+        if !additions.is_empty() {
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(&env_path)
+                .map_err(|error| format!("cannot append `{}`: {error}", env_path.display()))?;
+            if !existing.is_empty() && !existing.ends_with('\n') {
+                file.write_all(b"\n")
+                    .map_err(|error| format!("cannot append `{}`: {error}", env_path.display()))?;
+            }
+            file.write_all(additions.as_bytes())
+                .map_err(|error| format!("cannot append `{}`: {error}", env_path.display()))?;
+        }
+    }
+    protect_env_file(&env_path)?;
+    if !had_example {
+        let placeholder = format!(
+            "ZELYRA_DATABASE_MAIN_URL={scheme}://<user>:<password>@{host}:{port}/<database>\nDATABASE_URL={scheme}://<user>:<password>@{host}:{port}/<database>\n"
+        );
+        fs::write(path.join(".env.example"), placeholder).map_err(|error| {
+            format!(
+                "cannot write `{}`: {error}",
+                path.join(".env.example").display()
+            )
+        })?;
+    }
+    let gitignore_path = path.join(".gitignore");
+    if let Ok(existing) = fs::read_to_string(&gitignore_path) {
+        if !existing.lines().any(|line| line.trim() == ".env") {
+            let mut updated = existing;
+            if !updated.is_empty() && !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            updated.push_str(".env\n");
+            fs::write(&gitignore_path, updated).map_err(|error| {
+                format!("cannot update `{}`: {error}", gitignore_path.display())
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn create_project_with_setup_hint(
     path: &str,
     mut options: ProjectOptions,
@@ -901,6 +1083,7 @@ console = false
         (PROJECT_THEME_CSS_FILE, PROJECT_THEME_TEMPLATE.to_owned()),
         ("locales/de.json", "{}\n".to_owned()),
         ("locales/en.json", "{}\n".to_owned()),
+        ("README.md", "# Zelyra project\n\nRun `zelyra check main.zyl` and `zelyra run main.zyl` to get started.\n\nProject-local settings belong in `.env`; keep that file private. See `.env.example` for available settings.\n".to_owned()),
     ];
     if options.canonical_layout {
         let (schema_source, route_source, domain_actions) = if options.with_mariadb
@@ -1083,6 +1266,14 @@ CMD ["zelyra", "serve", "main.zyl", "0.0.0.0:__WEB_PORT__"]
                 ".env\ntarget/\n.zelyra/schedules.cron\n".to_owned(),
             ),
         ]);
+    } else {
+        files.extend([
+            (
+                ".env.example",
+                "# Copy settings here when the project needs them.\n# DATABASE_URL=mariadb://<user>:<password>@127.0.0.1:3306/<database>\n".to_owned(),
+            ),
+            (".gitignore", ".env\ntarget/\n.zelyra/schedules.cron\n".to_owned()),
+        ]);
     }
     for (name, contents) in files {
         let file = directory.join(name);
@@ -1105,6 +1296,15 @@ CMD ["zelyra", "serve", "main.zyl", "0.0.0.0:__WEB_PORT__"]
                 file.display()
             );
             return ExitCode::from(1);
+        }
+    }
+    if !options.with_mariadb {
+        let env_file = directory.join(".env");
+        if !env_file.exists() {
+            if let Err(error) = write_protected_env_file(&env_file, "") {
+                eprintln!("error[E-INIT-004]: {error}");
+                return ExitCode::from(1);
+            }
         }
     }
     println!(
@@ -5357,22 +5557,156 @@ struct DoctorCheck {
 fn read_env_value(path: &str, key: &str) -> Result<Option<String>, String> {
     let source =
         fs::read_to_string(path).map_err(|error| format!("cannot read `{path}`: {error}"))?;
-    for line in source.lines() {
-        let line = line.trim();
+    Ok(parse_env_source(&source, path)?.remove(key))
+}
+
+fn parse_env_source(source: &str, source_name: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut values = BTreeMap::new();
+    for (index, raw_line) in source.lines().enumerate() {
+        let line_number = index + 1;
+        let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let line = line.strip_prefix("export ").unwrap_or(line);
-        let Some((name, value)) = line.split_once('=') else {
-            continue;
+        let Some((raw_name, raw_value)) = line.split_once('=') else {
+            return Err(format!(
+                "invalid environment assignment in `{source_name}` at line {line_number}"
+            ));
         };
-        if name.trim() == key {
-            return Ok(Some(
-                value.trim().trim_matches('"').trim_matches('\'').to_owned(),
+        let name = raw_name.trim();
+        if name.is_empty()
+            || !name.bytes().enumerate().all(|(position, byte)| {
+                byte == b'_'
+                    || byte.is_ascii_alphanumeric() && (position > 0 || !byte.is_ascii_digit())
+            })
+        {
+            return Err(format!(
+                "invalid environment variable name in `{source_name}` at line {line_number}"
             ));
         }
+        let value = parse_env_value(raw_value.trim())
+            .map_err(|()| format!("unclosed quote in `{source_name}` at line {line_number}"))?;
+        values.insert(name.to_owned(), value);
     }
-    Ok(None)
+    Ok(values)
+}
+
+fn parse_env_value(value: &str) -> Result<String, ()> {
+    if let Some(quoted) = value.strip_prefix('\'') {
+        let end = quoted.find('\'').ok_or(())?;
+        if !quoted[end + 1..].trim().is_empty() && !quoted[end + 1..].trim_start().starts_with('#')
+        {
+            return Err(());
+        }
+        return Ok(quoted[..end].to_owned());
+    }
+    if let Some(quoted) = value.strip_prefix('"') {
+        let mut output = String::new();
+        let mut escaped = false;
+        let mut closing = None;
+        for (index, character) in quoted.char_indices() {
+            if escaped {
+                output.push(match character {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    other => other,
+                });
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                closing = Some(index + character.len_utf8());
+                break;
+            } else {
+                output.push(character);
+            }
+        }
+        let closing = closing.ok_or(())?;
+        if !quoted[closing..].trim().is_empty() && !quoted[closing..].trim_start().starts_with('#')
+        {
+            return Err(());
+        }
+        return Ok(output);
+    }
+    let comment = value
+        .char_indices()
+        .find(|(index, character)| {
+            *character == '#' && (*index == 0 || value[..*index].ends_with(char::is_whitespace))
+        })
+        .map(|(index, _)| index)
+        .unwrap_or(value.len());
+    Ok(value[..comment].trim_end().to_owned())
+}
+
+fn project_directory_from(path: &Path) -> Option<PathBuf> {
+    let mut directory = if path.is_file() {
+        path.parent()?.to_path_buf()
+    } else if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| path.to_path_buf())
+    };
+    loop {
+        if directory.join("zelyra.toml").is_file() || directory.join(".env").is_file() {
+            return Some(directory);
+        }
+        if !directory.pop() {
+            return None;
+        }
+    }
+}
+
+fn load_project_environment(command: &str, arguments: &[String]) -> Result<(), String> {
+    if !matches!(
+        command,
+        "run" | "db" | "test" | "check" | "build" | "serve" | "doctor" | "setup"
+    ) {
+        return Ok(());
+    }
+    let current =
+        env::current_dir().map_err(|error| format!("cannot locate project directory: {error}"))?;
+    let requested = arguments
+        .iter()
+        .filter(|argument| !argument.starts_with('-'))
+        .map(PathBuf::from)
+        .map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                current.join(path)
+            }
+        })
+        .find(|path| path.exists())
+        .unwrap_or_else(|| current.clone());
+    let Some(directory) = project_directory_from(&requested) else {
+        return Ok(());
+    };
+    let env_path = directory.join(".env");
+    if !env_path.is_file() {
+        return Ok(());
+    }
+    let source = fs::read_to_string(&env_path).map_err(|error| {
+        format!(
+            "cannot read project environment file `{}`: {error}",
+            env_path.display()
+        )
+    })?;
+    for (name, value) in parse_env_source(&source, &env_path.display().to_string())? {
+        // Metrics is deliberately process-only: a project file must never
+        // expose a local observability endpoint by changing the serve policy.
+        if name == "ZELYRA_METRICS" {
+            continue;
+        }
+        if env::var_os(&name).is_none() {
+            env::set_var(name, value);
+        }
+    }
+    Ok(())
 }
 
 fn database_url_environment_name(database_name: &str) -> String {
@@ -6448,7 +6782,9 @@ fn database_url_for_project(
     directory: &std::path::Path,
     database_name: Option<&str>,
 ) -> Result<Option<String>, String> {
-    let env_path = directory.join(".env");
+    let project_directory =
+        project_directory_from(directory).unwrap_or_else(|| directory.to_path_buf());
+    let env_path = project_directory.join(".env");
     let from_environment = database_url_from_environment(database_name);
     let from_file = if from_environment.is_none() && env_path.is_file() {
         database_url_from_env_file(&env_path.to_string_lossy(), database_name)?.map(|(url, _)| url)
@@ -6458,7 +6794,7 @@ fn database_url_for_project(
     let Some(url) = from_environment.or(from_file) else {
         return Ok(None);
     };
-    Ok(Some(expand_project_database_url(directory, &url)?))
+    Ok(Some(expand_project_database_url(&project_directory, &url)?))
 }
 
 fn database_url_from_project_file(

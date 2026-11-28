@@ -1970,7 +1970,10 @@ pub fn execute_with_host_services_and_policy_captured(
         grants,
         runtime_policy,
         None,
-        host_services,
+        BytecodeHostOutput {
+            services: host_services,
+            stream_console_output: false,
+        },
     )
 }
 
@@ -1992,7 +1995,60 @@ pub fn execute_with_database_and_host_services_and_policy_captured(
         grants,
         runtime_policy,
         Some(database),
-        host_services,
+        BytecodeHostOutput {
+            services: host_services,
+            stream_console_output: false,
+        },
+    )
+}
+
+/// Execute bytecode while writing each `print()` value immediately to the
+/// injected host. The captured-output APIs remain available for tests and
+/// embedding applications.
+pub fn execute_with_host_services_and_policy_streaming_captured(
+    program: &BytecodeProgram,
+    arguments: Vec<Value>,
+    limits: ExecutionLimits,
+    grants: Option<&HashSet<String>>,
+    runtime_policy: Option<&RuntimePolicy>,
+    host_services: Arc<dyn HostServices>,
+) -> ExecutionOutcome {
+    execute_with_database_context(
+        program,
+        arguments,
+        limits,
+        grants,
+        runtime_policy,
+        None,
+        BytecodeHostOutput {
+            services: host_services,
+            stream_console_output: true,
+        },
+    )
+}
+
+/// Database-enabled streaming counterpart to
+/// [`execute_with_database_and_host_services_and_policy_captured`].
+pub fn execute_with_database_and_host_services_and_policy_streaming_captured(
+    program: &BytecodeProgram,
+    arguments: Vec<Value>,
+    limits: ExecutionLimits,
+    grants: Option<&HashSet<String>>,
+    runtime_policy: Option<&RuntimePolicy>,
+    database: BytecodeDatabaseExecution<'_>,
+    host_services: Arc<dyn HostServices>,
+) -> ExecutionOutcome {
+    execute_with_database_context(
+        program,
+        arguments,
+        limits,
+        grants,
+        runtime_policy,
+        Some(database),
+        BytecodeHostOutput {
+            services: host_services,
+            stream_console_output: true,
+        },
     )
 }
 
@@ -2003,7 +2059,7 @@ fn execute_with_database_context(
     grants: Option<&HashSet<String>>,
     runtime_policy: Option<&RuntimePolicy>,
     database: Option<BytecodeDatabaseExecution<'_>>,
-    host_services: Arc<dyn HostServices>,
+    host_output: BytecodeHostOutput,
 ) -> ExecutionOutcome {
     let limits = bounded_execution_limits(limits);
     execute_bytecode_entry(
@@ -2015,11 +2071,17 @@ fn execute_with_database_context(
             grants,
             runtime_policy,
             database,
-            host_services,
+            host_services: host_output.services,
+            stream_console_output: host_output.stream_console_output,
             shared_steps: StepBudget::new(Some(limits.max_steps)),
             shared_budget_active: false,
         },
     )
+}
+
+struct BytecodeHostOutput {
+    services: Arc<dyn HostServices>,
+    stream_console_output: bool,
 }
 
 #[derive(Clone)]
@@ -2029,6 +2091,7 @@ struct BytecodeExecutionContext<'a> {
     runtime_policy: Option<&'a RuntimePolicy>,
     database: Option<BytecodeDatabaseExecution<'a>>,
     host_services: Arc<dyn HostServices>,
+    stream_console_output: bool,
     shared_steps: StepBudget,
     shared_budget_active: bool,
 }
@@ -2092,6 +2155,7 @@ fn execute_bytecode_entry(
         runtime_policy,
         database,
         host_services,
+        stream_console_output,
         mut shared_steps,
         mut shared_budget_active,
     } = context;
@@ -2562,6 +2626,10 @@ fn execute_bytecode_entry(
                                                 runtime_policy,
                                                 database,
                                                 host_services,
+                                                // Parallel branch output is merged in source order
+                                                // after all workers join, matching the captured
+                                                // runtime contract across execution backends.
+                                                stream_console_output: false,
                                                 shared_steps,
                                                 shared_budget_active: true,
                                             },
@@ -2621,7 +2689,18 @@ fn execute_bytecode_entry(
                         return Err(error);
                     }
                     for branch_output in results.1 {
-                        output.extend(branch_output);
+                        if stream_console_output {
+                            for line in branch_output {
+                                host_services.write_console_output(&line).map_err(|error| {
+                                    runtime_error(
+                                        instruction.span,
+                                        format!("console output failed: {error}"),
+                                    )
+                                })?;
+                            }
+                        } else {
+                            output.extend(branch_output);
+                        }
                     }
                     for (target, value) in results.0 {
                         if !runtime_type_matches(
@@ -3319,7 +3398,17 @@ fn execute_bytecode_entry(
                         let value = values.into_iter().next().ok_or_else(|| {
                             runtime_error(instruction.span, "bytecode print argument is missing")
                         })?;
-                        output.push(value.output());
+                        let line = value.output();
+                        if stream_console_output {
+                            host_services.write_console_output(&line).map_err(|error| {
+                                runtime_error(
+                                    instruction.span,
+                                    format!("console output failed: {error}"),
+                                )
+                            })?;
+                        } else {
+                            output.push(line);
+                        }
                         Value::Unit
                     } else {
                         execute_vm_builtin(

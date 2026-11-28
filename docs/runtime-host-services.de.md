@@ -3,10 +3,11 @@
 Zelyras Runtime kann ausgewählte Betriebssystemdienste über eine injizierte
 Schnittstelle beziehen. Der Vertrag ist als versionierte Rust-API für
 Embedding-Code gedacht, nicht als stabiler nativer ABI- oder Pluginvertrag.
-`HOST_SERVICES_API_VERSION` steht auf `8`. Version 2 ergänzte injizierbare
+`HOST_SERVICES_API_VERSION` steht auf `9`. Version 2 ergänzte injizierbare
 Prozessausführung, Version 3 Dateisystemdienste, Version 4 Datenbankdienste,
 Version 5 Konsoleneingabe, Version 6 HTTP-Transport, Version 7 Mailzustellung
-und Version 8 begrenztes Prozess-stdin mit strukturierter Ausgabe.
+Version 8 begrenztes Prozess-stdin mit strukturierter Ausgabe und Version 9
+unmittelbare Konsolenausgabe für Streaming-Läufe.
 
 ## Unterstützte Dienste
 
@@ -41,7 +42,7 @@ und Version 8 begrenztes Prozess-stdin mit strukturierter Ausgabe.
   Transaktionsbatch getestet; der MIR-Interpreter versendet keine E-Mail.
 
 
-`HostServices` stellt aktuell neun Dienstgruppen bereit:
+`HostServices` stellt aktuell zehn Dienstgruppen bereit:
 
 - `unix_time_millis()` für `now()`; Rückgabewerte außerhalb des Zelyra-
   Timestampbereichs werden abgewiesen.
@@ -52,6 +53,12 @@ und Version 8 begrenztes Prozess-stdin mit strukturierter Ausgabe.
   Check erfolgt vor dem Aufruf. Die Systemimplementierung serialisiert den
   Zugriff auf stdin und schreibt den Prompt nach stdout. Eingebettete Hosts
   ohne Konsoleneingabe lehnen den Aufruf ausdrücklich ab.
+- `write_console_output(line)` für den unmittelbaren CLI-Ausgabepfad von
+  `print(...)`. Die Systemimplementierung schreibt eine Zeile nach stdout und
+  leert sie vor der Rückkehr vollständig. `read_console_line` verwendet
+  denselben I/O-Lock; dadurch bleiben Ausgabe und Prompt serialisiert. Die
+  bestehenden Capture-APIs rufen diesen Dienst nicht auf und behalten ihre
+  getrennte Ausgabeerfassung für Tests und Einbettungen.
 - `http_request(method, url, headers, body, timeout_ms, max_response_bytes)`
   für `http_get`, `http_request`, `http_json` und `http_result`. Die Runtime
   prüft Capability, URL-Schema, Host-Allowlist und Header vor dem Aufruf und

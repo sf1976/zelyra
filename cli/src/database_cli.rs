@@ -1,5 +1,40 @@
 use super::*;
 
+fn safe_database_error(error: &zelyra_database::DatabaseError, connection_url: &str) -> String {
+    let mut message = error
+        .message
+        .replace(connection_url, "[database URL redacted]");
+    if let Ok(url) = url::Url::parse(connection_url) {
+        let mut redacted_url = url.clone();
+        let _ = redacted_url.set_username("redacted");
+        let _ = redacted_url.set_password(Some("redacted"));
+        message = message.replace(url.as_str(), redacted_url.as_str());
+        let decoded = zelyra_database::ParsedDatabaseCredentials::parse(connection_url).ok();
+        for credential in [
+            Some(url.username()),
+            url.password(),
+            decoded
+                .as_ref()
+                .map(|credentials| credentials.user.as_str()),
+            decoded
+                .as_ref()
+                .and_then(|credentials| credentials.password.as_deref()),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|credential| !credential.is_empty())
+        {
+            message = message.replace(credential, "[redacted]");
+            let encoded =
+                url::form_urlencoded::byte_serialize(credential.as_bytes()).collect::<String>();
+            if encoded != credential {
+                message = message.replace(&encoded, "[redacted]");
+            }
+        }
+    }
+    message
+}
+
 pub(super) fn load_schema(path: &str) -> Result<Schema, ()> {
     let project = load_project(path)?;
     match build_schema(&project.program) {
@@ -2373,6 +2408,212 @@ fn print_database_map(declared: &Schema, live: &Schema, owners: &HashMap<String,
     println!("\nThis map does not enforce database ownership or change the schema.");
 }
 
+fn database_check(path: &str, expected: &Schema) -> ExitCode {
+    let directory = project_directory_from(Path::new(path)).unwrap_or_else(|| {
+        Path::new(path)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    });
+    let database_name = expected
+        .database
+        .as_ref()
+        .map(|database| database.name.as_str());
+    let url = match database_url_for_project(&directory, database_name) {
+        Ok(Some(url)) => url,
+        Ok(None) => {
+            eprintln!("error[E-DB-003]: database configuration is missing");
+            eprintln!("hint: set ZELYRA_DATABASE_<NAME>_URL or DATABASE_URL in the project `.env`");
+            eprintln!(
+                "  example: DATABASE_URL=mariadb://<user>:<password>@127.0.0.1:3306/<database>"
+            );
+            return ExitCode::from(1);
+        }
+        Err(error) => {
+            eprintln!("error[E-DB-003]: database configuration could not be read: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let credentials = match zelyra_database::ParsedDatabaseCredentials::parse(&url) {
+        Ok(credentials) => credentials,
+        Err(_) => {
+            eprintln!("error[E-DB-003]: database connection URL is invalid");
+            eprintln!("hint: use mariadb:// or postgres:// with a host, port, and database name");
+            return ExitCode::from(1);
+        }
+    };
+    if credentials.backend != expected.backend() {
+        eprintln!(
+            "error[E-DB-003]: configured URL backend does not match the declared database engine"
+        );
+        return ExitCode::from(1);
+    }
+    println!("configuration: pass (source values are not displayed)");
+    println!("connection URL: pass (credentials hidden)");
+
+    let live = match inspect_for_backend(expected.backend(), &url) {
+        Ok(live) => live,
+        Err(error) => {
+            let (category, hint) = database_connection_failure(&error.to_string());
+            eprintln!("connection/authentication/database: failed ({category})");
+            eprintln!("hint: {hint}");
+            return ExitCode::from(1);
+        }
+    };
+    println!("server, authentication, and database: pass");
+
+    let permissions_ok = match expected.backend() {
+        Backend::MariaDb => query_mariadb(&url, "SHOW GRANTS")
+            .map(|grants| mariadb_schema_permissions_sufficient(&grants, &credentials.database))
+            .unwrap_or(false),
+        Backend::Postgres => zelyra_database::query_postgres(
+            &url,
+            "SELECT (has_database_privilege(current_user, current_database(), 'CONNECT') AND has_schema_privilege(current_user, 'public', 'USAGE') AND has_schema_privilege(current_user, 'public', 'CREATE'))::text",
+        )
+        .map(|result| result.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false),
+        Backend::Sqlite => true,
+    };
+    if permissions_ok {
+        println!("schema permissions: pass (schema changes are permitted)");
+    } else {
+        eprintln!("schema permissions: failed or could not be determined");
+        eprintln!("hint: grant the application account CREATE, ALTER, INDEX, and REFERENCES on this database/schema");
+    }
+
+    let missing_tables = expected
+        .tables
+        .iter()
+        .filter(|table| {
+            !live
+                .tables
+                .iter()
+                .any(|existing| existing.name.eq_ignore_ascii_case(&table.name))
+        })
+        .map(|table| table.name.as_str())
+        .collect::<Vec<_>>();
+    if missing_tables.is_empty() {
+        println!("initialization: pass (declared tables are present)");
+    } else {
+        eprintln!(
+            "initialization: incomplete ({} declared table(s) are missing)",
+            missing_tables.len()
+        );
+        eprintln!("hint: review `zelyra db plan {path}` and run `zelyra db setup {path}` to initialize the schema");
+    }
+    if permissions_ok && missing_tables.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn mariadb_schema_permissions_sufficient(grants: &str, database: &str) -> bool {
+    let database = database.to_ascii_lowercase();
+    let mut permissions = HashSet::new();
+    for line in grants.lines() {
+        let line = line.trim();
+        let Some(grant) = line
+            .strip_prefix("GRANT ")
+            .or_else(|| line.strip_prefix("grant "))
+        else {
+            continue;
+        };
+        let Some((privileges, scope_and_grantee)) = grant
+            .split_once(" ON ")
+            .or_else(|| grant.split_once(" on "))
+        else {
+            continue;
+        };
+        let scope = scope_and_grantee
+            .split_once(" TO ")
+            .or_else(|| scope_and_grantee.split_once(" to "))
+            .map(|(scope, _)| scope.trim().replace('`', "").to_ascii_lowercase());
+        let Some(scope) = scope else {
+            continue;
+        };
+        if scope != "*.*" && scope != format!("{database}.*") {
+            continue;
+        }
+        if privileges.trim().eq_ignore_ascii_case("ALL PRIVILEGES") {
+            return true;
+        }
+        permissions.extend(
+            privileges
+                .split(',')
+                .map(|privilege| privilege.trim().to_ascii_uppercase()),
+        );
+    }
+    ["CREATE", "ALTER", "INDEX", "REFERENCES"]
+        .iter()
+        .all(|permission| permissions.contains(*permission))
+}
+
+fn database_connection_failure(message: &str) -> (&'static str, &'static str) {
+    let message = message.to_ascii_lowercase();
+    if [
+        "connection refused",
+        "could not connect",
+        "can't connect",
+        "no servers could be reached",
+        "timed out",
+        "timeout",
+        "no route to host",
+        "network is unreachable",
+    ]
+    .iter()
+    .any(|marker| message.contains(marker))
+    {
+        return (
+            "server unreachable",
+            "verify that the database server is running and the configured host and port are reachable",
+        );
+    }
+    if [
+        "access denied",
+        "authentication failed",
+        "password authentication failed",
+        "no password supplied",
+    ]
+    .iter()
+    .any(|marker| message.contains(marker))
+    {
+        return (
+            "authentication failed",
+            "verify the database username and password in `.env`; credentials are not shown",
+        );
+    }
+    if [
+        "unknown database",
+        "database does not exist",
+        "database \"",
+        "does not exist",
+    ]
+    .iter()
+    .any(|marker| message.contains(marker))
+    {
+        return (
+            "database missing",
+            "create the named database with an administrator-approved database operation, then rerun this read-only check",
+        );
+    }
+    if [
+        "permission denied",
+        "not enough privileges",
+        "insufficient privilege",
+    ]
+    .iter()
+    .any(|marker| message.contains(marker))
+    {
+        return (
+            "permissions missing",
+            "grant the application account the required database/schema permissions",
+        );
+    }
+    ("connection failed", "verify the database server, access credentials, and database name; detailed driver output is omitted to protect secrets")
+}
+
 pub(super) fn database_command(mut args: impl Iterator<Item = String>) -> ExitCode {
     let Some(subcommand) = args.next() else {
         database_usage();
@@ -2406,6 +2647,7 @@ pub(super) fn database_command(mut args: impl Iterator<Item = String>) -> ExitCo
         return ExitCode::from(1);
     }
     match subcommand.as_str() {
+        "check" => database_check(&path, &schema),
         "create" => {
             println!("{}", schema.create_sql());
             ExitCode::SUCCESS
@@ -2417,16 +2659,28 @@ pub(super) fn database_command(mut args: impl Iterator<Item = String>) -> ExitCo
                     subcommand
                 );
                 if subcommand == "setup" {
-                    let scheme = if schema_backend_name(&schema) == "mysql" {
-                        "mysql"
-                    } else {
-                        "mariadb"
+                    let scheme = match schema.backend() {
+                        Backend::Postgres => "postgresql",
+                        Backend::MariaDb
+                            if schema.database.as_ref().is_some_and(|database| {
+                                database.engine.eq_ignore_ascii_case("mysql")
+                            }) =>
+                        {
+                            "mysql"
+                        }
+                        Backend::MariaDb => "mariadb",
+                        Backend::Sqlite => "sqlite",
                     };
-                    eprintln!("hint: set a {scheme} URL without committing it to source control");
+                    let port = if schema.backend() == Backend::Postgres {
+                        5432
+                    } else {
+                        3306
+                    };
+                    let user_placeholder = if scheme == "mysql" { "user" } else { "<user>" };
+                    eprintln!("hint: add the connection URL to the project `.env`; Zelyra loads it automatically and `.env` is ignored by Git");
                     eprintln!(
-                        "  export DATABASE_URL='{scheme}://user:<password>@127.0.0.1:3306/my_app'"
+                        "  DATABASE_URL={scheme}://{user_placeholder}:<password>@127.0.0.1:{port}/<database>"
                     );
-                    eprintln!("  # PowerShell: $env:DATABASE_URL = '{scheme}://user:<password>@127.0.0.1:3306/my_app'");
                 }
                 return ExitCode::from(1);
             };
@@ -2436,13 +2690,8 @@ pub(super) fn database_command(mut args: impl Iterator<Item = String>) -> ExitCo
                     Err(_) => create_mariadb_database(&url)
                         .and_then(|()| apply_mariadb(&url, &schema.create_sql())),
                 },
+                Backend::Postgres => apply_postgres(&url, &schema.create_sql()),
                 Backend::Sqlite => apply_sqlite(&url, &schema.create_sql()),
-                Backend::Postgres => Err(zelyra_database::DatabaseError {
-                    message: format!(
-                        "db {} currently supports MariaDB/MySQL and SQLite; use db apply for PostgreSQL",
-                        subcommand
-                    ),
-                }),
             };
             match result {
                 Ok(()) => {
@@ -2450,7 +2699,8 @@ pub(super) fn database_command(mut args: impl Iterator<Item = String>) -> ExitCo
                     ExitCode::SUCCESS
                 }
                 Err(error) => {
-                    eprintln!("error[E-DB-005]: {error}");
+                    eprintln!("error[E-DB-005]: {}", safe_database_error(&error, &url));
+                    eprintln!("hint: run `zelyra db check {path}` for a credential-safe diagnosis");
                     ExitCode::from(1)
                 }
             }
@@ -2462,7 +2712,7 @@ pub(super) fn database_command(mut args: impl Iterator<Item = String>) -> ExitCo
                     ExitCode::SUCCESS
                 }
                 Err(error) => {
-                    eprintln!("error[E-DB-002]: {error}");
+                    eprintln!("error[E-DB-002]: {}", safe_database_error(&error, &url));
                     ExitCode::from(1)
                 }
             },
@@ -2488,7 +2738,7 @@ pub(super) fn database_command(mut args: impl Iterator<Item = String>) -> ExitCo
             let live = match inspect_for_backend(schema.backend(), &url) {
                 Ok(current) => current,
                 Err(error) => {
-                    eprintln!("error[E-DB-002]: {error}");
+                    eprintln!("error[E-DB-002]: {}", safe_database_error(&error, &url));
                     return ExitCode::from(1);
                 }
             };
@@ -2529,7 +2779,7 @@ pub(super) fn database_command(mut args: impl Iterator<Item = String>) -> ExitCo
             match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
-                    eprintln!("error[E-DB-005]: {error}");
+                    eprintln!("error[E-DB-005]: {}", safe_database_error(&error, &url));
                     ExitCode::from(1)
                 }
             }
@@ -2556,7 +2806,7 @@ pub(super) fn database_command(mut args: impl Iterator<Item = String>) -> ExitCo
                 Some(url) => match inspect_for_backend(schema.backend(), &url) {
                     Ok(current) => current,
                     Err(error) => {
-                        eprintln!("error[E-DB-002]: {error}");
+                        eprintln!("error[E-DB-002]: {}", safe_database_error(&error, &url));
                         return ExitCode::from(1);
                     }
                 },
@@ -2670,7 +2920,7 @@ pub(super) fn database_command(mut args: impl Iterator<Item = String>) -> ExitCo
                 return match result {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(error) => {
-                        eprintln!("error[E-DB-005]: {error}");
+                        eprintln!("error[E-DB-005]: {}", safe_database_error(&error, &url));
                         ExitCode::from(1)
                     }
                 };
@@ -2678,7 +2928,7 @@ pub(super) fn database_command(mut args: impl Iterator<Item = String>) -> ExitCo
             let current = match inspect_for_backend(schema.backend(), &url) {
                 Ok(current) => current,
                 Err(error) => {
-                    eprintln!("error[E-DB-002]: {error}");
+                    eprintln!("error[E-DB-002]: {}", safe_database_error(&error, &url));
                     return ExitCode::from(1);
                 }
             };
@@ -2855,9 +3105,17 @@ pub(super) fn database_command(mut args: impl Iterator<Item = String>) -> ExitCo
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     if let Some(message) = error.message.strip_prefix("E-DB-007: ") {
-                        eprintln!("error[E-DB-007]: {message}");
+                        eprintln!(
+                            "error[E-DB-007]: {}",
+                            safe_database_error(
+                                &zelyra_database::DatabaseError {
+                                    message: message.to_owned()
+                                },
+                                &url
+                            )
+                        );
                     } else {
-                        eprintln!("error[E-DB-005]: {error}");
+                        eprintln!("error[E-DB-005]: {}", safe_database_error(&error, &url));
                     }
                     ExitCode::from(1)
                 }
@@ -3141,7 +3399,7 @@ fn database_query(path: &str, args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("error[E-CLI-DB-006]: {error}");
+            eprintln!("error[E-CLI-DB-006]: {}", safe_database_error(&error, &url));
             ExitCode::from(1)
         }
     }
@@ -3844,6 +4102,39 @@ pub(super) fn inspect_for_backend(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn database_driver_diagnostics_redact_raw_and_encoded_credentials() {
+        let url = "postgresql://app%20user:p%40ss%3Aword@127.0.0.1:5432/accounts";
+        let error = zelyra_database::DatabaseError {
+            message: "failed for app user with p@ss:word (postgresql://app%20user:p%40ss%3Aword@127.0.0.1:5432/accounts)".into(),
+        };
+        let safe = safe_database_error(&error, url);
+        assert!(!safe.contains("app user"));
+        assert!(!safe.contains("p@ss:word"));
+        assert!(!safe.contains("p%40ss%3Aword"));
+        assert!(safe.contains("[redacted]"));
+    }
+
+    #[test]
+    fn mariadb_schema_permission_check_respects_grant_scope() {
+        assert!(mariadb_schema_permissions_sufficient(
+            "GRANT ALL PRIVILEGES ON `accounts`.* TO 'app'@'%';",
+            "accounts"
+        ));
+        assert!(mariadb_schema_permissions_sufficient(
+            "GRANT CREATE, ALTER ON *.* TO 'app'@'%';\nGRANT INDEX, REFERENCES ON `accounts`.* TO 'app'@'%';",
+            "accounts"
+        ));
+        assert!(!mariadb_schema_permissions_sufficient(
+            "GRANT ALL PRIVILEGES ON `other`.* TO 'app'@'%';",
+            "accounts"
+        ));
+        assert!(!mariadb_schema_permissions_sufficient(
+            "GRANT SELECT, CREATE, ALTER, INDEX, REFERENCES ON `accounts_archive`.* TO 'app'@'%';",
+            "accounts"
+        ));
+    }
 
     fn migration_schema(columns: Vec<zelyra_database::Column>) -> Schema {
         Schema {

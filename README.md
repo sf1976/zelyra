@@ -11,7 +11,7 @@ for database-backed business and web applications. It brings schema-aware SQL,
 forms, CRUD, views, and application logic together while keeping ordinary code
 and native SQL available.
 
-> **Stable release 1.8.0 · 1.9.0 in development · language compatibility line: 0.1** · [GitHub release](https://github.com/sf1976/zelyra/releases/tag/v1.8.0)
+> **Stable release 1.9.0 · 1.9.1 in development · language compatibility line: 0.1** · [GitHub release](https://github.com/sf1976/zelyra/releases/tag/v1.9.0)
 >
 > Compiler checks and the verifier cover defined scopes. They do not prove arbitrary applications correct or establish legal compliance (`ASSUMED`). Review the documented support and limits for each workflow before deployment.
 
@@ -20,9 +20,12 @@ semantic security diffs, signed deployment bundles, and value-free decision
 traces. AST remains the default. Bytecode and pure integer WebAssembly
 extensions are opt-in. [1.8.0 release notes and examples](docs/release-notes/1.8.0.en.md).
 
-The `1.9.0` branch is still in development and is not a release. Its
-verification, resilience, migration, Studio, and operations work remains
-subject to the open gates in the [1.9.0 notes](docs/release-notes/1.9.0.en.md).
+The `1.9.1` maintenance release is in development. It addresses interactive
+console output and adds project initialization with native `.env` support and
+database diagnostics. It remains unreleased until its release gates pass; see
+the [1.9.1 release notes](docs/release-notes/1.9.1.en.md). The preceding
+1.9.0 work and its documented boundaries are recorded in the
+[1.9.0 notes](docs/release-notes/1.9.0.en.md).
 
 The 1.7.0 release adds static information flow control (`@pii`,
 `@secret`, `@redact`, `redact(...)` with `E-PRIVACY-001`), the compiler-derived GDPR catalog

@@ -86,6 +86,7 @@ pub struct DatabaseExecution<'a> {
 struct ExecutionHost {
     database_url: Option<String>,
     host_services: Arc<dyn HostServices>,
+    stream_console_output: bool,
 }
 
 /// Execute one function from verified MIR.
@@ -178,6 +179,7 @@ pub fn execute_function_captured_with_host_services_and_policy(
         ExecutionHost {
             database_url: None,
             host_services,
+            stream_console_output: false,
         },
     )
 }
@@ -227,6 +229,59 @@ pub fn execute_function_captured_with_database_and_host_services_and_policy(
         ExecutionHost {
             database_url: Some(database.url.to_owned()),
             host_services: database.host_services,
+            stream_console_output: false,
+        },
+    )
+}
+
+/// Execute MIR while sending each `print()` value to the host immediately.
+/// Captured output remains available through the non-streaming APIs.
+pub fn execute_function_streaming_captured_with_host_services_and_policy(
+    program: &MirProgram,
+    name: &str,
+    arguments: Vec<Value>,
+    limits: ExecutionLimits,
+    grants: Option<&HashSet<String>>,
+    runtime_policy: Option<&RuntimePolicy>,
+    host_services: Arc<dyn HostServices>,
+) -> ExecutionOutcome {
+    execute_function_captured_with_host_services_and_database_url(
+        program,
+        name,
+        arguments,
+        limits,
+        grants,
+        runtime_policy,
+        ExecutionHost {
+            database_url: None,
+            host_services,
+            stream_console_output: true,
+        },
+    )
+}
+
+/// Database-enabled streaming counterpart to
+/// [`execute_function_captured_with_database_and_host_services_and_policy`].
+pub fn execute_function_streaming_captured_with_database_and_host_services_and_policy(
+    program: &MirProgram,
+    name: &str,
+    arguments: Vec<Value>,
+    limits: ExecutionLimits,
+    grants: Option<&HashSet<String>>,
+    runtime_policy: Option<&RuntimePolicy>,
+    database: DatabaseExecution<'_>,
+) -> ExecutionOutcome {
+    execute_function_captured_with_host_services_and_database_url(
+        program,
+        name,
+        arguments,
+        limits,
+        grants,
+        runtime_policy,
+        ExecutionHost {
+            database_url: Some(database.url.to_owned()),
+            host_services: database.host_services,
+            stream_console_output: true,
         },
     )
 }
@@ -297,6 +352,7 @@ fn execute_function_captured_with_host_services_and_database_url(
                     package_settings: runtime_policy
                         .and_then(|policy| policy.package_settings.clone()),
                     host_services: execution_host.host_services,
+                    stream_console_output: execution_host.stream_console_output,
                     transactional_query: None,
                     early_return: None,
                     output: Arc::new(Mutex::new(Vec::new())),
@@ -369,6 +425,7 @@ struct Machine<'program, 'tx> {
     mail_policy: Option<MailPolicy>,
     package_settings: Option<PackageSettings>,
     host_services: Arc<dyn HostServices>,
+    stream_console_output: bool,
     transactional_query: Option<&'tx mut MirTransactionalQuery<'tx>>,
     early_return: Option<Value>,
     output: Arc<Mutex<Vec<String>>>,
@@ -692,6 +749,7 @@ impl<'program, 'tx> Machine<'program, 'tx> {
             mail_policy: self.mail_policy.clone(),
             package_settings: self.package_settings.clone(),
             host_services: Arc::clone(&self.host_services),
+            stream_console_output: self.stream_console_output,
             transactional_query: None,
             early_return: None,
             output: Arc::clone(&self.output),
@@ -1251,6 +1309,7 @@ impl<'program, 'tx> Machine<'program, 'tx> {
                 mail_policy: self.mail_policy.clone(),
                 package_settings: self.package_settings.clone(),
                 host_services: Arc::clone(&self.host_services),
+                stream_console_output: self.stream_console_output,
                 transactional_query: Some(tx),
                 early_return: None,
                 output: Arc::clone(&self.output),
@@ -1748,10 +1807,19 @@ impl<'program, 'tx> Machine<'program, 'tx> {
                     return Err(runtime_error(span, "`print` expects one argument"));
                 }
                 let value = self.expression(args[0], locals, depth, span)?;
-                self.output
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(value.output());
+                let line = value.output();
+                if self.stream_console_output {
+                    self.host_services
+                        .write_console_output(&line)
+                        .map_err(|error| {
+                            runtime_error(span, format!("console output failed: {error}"))
+                        })?;
+                } else {
+                    self.output
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(line);
+                }
                 Ok(Value::Unit)
             }
             MirExpressionKind::Call {
@@ -3590,20 +3658,15 @@ pub(crate) fn match_pattern(
         MirPatternKind::Char(expected) => {
             matches!(value, Value::Char(actual) if actual == expected)
         }
-        MirPatternKind::Constructor { name, inner } => {
-            let payload = match (name.as_str(), value) {
-                ("Some", Value::Option(Some(value))) => Some(value.as_ref()),
-                ("None", Value::Option(None)) => return inner.is_none(),
-                ("Ok", Value::Result(Ok(value))) => Some(value.as_ref()),
-                ("Err", Value::Result(Err(value))) => Some(value.as_ref()),
-                _ => None,
-            };
-            match (inner, payload) {
-                (None, None) => true,
-                (Some(inner), Some(payload)) => match_pattern(inner, payload, bindings),
-                _ => false,
-            }
-        }
+        MirPatternKind::Constructor { name, inner } => match (name.as_str(), value) {
+            ("Some", Value::Option(Some(payload)))
+            | ("Ok", Value::Result(Ok(payload)))
+            | ("Err", Value::Result(Err(payload))) => inner
+                .as_deref()
+                .is_some_and(|inner| match_pattern(inner, payload, bindings)),
+            ("None", Value::Option(None)) => inner.is_none(),
+            _ => false,
+        },
         MirPatternKind::EnumVariant { enum_name, variant } => matches!(
             value,
             Value::Enum {

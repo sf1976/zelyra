@@ -20,6 +20,46 @@ process environment → .env → zelyra.toml → safe defaults
 
 Secrets are never printed by `zelyra config`.
 
+## Project-wide CLI `.env` support
+
+`zelyra init` creates a protected, initially empty `.env`, a placeholder-only
+`.env.example`, and a `.gitignore` entry for `.env`. New files receive mode
+`0600` on Unix. Existing project files are kept. An interactive terminal can
+optionally configure MariaDB or PostgreSQL; password input is hidden. A
+separate interactive confirmation can test the connection and then initialize
+the declared schema. Without that confirmation, `init` does not change a
+database. `--no-db` disables the optional question;
+`--db mariadb|postgres --non-interactive` uses the documented `ZELYRA_DB_*`
+values and never contacts a server.
+
+The CLI loads key/value entries from the project root `.env` for `zelyra run`,
+`db setup`, `db check`, `test`, `check`, and `build`. It locates the project
+root from the source path and its parent directories, including when invoked
+from a subdirectory. Blank lines, comments, `export KEY=...`, single and double
+quotes, escape sequences in double quotes, and inline comments are supported.
+Explicit process environment variables keep precedence, followed by `.env`,
+then documented defaults. Values are not embedded in binaries.
+
+Database-backed `zelyra test` runs use only `ZELYRA_TEST_DATABASE_URL`. They
+never fall back to `DATABASE_URL` or the regular named application connection.
+This prevents an accidentally configured production connection from being
+reused automatically as a test database. Set `ZELYRA_TEST_DATABASE_URL` only
+to an explicitly designated disposable test database.
+
+| Variable | Default | Classification | Use |
+|---|---:|---|---|
+| `ZELYRA_DB_HOST` | `127.0.0.1` | configuration | `zelyra init --db ... --non-interactive` |
+| `ZELYRA_DB_PORT` | MariaDB `3306`, PostgreSQL `5432` | configuration | Non-interactive database initialization |
+| `ZELYRA_DB_NAME` | project directory name | configuration | Non-interactive database initialization |
+| `ZELYRA_DB_USER` | `zelyra` | configuration | Non-interactive database initialization |
+| `ZELYRA_DB_PASSWORD` | empty when unset | secret | Non-interactive initialization only; never pass as a CLI argument |
+| `ZELYRA_TEST_DATABASE_URL` | unset | secret | Exclusive database connection for `zelyra test` |
+
+`zelyra db check` is read-only. It checks URL shape, connection,
+authentication, database existence, known schema permissions, and whether
+declared tables exist. The permission check does not prove that every future
+schema change will be supported or permitted.
+
 ## Feature switches
 
 Feature switches are optional. Without `[features]`, the currently supported
@@ -105,9 +145,9 @@ scheduling remains an explicit operator action. See [commands and schedules](tas
 | `ZELYRA_LEVEL` | `learn`, `work` | `learn` | `work` | Not a secret or permission; `learn` shows the learning guide and `work` hides it |
 
 For `zelyra serve`, precedence is the process environment, then the project's
-`.env`, then the serve fallback. The server automatically reads only these two UI settings from
-`.env`; other values such as `DATABASE_URL` must still be explicitly exported
-or injected by Compose. Values must be exactly `de`/`en` and `learn`/`work`.
+`.env`, then the serve fallback. The CLI process loads project `.env` values
+before starting; Compose receives values through its declared container
+environment. Values must be exactly `de`/`en` and `learn`/`work`.
 Invalid values produce a configuration error instead of being silently ignored.
 
 Affected commands and runtime surfaces: `zelyra serve`, the MariaDB project
