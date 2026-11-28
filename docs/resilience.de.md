@@ -24,6 +24,7 @@ Inbox nicht gespeichert.
 
 Das ergibt at-least-once Zustellung mit idempotenter lokaler Verarbeitung, keine
 exakt-einmaligen externen Seiteneffekte. E-Mail, HTTP-Aufrufe und andere fremde
-Systeme benötigen eigene Idempotenzschlüssel oder eine Outbox. Der aktuelle
-Outbox-Worker bleibt MariaDB-spezifisch; PostgreSQL-Outbox-Parität und
-Fault-Injection für Prozessabbruch bleiben offene 1.9-Arbeit.
+Systeme benötigen eigene Idempotenzschlüssel oder eine Outbox. Die Inbox-Tests
+simulieren Prozessabbruch vor Commit. Der aktuelle Outbox-Worker bleibt
+MariaDB-spezifisch; PostgreSQL-Outbox-Parität und Crash-/Lease-Fault-Injection
+für den Worker bleiben offene 1.9-Arbeit.

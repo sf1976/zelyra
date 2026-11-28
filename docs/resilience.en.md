@@ -23,6 +23,7 @@ ASCII identifiers; payloads are not stored in the inbox.
 
 This provides at-least-once delivery with idempotent local processing, not
 exactly-once external side effects. Email, HTTP calls, and other external
-systems need their own idempotency keys or an outbox. The current outbox worker
-remains MariaDB-specific; PostgreSQL outbox parity and process-crash fault
+systems need their own idempotency keys or an outbox. Inbox tests simulate a
+process crash before commit. The current outbox worker remains
+MariaDB-specific; PostgreSQL outbox parity and worker crash/lease fault
 injection remain open 1.9 work.

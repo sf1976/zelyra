@@ -111,6 +111,7 @@ fn validate_key(label: &str, key: &str, allow_dot: bool) -> Result<(), DatabaseE
 mod tests {
     use super::*;
     use std::env;
+    use std::process::{Command, Stdio};
     use std::sync::{Arc, Barrier};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -140,6 +141,20 @@ mod tests {
     fn inbox_receipt_and_local_mutation_are_atomic_and_idempotent() {
         let database_url =
             env::var("ZELYRA_TEST_DATABASE_URL").expect("disposable database URL required");
+        if let Ok(event_id) = env::var("ZELYRA_INBOX_CRASH_EVENT_ID") {
+            let table = env::var("ZELYRA_INBOX_EFFECT_TABLE")
+                .expect("crash child requires the temporary effect table");
+            ensure_inbox(&database_url).unwrap();
+            let _: Result<InboxEventOutcome<()>, DatabaseError> =
+                process_event_once(&database_url, "orders.v1", &event_id, |transaction| {
+                    transaction.execute(&Query {
+                        sql: format!("INSERT INTO {table} (event_id) VALUES (:event_id)"),
+                        params: vec![("event_id".into(), QueryValue::String(event_id.clone()))],
+                    })?;
+                    std::process::abort();
+                });
+            panic!("crash injection child unexpectedly returned");
+        }
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock after epoch")
@@ -169,6 +184,34 @@ mod tests {
             table: table.clone(),
         };
         ensure_inbox(&database_url).unwrap();
+
+        let crash_event_id = format!("crash-{suffix}");
+        let crash_status = Command::new(env::current_exe().expect("test executable path"))
+            .args([
+                "--exact",
+                "inbox::tests::inbox_receipt_and_local_mutation_are_atomic_and_idempotent",
+                "--ignored",
+            ])
+            .env("ZELYRA_INBOX_CRASH_EVENT_ID", &crash_event_id)
+            .env("ZELYRA_INBOX_EFFECT_TABLE", &table)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("crash injection child should start");
+        assert!(!crash_status.success(), "crash injection child must abort");
+        let crash_retry =
+            process_event_once(&database_url, "orders.v1", &crash_event_id, |transaction| {
+                transaction.execute(&Query {
+                    sql: format!("INSERT INTO {table} (event_id) VALUES (:event_id)"),
+                    params: vec![(
+                        "event_id".into(),
+                        QueryValue::String(crash_event_id.clone()),
+                    )],
+                })?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(crash_retry, InboxEventOutcome::Processed(()));
 
         let rollback =
             process_event_once(&database_url, "orders.v1", "rolled-back", |transaction| {
@@ -267,6 +310,6 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
-        assert_eq!(effects.rows.len(), 3);
+        assert_eq!(effects.rows.len(), 4);
     }
 }
