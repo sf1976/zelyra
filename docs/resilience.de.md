@@ -25,6 +25,26 @@ Inbox nicht gespeichert.
 Das ergibt at-least-once Zustellung mit idempotenter lokaler Verarbeitung, keine
 exakt-einmaligen externen Seiteneffekte. E-Mail, HTTP-Aufrufe und andere fremde
 Systeme benötigen eigene Idempotenzschlüssel oder eine Outbox. Die Inbox-Tests
-simulieren Prozessabbruch vor Commit. Der aktuelle Outbox-Worker bleibt
-MariaDB-spezifisch; PostgreSQL-Outbox-Parität und Crash-/Lease-Fault-Injection
-für den Worker bleiben offene 1.9-Arbeit.
+simulieren Prozessabbruch vor Commit.
+
+# Dauerhafte Outbox-Zustellung
+
+`zelyra_database::outbox` unterstützt MariaDB und PostgreSQL. Die interne
+Tabelle wird ausdrücklich mit `ensure_outbox(database_url)` eingerichtet.
+`enqueue_postgres_event` fügt ein validiertes Ereignis einer
+`DecisionTransaction` hinzu, damit PostgreSQL-Fachänderung und Ereignis
+gemeinsam committen oder zurückrollen. MariaDB-Aufrufer können
+`enqueue_mariadb_event` mit der bisherigen MariaDB-Transaktions-API verwenden.
+Das backendneutrale `enqueue_event_once` unterstützt stabile Ereignis-IDs und
+weist eine Wiederverwendung derselben ID mit anderen Daten ab.
+
+`run_outbox_once` und `run_outbox_once_for_project` verarbeiten auf ausdrücklichen
+Aufruf höchstens ein Ereignis. Claims verwenden Zeilensperren und begrenzte
+Leases; ein fehlgeschlagener Handler wird mit gedeckeltem Backoff erneut
+aufgerufen, nach dem Versuchslimit als ausgeschöpft markiert und kann nach
+ausdrücklicher Betreiberaktion wieder freigegeben werden. Die Zustellung erfolgt
+mindestens einmal; Handler müssen deshalb idempotent bleiben.
+`inspect_outbox_page` gibt begrenzte Metadaten ohne gespeicherte Nutzdaten aus.
+Die MariaDB- und PostgreSQL-Integrationstests decken atomaren Commit/Rollback,
+Wiederholungen, parallele oder abgestürzte Worker, Wiederaufnahme nach
+Lease-Ablauf und gefilterte Zeitplanmetadaten ab.

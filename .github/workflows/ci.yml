@@ -452,6 +452,10 @@ jobs:
           DATABASE_URL: postgres://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_ci
           ZELYRA_DB_POOL_MAX_SIZE: '1'
         run: cargo test --locked -p zelyra-database --lib decision_transactions_commit_rollback_unwind_and_deadline_on_native_backend -- --ignored --nocapture
+      - name: Verify PostgreSQL outbox transaction, retry, and crash recovery parity
+        env:
+          ZELYRA_TEST_DATABASE_URL: postgres://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_ci
+        run: cargo test --locked -p zelyra-database --lib postgres_outbox_transactions_retries_and_crash_recovery -- --ignored --nocapture
       - name: Verify native dates, times, UTC milliseconds, and legacy schemas on PostgreSQL
         env:
           DATABASE_URL: postgres://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_ci

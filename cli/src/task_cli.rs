@@ -103,7 +103,7 @@ pub(super) fn start_resident_scheduler(
                             "fingerprint": fingerprint,
                         }).to_string(),
                     };
-                    if let Err(error) = zelyra_database::outbox::enqueue_mariadb_event_once(
+                    if let Err(error) = zelyra_database::outbox::enqueue_event_once(
                         &database_url,
                         &event,
                     ) {
@@ -160,7 +160,7 @@ pub(super) fn start_stale_schedule_cleanup(
                 eprintln!("zelyra scheduler: stale-job cleanup skipped because project identity is unavailable");
                 return;
             };
-            if let Err(error) = zelyra_database::outbox::cancel_pending_mariadb_schedule_jobs(
+            if let Err(error) = zelyra_database::outbox::cancel_pending_schedule_jobs(
                 &database_url,
                 &project_id,
             ) {
@@ -262,7 +262,7 @@ fn run_schedule_worker_loop(entry: &str, database_url: &str, timeout: std::time:
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
         );
-        match zelyra_database::outbox::run_mariadb_outbox_once_for_project(
+        match zelyra_database::outbox::run_outbox_once_for_project(
             database_url,
             &handlers,
             &token,
@@ -917,7 +917,7 @@ pub(super) fn schedule_command(mut args: impl Iterator<Item = String>) -> ExitCo
                 );
                 return ExitCode::from(1);
             };
-            let page = match zelyra_database::outbox::inspect_mariadb_schedule_jobs_page(
+            let page = match zelyra_database::outbox::inspect_schedule_jobs_page(
                 &database_url,
                 &project_id,
                 limit,
@@ -1233,7 +1233,7 @@ pub(super) fn setup_declared_schedules(
                         let project_id = schedule_project_identity(&entry).ok_or_else(|| {
                             "cannot determine canonical schedule project identity".to_owned()
                         })?;
-                        zelyra_database::outbox::cancel_pending_mariadb_schedule_jobs(
+                        zelyra_database::outbox::cancel_pending_schedule_jobs(
                             &database_url,
                             &project_id,
                         )
@@ -1272,7 +1272,7 @@ pub(super) fn setup_declared_schedules(
         outbox_cli::project_outbox_database_url(&entry, &schema)?.ok_or_else(|| {
             "durable project schedules require a configured MariaDB database URL".to_owned()
         })?;
-    zelyra_database::outbox::ensure_mariadb_outbox(&database_url)
+    zelyra_database::outbox::ensure_outbox(&database_url)
         .map_err(|error| format!("could not initialize durable schedule jobs: {error}"))?;
     messages.push("durable schedule job store is ready (repeat-safe MariaDB outbox setup)".into());
 

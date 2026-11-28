@@ -11278,8 +11278,7 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        if let Err(error) = zelyra_database::outbox::ensure_mariadb_outbox(&scheduler_database_url)
-        {
+        if let Err(error) = zelyra_database::outbox::ensure_outbox(&scheduler_database_url) {
             diagnostic(
                 &path,
                 "E-TASK-004",

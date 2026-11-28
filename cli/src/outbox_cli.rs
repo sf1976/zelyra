@@ -126,7 +126,7 @@ pub(super) fn outbox_command(mut args: impl Iterator<Item = String>) -> ExitCode
     };
 
     match action.as_str() {
-        "setup" => match zelyra_database::outbox::ensure_mariadb_outbox(&database_url) {
+        "setup" => match zelyra_database::outbox::ensure_outbox(&database_url) {
             Ok(()) => {
                 println!("MariaDB outbox is ready");
                 ExitCode::SUCCESS
@@ -136,7 +136,7 @@ pub(super) fn outbox_command(mut args: impl Iterator<Item = String>) -> ExitCode
                 ExitCode::from(1)
             }
         },
-        "list" => match zelyra_database::outbox::inspect_mariadb_outbox(&database_url, limit) {
+        "list" => match zelyra_database::outbox::inspect_outbox(&database_url, limit) {
             Ok(events) => {
                 print_events(&events, format == "json");
                 ExitCode::SUCCESS
@@ -150,7 +150,7 @@ pub(super) fn outbox_command(mut args: impl Iterator<Item = String>) -> ExitCode
             }
         },
         "run" => run_outbox_worker(&path, &database_url, &handler_specs, once, lease_seconds),
-        "requeue" => match zelyra_database::outbox::requeue_exhausted_mariadb_event(
+        "requeue" => match zelyra_database::outbox::requeue_exhausted_event(
             &database_url,
             event_id.as_deref().expect("requeue event id was parsed"),
         ) {
@@ -303,7 +303,7 @@ pub(super) fn run_outbox_worker(
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
         );
-        let result = match zelyra_database::outbox::run_mariadb_outbox_once(
+        let result = match zelyra_database::outbox::run_outbox_once(
             database_url,
             &handlers,
             &lease_token,
