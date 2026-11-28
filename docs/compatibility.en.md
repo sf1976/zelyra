@@ -1,23 +1,27 @@
 # Compatibility policy and format versions
 
-**Scope:** working compatibility policy for development after 0.4.0. This
+**Scope:** working compatibility policy for development after 1.8.0. This
 document records current guarantees and proposals; it adds no guarantee beyond
 the exact published release.
 
 ## Published baseline
 
-The authoritative published baseline is [`v0.4.0`](https://github.com/sf1976/zelyra/releases/tag/v0.4.0),
-source commit [`507c29e95084a59029d6b436bd69d9132c3a8937`](https://github.com/sf1976/zelyra/commit/507c29e95084a59029d6b436bd69d9132c3a8937).
-It is the current stable release. A stable release does not make every
-experimental command, generated format, or JSON field a compatibility promise;
-use the interface table below and the exact tag when checking support. Work
-after this baseline belongs to the separate 0.5.0 development branch.
+The current stable baseline is [`v1.8.0`](https://github.com/sf1976/zelyra/releases/tag/v1.8.0),
+source commit [`576c68733c4728a64ef74c2c0032047c23ab25cb`](https://github.com/sf1976/zelyra/commit/576c68733c4728a64ef74c2c0032047c23ab25cb).
+Earlier releases remain relevant to their published language and artifact
+contracts. A stable release does not make every experimental command,
+generated format, or JSON field a compatibility promise; use the interface
+table and exact release tag when checking support.
 
 Until a format is explicitly declared stable and covered by a published
 release, treat it as experimental. A Git tag version, a local binary version,
 and a format version are distinct pieces of information.
 
-## Actual format state in the repository
+## Earlier published format contracts
+
+The following rows record contracts introduced by earlier releases that
+remain relevant to existing projects. They are not a complete inventory of
+the current CLI or proof interfaces.
 
 | Interface | Verified current state | Meaning |
 |---|---|---|
@@ -39,6 +43,23 @@ and a format version are distinct pieces of information.
 These version fields were verified in the implementation in
 `cli/src/main.rs`, `cli/src/edit.rs`, and the CLI tests. The module bundle
 version must not be confused with the general CLI `schema_version`.
+
+## Additional formats published in 1.8.0
+
+| Interface | Version and verified behavior | Boundary |
+|---|---|---|
+| `zelyra-proof.json` | Numeric `schema_version: 1`; sorted source hashes, snapshot hash, six fixed evidence classes, explicit assumptions and boundaries, and typed observations | The independent checker verifies structure, source binding, and evidence consistency. Compiler observations remain `ASSUMED`; language semantics and live deployment state are not independently proved. |
+| `zelyra-proof-check` bundle verification | Checks `SHA256SUMS`, proof, SPDX 2.3 SBOM, deployment manifest, and Ed25519 signature against a separately supplied trusted public key | The signature establishes what the trusted key approved. It does not attest live runtime configuration, key custody, external state, or legal compliance. |
+| `zelyra diff-verify` | Numeric `schema_version: 1`; deterministic findings for modeled capability, privacy, authorization, tenant, contract, and verifier changes | Findings are review signals over modeled declarations. It does not prove application behavior or semantic equivalence of arbitrary expressions. |
+| `zelyra explain` | Numeric `schema_version: 1`; ordered rule outcomes with source locations | Runs without host capabilities and suppresses the trace for projects containing `@secret`, `@pii`, or `@redact`. It does not trace arbitrary production behavior. |
+| `zelyra wasm run` | Explicit opt-in WebAssembly profile v1: pure straight-line `(i32...) -> i32`, no imports or host capabilities | The parser rejects instructions and sections outside the profile. This is not general WebAssembly support. |
+| Bytecode backend | Experimental bytecode v30, explicitly selected with `--backend bytecode`; AST remains the default | Full AST parity and measured benefit are not established. Bytecode is not the standard backend. |
+
+The 1.8.0 formats and boundaries are described in the
+[1.8.0 release notes](release-notes/1.8.0.en.md). `zelyra verify --json`
+retains its existing array shape unless an optional solver report is requested;
+that additive 1.9 development interface is not part of the published 1.8.0
+baseline.
 
 ## Proposed rules for published formats
 

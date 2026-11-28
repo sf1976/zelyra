@@ -1,25 +1,29 @@
 # Kompatibilitätsregeln und Formatversionen
 
-**Geltungsstand:** Arbeitsrichtlinie für die Entwicklung nach 0.4.0. Dieses
+**Geltungsstand:** Arbeitsrichtlinie für die Entwicklung nach 1.8.0. Dieses
 Dokument hält bestehende Garantien und Vorschläge fest; es erweitert keine
 Zusage über den exakt veröffentlichten Release hinaus.
 
 ## Veröffentlichte Basis
 
-Die maßgebliche veröffentlichte Basis ist [`v0.4.0`](https://github.com/sf1976/zelyra/releases/tag/v0.4.0),
-Quell-Commit [`507c29e95084a59029d6b436bd69d9132c3a8937`](https://github.com/sf1976/zelyra/commit/507c29e95084a59029d6b436bd69d9132c3a8937).
-Dies ist der aktuelle stabile Release. Ein stabiler Release macht nicht
-automatisch jeden experimentellen Befehl, jedes generierte Format oder jedes
-JSON-Feld zu einer Kompatibilitätszusage; für den konkreten Umfang gelten die
-Tabelle und der exakte Tag. Die Arbeit nach dieser Basis liegt im separaten
-0.5.0-Entwicklungszweig.
+Die aktuelle stabile Basis ist [`v1.8.0`](https://github.com/sf1976/zelyra/releases/tag/v1.8.0),
+Quell-Commit [`576c68733c4728a64ef74c2c0032047c23ab25cb`](https://github.com/sf1976/zelyra/commit/576c68733c4728a64ef74c2c0032047c23ab25cb).
+Frühere Releases gelten weiterhin für ihre veröffentlichten Sprach- und
+Artefaktverträge. Ein stabiler Release macht nicht automatisch jeden
+experimentellen Befehl, jedes generierte Format oder jedes JSON-Feld zu einer
+Kompatibilitätszusage; für den konkreten Umfang gelten die Tabelle und der
+exakte Release-Tag.
 
 Bis ein Format ausdrücklich als stabil bezeichnet und durch einen
 veröffentlichten Release gedeckt ist, gilt es als experimentell. Die
 Versionsnummer eines Git-Tags, die Versionsnummer eines lokalen Binaries und
 die Version eines Formats sind verschiedene Angaben.
 
-## Tatsächlicher Formatstand im Repository
+## Frühere veröffentlichte Formatverträge
+
+Die folgenden Zeilen halten Verträge früherer Releases fest, die für
+Bestandsprojekte relevant bleiben. Sie bilden nicht alle aktuellen CLI- und
+Beweisschnittstellen vollständig ab.
 
 | Schnittstelle | Nachgewiesener Stand | Bedeutung |
 |---|---|---|
@@ -42,6 +46,23 @@ Die Versionsfelder sind anhand der Implementierung in `cli/src/main.rs`,
 `cli/src/edit.rs` und der vorhandenen CLI-Tests verifiziert. Die Modul-Bundle-
 Version darf nicht mit `schema_version` der allgemeinen CLI-Ausgabe verwechselt
 werden.
+
+## Weitere in 1.8.0 veröffentlichte Formate
+
+| Schnittstelle | Version und verifiziertes Verhalten | Grenze |
+|---|---|---|
+| `zelyra-proof.json` | Numerisches `schema_version: 1`; sortierte Quellhashes, Snapshot-Hash, sechs feste Evidenzklassen, explizite Annahmen und Grenzen sowie typisierte Beobachtungen | Der unabhängige Checker prüft Struktur, Quellcodebindung und Evidenzkonsistenz. Compiler-Beobachtungen bleiben `ASSUMED`; Sprachsemantik und Live-Deploymentzustand werden nicht unabhängig bewiesen. |
+| Bundle-Prüfung durch `zelyra-proof-check` | Prüft `SHA256SUMS`, Proof, SPDX-2.3-SBOM, Deployment-Manifest und Ed25519-Signatur anhand eines separat übergebenen vertrauenswürdigen öffentlichen Schlüssels | Die Signatur bestätigt, was der vertrauenswürdige Schlüssel freigegeben hat. Laufzeitkonfiguration, Schlüsselverwahrung, externe Zustände und Rechtskonformität sind nicht attestiert. |
+| `zelyra diff-verify` | Numerisches `schema_version: 1`; deterministische Befunde zu modellierten Änderungen an Capabilities, Datenschutz, Autorisierung, Mandantengrenzen, Contracts und Verifikation | Befunde sind Prüfsignale zu modellierten Deklarationen. Sie beweisen weder das Anwendungsverhalten noch die semantische Gleichheit beliebiger Ausdrücke. |
+| `zelyra explain` | Numerisches `schema_version: 1`; geordnete Regelergebnisse mit Quellpositionen | Läuft ohne Host-Capabilities und unterdrückt Protokolle bei `@secret`, `@pii` oder `@redact`. Beliebiges Produktivverhalten wird nicht protokolliert. |
+| `zelyra wasm run` | Ausdrücklich opt-in gewähltes WebAssembly-Profil v1: reine `(i32...) -> i32`-Funktion ohne Imports oder Host-Capabilities | Parser weisen Instruktionen und Sektionen außerhalb des Profils ab. Es handelt sich nicht um allgemeine WebAssembly-Unterstützung. |
+| Bytecode-Backend | Experimenteller Bytecode v30, nur mit `--backend bytecode` ausdrücklich gewählt; AST bleibt Standard | Vollständige AST-Parität und gemessener Nutzen sind nicht belegt. Bytecode ist nicht das Standard-Backend. |
+
+Die Formate und Grenzen von 1.8.0 stehen in den
+[Release-Notizen 1.8.0](release-notes/1.8.0.de.md). `zelyra verify --json`
+behält die vorhandene Arrayform, solange kein optionaler Solverbericht
+angefordert wird; diese additive 1.9-Entwicklungsschnittstelle gehört nicht
+zum veröffentlichten Stand 1.8.0.
 
 ## Vorgeschlagene Regeln für veröffentlichte Formate
 
