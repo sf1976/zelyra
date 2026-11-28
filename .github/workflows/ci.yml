@@ -75,6 +75,17 @@ jobs:
       - name: Audit advisories, licenses, dependency versions, and sources
         run: cargo deny check
 
+  no-telemetry:
+    name: No telemetry dependency or exporter gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Check known telemetry SDKs and exporter wiring
+        run: python3 scripts/check_no_telemetry.py
+      - name: Test no-telemetry gate positives and negatives
+        run: python3 scripts/test_no_telemetry.py
+
   windows-updater:
     runs-on: windows-latest
     steps:

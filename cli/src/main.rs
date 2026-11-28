@@ -5710,7 +5710,11 @@ fn project_uses_reserved_module_settings_route(program: &zelyra_ast::Program) ->
 }
 
 fn project_uses_reserved_health_route(program: &zelyra_ast::Program) -> bool {
-    let reserved_path = zelyra_web::HEALTH_LIVENESS_PATH;
+    project_uses_reserved_route(program, zelyra_web::HEALTH_LIVENESS_PATH)
+        || project_uses_reserved_route(program, zelyra_web::METRICS_PATH)
+}
+
+fn project_uses_reserved_route(program: &zelyra_ast::Program, reserved_path: &str) -> bool {
     program
         .pages
         .iter()
@@ -7865,10 +7869,7 @@ fn validate_project_features(path: &str, program: &zelyra_ast::Program) -> Resul
         diagnostic(
             path,
             "E-WEB-005",
-            &format!(
-                "route `{}` is reserved for Zelyra liveness checks",
-                zelyra_web::HEALTH_LIVENESS_PATH
-            ),
+            "route conflicts with reserved Zelyra system endpoints `/__zelyra/health/live` or `/__zelyra/metrics`",
             1,
             1,
         );
@@ -11357,6 +11358,20 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let local_metrics_enabled = match env::var("ZELYRA_METRICS") {
+        Err(env::VarError::NotPresent) => false,
+        Ok(value) if value == "loopback" => true,
+        _ => {
+            diagnostic(
+                &path,
+                "E-CONFIG-001",
+                "ZELYRA_METRICS accepts only `loopback`; unset it to keep metrics disabled",
+                1,
+                1,
+            );
+            return ExitCode::from(1);
+        }
+    };
     println!("Zelyra server listening on http://{actual_address}");
     let page_content_types = program
         .pages
@@ -11383,6 +11398,7 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
     .with_project_theme_css(theme_css)
     .with_project_ui_catalogs(ui_catalogs)
     .with_schedule_probe_token(schedule_probe_token)
+    .with_local_metrics(local_metrics_enabled)
     .with_database_capability(database_capability_granted)
     .with_public_dir(schedule_project_root.as_deref().unwrap_or_else(|| {
         std::path::Path::new(&path)

@@ -1083,6 +1083,65 @@ fn built_in_liveness_endpoint_is_database_free_and_method_bounded() {
 }
 
 #[test]
+fn metrics_endpoint_is_loopback_only_and_exposes_low_cardinality_counters() {
+    let disabled = WebApp::new(Vec::new(), Vec::new());
+    let app = WebApp::new(Vec::new(), Vec::new()).with_local_metrics(true);
+    let request = |method: &str, remote_addr| Request {
+        method: method.into(),
+        target: METRICS_PATH.into(),
+        path: METRICS_PATH.into(),
+        headers: HashMap::new(),
+        body: String::new(),
+        remote_addr,
+    };
+
+    let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], 43123));
+    assert_eq!(
+        disabled.dispatch(&request("GET", Some(loopback))).status,
+        404
+    );
+    let first = app.dispatch(&request("GET", Some(loopback)));
+    assert_eq!(first.status, 200);
+    assert_eq!(
+        first.content_type,
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    assert!(first
+        .body
+        .contains("zelyra_web_dispatched_requests_total 1\n"));
+    assert!(first
+        .body
+        .contains("zelyra_web_responses_total{class=\"4xx\"} 0"));
+    assert!(!first.body.contains(METRICS_PATH));
+    assert!(first
+        .headers
+        .iter()
+        .any(|(name, value)| name == "Cache-Control" && value == "no-store"));
+
+    let denied = app.dispatch(&request(
+        "GET",
+        Some(std::net::SocketAddr::from(([192, 0, 2, 7], 43123))),
+    ));
+    assert_eq!(denied.status, 404);
+    assert_eq!(app.dispatch(&request("GET", None)).status, 404);
+
+    let head = app.dispatch(&request("HEAD", Some(loopback)));
+    assert_eq!(head.status, 200);
+    assert!(head.body.is_empty());
+    let post = app.dispatch(&request("POST", Some(loopback)));
+    assert_eq!(post.status, 405);
+    assert!(post
+        .headers
+        .iter()
+        .any(|(name, value)| name == "Allow" && value == "GET, HEAD"));
+
+    let after_denied = app.dispatch(&request("GET", Some(loopback)));
+    assert!(after_denied
+        .body
+        .contains("zelyra_web_responses_total{class=\"4xx\"} 3"));
+}
+
+#[test]
 fn schedule_probe_is_private_to_the_configured_server_token() {
     let app = WebApp::new(Vec::new(), Vec::new())
         .with_schedule_probe_token(Some("random-per-server-secret".into()));

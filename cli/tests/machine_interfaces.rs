@@ -3517,6 +3517,92 @@ fn check_rejects_routes_that_shadow_the_builtin_liveness_endpoint() {
 }
 
 #[test]
+fn local_metrics_are_disabled_by_default_and_require_the_loopback_setting() {
+    let source = temporary_source(
+        "local-metrics",
+        "page \"/\" { html { <main>Metrics test</main> } }\n",
+    );
+    let request_metrics = |address: &str| -> Result<String, String> {
+        let socket_address: SocketAddr = address
+            .parse()
+            .map_err(|error| format!("invalid test server address: {error}"))?;
+        for _ in 0..50 {
+            if let Ok(mut stream) =
+                TcpStream::connect_timeout(&socket_address, Duration::from_millis(100))
+            {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .map_err(|error| error.to_string())?;
+                stream
+                    .write_all(
+                        b"GET /__zelyra/metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )
+                    .map_err(|error| error.to_string())?;
+                let mut response = String::new();
+                stream
+                    .read_to_string(&mut response)
+                    .map_err(|error| error.to_string())?;
+                if !response.is_empty() {
+                    return Ok(response);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        Err("Zelyra server did not answer before the test timeout".into())
+    };
+
+    let address = format!("127.0.0.1:{}", free_test_port());
+    let mut default_server = Command::new(binary())
+        .args(["serve", source.to_str().unwrap(), &address])
+        .env_remove("ZELYRA_METRICS")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("Zelyra server should start with default metrics settings");
+    let default_result = request_metrics(&address);
+    let _ = default_server.kill();
+    let _ = default_server.wait();
+
+    let mut enabled_server = Command::new(binary())
+        .args(["serve", source.to_str().unwrap(), &address])
+        .env("ZELYRA_METRICS", "loopback")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("Zelyra server should start with loopback metrics enabled");
+    let enabled_result = request_metrics(&address);
+    let _ = enabled_server.kill();
+    let _ = enabled_server.wait();
+
+    let invalid_setting = Command::new(binary())
+        .args(["serve", source.to_str().unwrap(), &address])
+        .env("ZELYRA_METRICS", "public")
+        .output()
+        .expect("Zelyra CLI should reject unsupported metrics settings");
+    let _ = fs::remove_file(&source);
+    let _ = fs::remove_dir(source.parent().unwrap());
+
+    let default_response = default_result.expect("default metrics request should complete");
+    assert!(
+        default_response.starts_with("HTTP/1.1 404"),
+        "{default_response}"
+    );
+    let enabled_response = enabled_result.expect("enabled metrics request should complete");
+    assert!(
+        enabled_response.starts_with("HTTP/1.1 200"),
+        "{enabled_response}"
+    );
+    assert!(enabled_response.contains("zelyra_web_dispatched_requests_total 1"));
+    assert!(!enabled_response.contains("/__zelyra/metrics\""));
+    assert!(!invalid_setting.status.success());
+    let stderr = String::from_utf8_lossy(&invalid_setting.stderr);
+    assert!(
+        stderr.contains("E-CONFIG-001"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
 fn serve_reports_invalid_project_locale_catalog_without_echoing_contents() {
     let directory = temporary_directory("serve-invalid-locale");
     fs::create_dir_all(directory.join("locales")).unwrap();
