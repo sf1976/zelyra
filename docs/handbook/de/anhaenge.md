@@ -497,7 +497,7 @@ Die Einträge verweisen auf das Kapitel, in dem der Begriff erläutert wird. Nic
 - **Pattern Matching (match):** Vollständige Fallunterscheidung von Datenstrukturen, Optionen und Ergebnissen. Der Compiler verweigert die Kompilierung, wenn ein möglicher Zweig vergessen wurde. [Kapitel 14: Eigene Datentypen](#kapitel-14-eigene-datentypen-erstellen-records-tables).
 - **Nominale Fachtypen (Domain Types):** Definition semantisch getrennter Typen wie `type UserId = Id` und `type OrderId = Id`. Verhindert versehentliches Vertauschen gleichartiger ID-Werte in der Fachlogik. [Kapitel 14: Eigene Datentypen](#kapitel-14-eigene-datentypen-erstellen-records-tables).
 - **Datensatz (Record / Struct):** Zusammenfassung mehrerer benannter, typisierter Felder zu einer kohärenten Datenstruktur mit Konstruktoren und Destrukturierung. [Kapitel 14: Eigene Datentypen](#kapitel-14-eigene-datentypen-erstellen-records-tables).
-- **Aufzählungstyp (Enum / Sum Type):** Ein Aufzählungstyp beschreibt eine feste Menge disjunkter Varianten. Benutzerdefinierte `enum`-Deklarationen gehören derzeit nicht zum dokumentierten Zelyra-Sprachumfang; das Konzeptmuster ist keine ausführbare Zelyra-Syntax. [Kapitel 14: Eigene Datentypen](#kapitel-14-eigene-datentypen-erstellen-records-tables).
+- **Aufzählungstyp (Enum / Sum Type):** Ein Aufzählungstyp beschreibt eine feste Menge disjunkter Varianten. Zelyra unterstützt benutzerdefinierte `enum`-Deklarationen, auch mit Nutzdaten pro Variante; `match` prüft die Fallabdeckung. [Kapitel 14: Eigene Datentypen](#kapitel-14-eigene-datentypen-erstellen-records-tables).
 - **Design by Contract:** Entwurfsmethode zur formalen Absicherung von Software: Jede Funktion deklariert präzise Vorbedingungen (`requires`) und Nachbedingungen (`ensures`). [Kapitel 12: Verträge und Vorbedingungen](#kapitel-12-vertrage-und-vorbedingungen-design-by-contract).
 - **Vorbedingung (requires):** Vertragliche Klausel am Funktionskopf, die gültige Eingabewerte erzwingt, bevor die Funktion ausgeführt wird. Schützt Funktionen vor unzulässigen Aufrufen. [Kapitel 12: Verträge und Vorbedingungen](#kapitel-12-vertrage-und-vorbedingungen-design-by-contract).
 - **Nachbedingung (ensures & result):** Vertragliche Garantie für das Berechnungsergebnis. Das Schlüsselwort `result` bezieht sich auf den zurückgegebenen Wert und sichert dessen Korrektheit zu. [Kapitel 12: Verträge und Vorbedingungen](#kapitel-12-vertrage-und-vorbedingungen-design-by-contract).
@@ -529,9 +529,9 @@ Die Einträge verweisen auf das Kapitel, in dem der Begriff erläutert wird. Nic
 - **uses Environment & env():** Umgebungsvariablen-Capability: `env("KEY")` liest Konfigurationswerte aus dem System oder `.env` und liefert ein sicheres `Option<String>`. [Kapitel 37: Konfiguration](#kapitel-37-konfiguration-und-umgebungsvariablen).
 - **parallel & await:** Ein `parallel`-Block startet unabhängige Aufgaben und wartet mit `await` auf ihre Ergebnisse. Der Gültigkeitsbereich der Aufgaben bleibt im Block sichtbar. [Kapitel 22: Nebenläufigkeit](#kapitel-22-nebenlaufigkeit-und-hintergrundaufgaben).
 - **json_encode & json_decode:** Typsichere Umwandlung von Datenstrukturen in JSON und Rückwandlung in typisierte Records (`Result<T, JsonError>`). Schließt Parsing-Crashes aus. [Kapitel 21: JSON & Daten](#kapitel-21-datum-uhrzeit-zufall-und-strukturierte-daten).
-- **zelyra.toml (Projekt-Manifest):** Projektmanifest für Metadaten, Capability-Freigaben und unterstützte Projekteinstellungen. Zelyra-Module werden per Projektpfad eingebunden; ein Paketregister ist nicht Teil des dokumentierten Umfangs. [Kapitel 15: Module & Projekte](#kapitel-15-module-und-code-organisation).
+- **zelyra.toml (Projekt-Manifest):** Projektmanifest für Metadaten, Capability-Freigaben und unterstützte Projekteinstellungen. Projektlokale Quelldateien werden per Pfad eingebunden. Wiederverwendbare Abhängigkeiten werden separat als `pkg:`-Pakete verwaltet; Paketauflösung und Registry-Befehle sind seit 1.1.5 verfügbar. [Kapitel 15: Module & Projekte](#kapitel-15-module-und-code-organisation).
 - **zelyra verify (Vertragsprüfung):** CLI-Befehl für die dokumentierten Vertrags- und Invariantenprüfungen. Die formale Analyse gilt für den unterstützten Prüfumfang und ersetzt keine allgemeine Korrektheitsgarantie. [Kapitel 19: Qualitätssicherung](#kapitel-19-tests-und-qualitatssicherung).
-- **assert (Test-Zusicherung):** Prüft eine Bedingung und meldet einen Fehler, wenn sie falsch ist. Projektbezogene Assertions können in einer ausführbaren `.zyl`-Datei mit `zelyra run` ausgeführt werden; ein separater Test-Unterbefehl ist nicht dokumentiert. [Kapitel 19: Qualitätssicherung](#kapitel-19-tests-und-qualitatssicherung).
+- **assert (Test-Zusicherung):** Prüft eine Bedingung und meldet einen Fehler, wenn sie falsch ist. Deklarative `test`-Blöcke lassen sich seit 1.4.0 mit `zelyra test` ausführen; `--format json` liefert einen Maschinenbericht. [Kapitel 19: Qualitätssicherung](#kapitel-19-tests-und-qualitatssicherung).
 - **Source Authority (Verbindliche Quellen):** Regel zur Klärung widersprüchlicher Quellen. Die Handbuchreferenz nennt in dieser Reihenfolge Sprachspezifikation, Compilerimplementierung, offizielle Tests, Standardbibliothek, verifizierte Beispiele und Dokumentation. [Referenz 24: Source Authority](#24-verbindliche-quellen-und-compiler-prufung-source-authority).
 - **Drei-Schichten-Architektur:** Empfohlenes Zelyra-Architekturmuster: Saubere Trennung in Präsentationsschicht (Web/HTML), reine Geschäftslogik (pure functions) und Persistenz (Tabellen & Schema). [Kapitel 36: Architektur](#kapitel-36-architektur-und-saubere-codestruktur).
 - **TDD (Testgetriebene Entwicklung):** Entwicklungsmethode, bei der Tests vor oder zusammen mit der Implementierung geschrieben werden. Sie unterstützt schrittweises Feedback, garantiert aber keinen fehlerfreien Code. [Kapitel 19: Qualitätssicherung](#kapitel-19-tests-und-qualitatssicherung).
@@ -540,7 +540,7 @@ Die Einträge verweisen auf das Kapitel, in dem der Begriff erläutert wird. Nic
 - **Zelyra CLI (zelyra):** Das Kommandozeilenprogramm für Zelyra-Projekte: Es legt Projekte mit `new` an, prüft Quellcode mit `check`, führt Programme mit `run` aus und bietet weitere dokumentierte Unterbefehle. Ein eigener `test`-Unterbefehl ist in der aktuellen CLI-Referenz nicht aufgeführt. [Kapitel 4: Das erste Zelyra-Projekt](#kapitel-4-das-erste-zelyra-projekt).
 - **zelyrac (Compiler):** Der Compiler verarbeitet Zelyra-Quellcode hinter der CLI `zelyra`. Die aktuelle CLI-Referenz dokumentiert kein separates Programm oder den Befehl `zelyrac build`; zum Prüfen und Ausführen dienen `zelyra check` und `zelyra run`. [Kapitel 4: Das erste Zelyra-Projekt](#kapitel-4-das-erste-zelyra-projekt).
 - **zelyra fmt (Formatierer):** Integrierter Quelltext-Formatierer mit deterministischer Ausgabe. `--check` prüft die Formatierung, ohne die Datei zu ändern. [Kapitel 4: Das erste Zelyra-Projekt](#kapitel-4-das-erste-zelyra-projekt).
-- **LSP (Language Server Protocol):** Das Language Server Protocol standardisiert die Verbindung zwischen Programmiersprache und Editor. Die aktuelle CLI-Referenz dokumentiert `zelyra editor` für Studio, aber keinen separaten `zelyra lsp`-Unterbefehl. [Kapitel 4: Das erste Zelyra-Projekt](#kapitel-4-das-erste-zelyra-projekt).
+- **LSP (Language Server Protocol):** Das Language Server Protocol standardisiert die Verbindung zwischen Programmiersprache und Editor. `zelyra lsp` startet den Sprachserver; `zelyra editor` öffnet zusätzlich das lokale Studio. [Kapitel 4: Das erste Zelyra-Projekt](#kapitel-4-das-erste-zelyra-projekt).
 - **KI-Nativität (AI-Native):** Sprach- und Werkzeugmerkmale wie strukturierte Diagnosen, Verträge und Typed Holes können KI-gestützte Arbeit unterstützen. Sie garantieren weder fehlerfreien Code noch ersetzen sie menschliche Prüfung. [Kapitel 32: KI-Nativität](#kapitel-32-ki-nativitat-warum-zelyra-perfekt-fur-ki-assistenten-ist).
 - **Standardbibliothek (std):** Überblick über die dokumentierten Standardfunktionen und Capability-geschützten Funktionen wie Dateisystem, Zeit, Zufall und Datenbank. [Anhang D: Standardbibliothek](#anhang-d-die-standardbibliothek-im-uberblick-zelyra-103).
 
@@ -1702,7 +1702,7 @@ page "/admin/system" requires auth permits admin {
 page "/api/version" {
     json {
         "system": "Zelyra TaskEngine",
-        "version": "1.0.5",
+        "version": "1.8.0",
         "status": "operational"
     }
 }
@@ -1986,7 +1986,7 @@ Starte MariaDB mit Compose, wende das Schema mit `zelyra db apply main.zyl` an, 
 zelyra --version
 zelyra doctor
 ```
-*Erklärung:* Bestätigt, dass Version 1.0.5 aktiv ist, die Sprachkompatibilität auf `0.1` steht und das Docker Compose v2 Plugin bereitsteht.
+*Erklärung:* Bestätigt, dass das Beispiel mit Zelyra 1.8.0 ausgeführt wird, die Sprachkompatibilität auf `0.1` steht und das Docker Compose v2 Plugin bereitsteht.
 
 - **Stufe 2 (Mittel – Tutorial-Trockenprüfung):**
 ```bash
@@ -2061,7 +2061,7 @@ Klicke in der Seitenleiste von Studio auf das Datenbanksymbol (**Datenbank**). D
 ## Anhang I: Häufige Fragen und Antworten (FAQ)
 
 **Frage: Wie verwende ich Imports?**
-*Antwort:* Mit `import "src/models.zyl" as models` bindest du eine projektlokale Quelldatei ein. Unterstützte öffentliche Deklarationen werden über den Modulnamen angesprochen. Eine Paketregistrierung, dynamische Imports und ein vollständiger Deployment-Abschluss sind nicht enthalten.
+*Antwort:* Mit `import "src/models.zyl" as models` bindest du eine projektlokale Quelldatei ein. Unterstützte öffentliche Deklarationen werden über den Modulnamen angesprochen. Projektlokale Importe und Paketabhängigkeiten sind getrennte Mechanismen: `import "src/models.zyl" as models` bindet eine Quelldatei ein; `pkg:` und `zelyra package` verwalten Paketabhängigkeiten. Dynamische Laufzeitimporte gibt es nicht; Deployment-Grenzen sind in der Paketreferenz dokumentiert.
 
 **Frage: Kann ich mit Zelyra auch reine Konsolenprogramme schreiben?**
 *Antwort:* Ja. `print()` gibt Werte aus. `read_console("Prompt: ")` liest eine Zeile und liefert `String?`; dafür braucht die Funktion `uses Console` und das Projekt gegebenenfalls `console = true`.

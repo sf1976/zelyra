@@ -543,38 +543,7 @@ page "/sicher/{eingabe}" {
 }
 ```
 
-**Beispiel 4: Wiederverwendbare View-Layouts und Slots (ab Zelyra 0.1.41)**
-Statt auf jeder Seite `<html>`, `<head>`, Header und Footer neu zu schreiben, definierst du mit `view` ein Layout. Ein View besitzt genau einen Hauptslot `<slot />` sowie optionale benannte Slots mit sicherem Standardinhalt:
-```zelyra
-view AppShell {
-    html {
-        <html lang="de">
-            <head><title>Zelyra Anwendung</title></head>
-            <body>
-                <header>
-                    <slot name="header"><h1>Zelyra Portal</h1></slot>
-                </header>
-                <main>
-                    <slot />
-                </main>
-                <footer>
-                    <slot name="footer"><p>Erstellt mit Zelyra</p></slot>
-                </footer>
-            </body>
-        </html>
-    }
-}
-
-page "/dashboard" {
-    view: AppShell
-    html {
-        <slot name="header"><h1>Mein Dashboard</h1></slot>
-        <p>Der eigentliche Inhalt wird im Haupt-Slot der AppShell platziert.</p>
-    }
-}
-```
-
-**Beispiel 5: Deklarative Suche, Filterung und Pagination (ab Zelyra 0.1.40)**
+**Beispiel 4: Deklarative Suche, Filterung und Pagination (ab Zelyra 0.1.40)**
 Für datengetriebene Seiten erzeugt Zelyra semantische Steuerungen für Suche, Sortierung und Seitenaufteilung automatisch, inklusive URL-Zustandserhalt:
 ```zelyra
 database main {
@@ -611,6 +580,37 @@ page "/tasks" {
 ```
 
 Zelyra führt im Hintergrund automatisch die optimierte Zählabfrage (`COUNT(*)`) aus, bindet `total` und `pages` als sichere `UInt`-Variablen und rendert semantische Filter-Fieldsets.
+
+**Beispiel 5: Wiederverwendbare View-Layouts und Slots (ab Zelyra 0.1.41)**
+Statt auf jeder Seite `<html>`, `<head>`, Header und Footer neu zu schreiben, definierst du mit `view` ein Layout. Ein View besitzt genau einen Hauptslot `<slot />` sowie optionale benannte Slots mit sicherem Standardinhalt:
+```zelyra
+view AppShell {
+    html {
+        <html lang="de">
+            <head><title>Zelyra Anwendung</title></head>
+            <body>
+                <header>
+                    <slot name="header"><h1>Zelyra Portal</h1></slot>
+                </header>
+                <main>
+                    <slot />
+                </main>
+                <footer>
+                    <slot name="footer"><p>Erstellt mit Zelyra</p></slot>
+                </footer>
+            </body>
+        </html>
+    }
+}
+
+page "/dashboard" {
+    view: AppShell
+    html {
+        <slot name="header"><h1>Mein Dashboard</h1></slot>
+        <p>Der eigentliche Inhalt wird im Haupt-Slot der AppShell platziert.</p>
+    }
+}
+```
 
 **Beispiel 6: Das integrierte Designsystem Zelyra UI (ab Version 1.0.6)**
 Webanwendungen benötigen oft aufwendige Frontend-Build-Pipelines mit Node.js, Webpack, Vite und hunderten Megabytes an `node_modules`. Zelyra 1.0.6 bricht mit diesem Overhead: **Das gesamte Designsystem `zelyra-ui.v1.css` wird lokal im Zelyra-Binary ausgeliefert.**
@@ -965,7 +965,7 @@ crud Task -> tasks {
 > **Transaktionales Verhalten und Grenzen von CRUD-Aktionen:**
 > - **Mehrere SQL-Anweisungen in einer Transaktion:** Eine Action kann innerhalb des Blocks `sql { ... }` mehrere SQL-Anweisungen hintereinander ausführen (z. B. einen Datensatz aktualisieren und gleichzeitig eine Protokollzeile einfügen). Zelyra bündelt alle Anweisungen in einer einzigen MariaDB-Transaktion. Schlägt ein Statement fehl, wird die gesamte Transaktion atomar zurückgerollt.
 > - **Automatische Parameterbindung:** Der Parameter `:id` wird automatisch aus dem URL-Pfad der gewählten Zeile gebunden. Mit `field name: Type` deklarierte Eingabefelder werden dem Benutzer im Dialog angezeigt, vorab validiert und als `:name` an die SQL-Statements übergeben.
-> - **Aktueller Ausführungsumfang:** In Zelyra 1.2.24 führt eine Action ausschließlich SQL-Statements aus. Allgemeine Zelyra-Funktionsaufrufe oder dynamische Kontext-Bindings (`row`, `session`) sind innerhalb von Actions noch nicht zulässig.
+> - **Einordnung des Beispiels:** Der gezeigte Action-Block verwendet den SQL-Unterblock. Mit Release 1.2.28 kamen typisierte, transaktionale CRUD-Actions mit geprüften `row`-/`session`-Kontexten, Guards und Capabilities hinzu. Die genaue unterstützte Teilmenge und ihre Datenbankgrenzen stehen in den [Release-Notizen 1.2.28](../../release-notes/1.2.28.de.md) und im technischen Referenzteil.
 
 **Beispiel 3: CRUD-Ressource mit wiederverwendbarem View-Layout (ab Zelyra 0.1.43)**
 Mit `layout: ViewName` bettest du alle generierten CRUD-Ansichten (Listen-, Detail-, Formular- und Löschdialoge) automatisch in ein zuvor deklariertes Seitenlayout ein:
@@ -2696,7 +2696,7 @@ zelyra serve src/main.zyl 0.0.0.0:8080
 ## Kapitel 41: Funktionsumfang und sicherer Betrieb
 
 ### 1. Was lerne ich in diesem Kapitel?
-- Welche Änderungen Zelyra 1.0.1 bis 1.0.7 gebracht haben.
+- Welche Änderungen Zelyra seit 1.0.0 gebracht hat und wie du den aktuellen Stand sicher einordnest.
 - Wie Compiler-Version, Sprachlinie und Datenbankunterstützung zusammenhängen.
 - Wie du lokale Änderungen sicher prüfst und das Rechnungstutorial in Studio bearbeitest.
 
@@ -2704,9 +2704,19 @@ zelyra serve src/main.zyl 0.0.0.0:8080
 Ein erfolgreich kompiliertes Programm kann fachliche Fehler enthalten. Ein erfolgreiches Schema-Update ersetzt kein Backup. Prüfe deshalb sowohl die konkrete Anwendung als auch ihren Datenbankpfad, bevor du einen neuen Stand übernimmst.
 
 ### 3. Aktueller Stand
-Zelyra 1.2.24 ist das aktuelle stabile Release; die Sprachkompatibilitätslinie bleibt `0.1`. MariaDB ist der breiteste geprüfte Laufzeitpfad. PostgreSQL und MySQL unterstützen ausgewählte Abläufe, aber nicht automatisch dieselben CRUD-, Authentifizierungs-, Mail- oder Wiederherstellungsfunktionen. Die [Datenbankmatrix](https://github.com/sf1976/zelyra/blob/main/docs/database-support.de.md) beschreibt die geprüften Pfade.
+Zelyra 1.8.0 ist das aktuelle stabile Release; die Sprachkompatibilitätslinie bleibt `0.1`. Version 1.9.0 wird noch entwickelt. MariaDB ist der breiteste geprüfte Laufzeitpfad. PostgreSQL und MySQL unterstützen ausgewählte Abläufe, aber nicht automatisch dieselben CRUD-, Authentifizierungs-, Mail- oder Wiederherstellungsfunktionen. Die [Datenbankmatrix](../../database-support.de.md) beschreibt die geprüften Pfade; die [1.9-Ergänzung](release-1.9.0.md) erläutert den unveröffentlichten Entwicklungsumfang.
 
-Seit 1.0.0 kamen hinzu: Compose-v2-Erkennung und ein reparierter Studio-Run-Einstieg (1.0.1); automatische lokale Tutorialdatenbank, Schema- und Beispieldateneinrichtung sowie `for ... step` und `range` (1.0.2); die erweiterte Standardbibliothek, `|>`-Pipelines, `else if`, freie Ports und wiederholbare Beispieldaten (1.0.3); eigene Compose-Projektnamen und isolierte Datenbankausweichpfade ohne Löschen alter Volumes (1.0.4); lokale Studio-Logs, sichere Deinstallation, reines Rechnungsdatum, serverseitige Rechnungsnummern, eine am Ablauf orientierte Tutorialstartseite und zweisprachige ausführliche Quellcodeanleitungen (1.0.5); das integrierte lokale UI- und Designsystem Zelyra UI mit 55 typisierten UI-Komponenten, Themes, Varianten, responsivem Layout, Charts und Browser-Druckansichten (1.0.6); typisierte wertliefernde `if`-Ausdrücke, funktionale Record-Updates (`Customer { ..old, active: true }`), lexikalische Lambdas in Pipelines (`map`, `filter`, `find`, `reduce`), verschachtelte Record-Muster und Match-Guards, First-Class-Tupel, Ausführungsbudgets (`--max-steps`), nominale Id-Aliase (`type OrderId = Id`), serverseitiges Text-PDF (`render_pdf`) und transaktionale PDF-Mail-Anhänge über die Outbox (1.0.7). Der Leitfaden erklärt, wie `crud Invoice -> invoices` die Ressource deklariert, aus der Zelyra Routen wie `/invoices/new` erzeugt. Vollständige Listen stehen in [Anhang D](#anhang-d-die-standardbibliothek-im-uberblick-zelyra-103) und den [Release-Notizen](https://github.com/sf1976/zelyra/tree/main/docs/release-notes).
+Die vollständige Reihenfolge der Veröffentlichungen steht in der
+[Versionsgeschichte des Handbuchs](handbuch.md#chronologische-release-folge).
+In Kurzform: `1.0.0` war die erste produktive Veröffentlichung; darauf folgten
+die Reihen `1.0.x`, `1.1.x` und `1.2.x` (mit ausdrücklich übersprungenen
+Versionsnummern), dann `1.3.0`, `1.3.1`, `1.3.5`, `1.3.6` und die
+Hauptreleases `1.4.0` bis `1.8.0`. Version `1.9.0` befindet sich in
+Entwicklung und ist noch kein Release. Die [Release-Notizen](../../release-notes/)
+halten Umfang und Grenzen der einzelnen Stände fest. AST bleibt Standard;
+Bytecode bleibt opt-in, bis Parität und gemessener Nutzen belegt sind.
+Der Leitfaden erklärt, wie `crud Invoice -> invoices` die Ressource deklariert,
+aus der Zelyra Routen wie `/invoices/new` erzeugt.
 
 ### 4. Rechnungstutorial in Studio
 Erzeuge das Tutorial ohne separaten CLI-Start und öffne es im Editor:
@@ -2723,8 +2733,8 @@ Bearbeite `src/customers.zyl`, `src/items.zyl`, `src/invoices.zyl`, `src/dashboa
 ### 5. Installation und sichere Änderungen
 Prüfe die installierte Version mit `zelyra --version` und die Umgebung mit `zelyra doctor`. Sichere Quellcode, Konfiguration und Datenbank vor Änderungen. Lies `zelyra db plan main.zyl`, bevor du `db apply` ausführst. Eine Rückwärtsmigration kann nachträglich geschriebene Daten entfernen; abgebrochenes DDL kann einen teilweise geänderten Zustand hinterlassen.
 
-### 6. Release 1.0.7 und Details zum Tutorial
-Die [Release-Notizen 1.0.7](https://github.com/sf1976/zelyra/blob/main/docs/release-notes/1.0.7.de.md) und die [Roadmap](https://github.com/sf1976/zelyra/blob/main/docs/ROADMAP.de.md) unterscheiden veröffentlichte Funktionen von zukünftigen Vorhaben. Das Tutorial erklärt jeden Einrichtungsbefehl samt Optionen, beschreibt jede Quelldatei und erläutert ihre Quelltextzeilen. Insbesondere deklariert `crud Invoice -> invoices` in `src/invoices.zyl` eine Rechnungsressource. Zelyra leitet daraus und aus den Standardaktionen CRUD-Routen wie `/invoices/new` ab. Siehe die generierten Projektanleitungen `TUTORIAL.de.md` und `TUTORIAL.en.md` oder die [Rechnungstutorial-Anleitung](https://github.com/sf1976/zelyra/blob/main/docs/tutorials/invoice.de.md). Studio-Logs zeigen lokale Run- und Vorschauausgaben sowie Einrichtungsschritte. `zelyra uninstall` entfernt nach Bestätigung die aktive benutzereigene Programmdatei, lässt Projektdaten aber bestehen.
+### 6. Historischer Bezug: Release 1.0.7 und Rechnungstutorial
+Die [Release-Notizen 1.0.7](../../release-notes/1.0.7.de.md) dokumentieren einen früheren Sprachstand; sie sind nicht die aktuelle Versionsreferenz. Die [Versionsgeschichte](handbuch.md#chronologische-release-folge) ordnet diesen Stand in die Releases ein. Das Tutorial erklärt jeden Einrichtungsbefehl samt Optionen, beschreibt jede Quelldatei und erläutert ihre Quelltextzeilen. Insbesondere deklariert `crud Invoice -> invoices` in `src/invoices.zyl` eine Rechnungsressource. Zelyra leitet daraus und aus den Standardaktionen CRUD-Routen wie `/invoices/new` ab. Siehe die generierten Projektanleitungen `TUTORIAL.de.md` und `TUTORIAL.en.md` oder die [Rechnungstutorial-Anleitung](../../tutorials/invoice.de.md). Studio-Logs zeigen lokale Run- und Vorschauausgaben sowie Einrichtungsschritte. `zelyra uninstall` entfernt nach Bestätigung die aktive benutzereigene Programmdatei, lässt Projektdaten aber bestehen.
 
 ### 7. Typische Fehler
 - **Compose wird nicht erkannt:** Prüfe `docker compose version`. Zelyra benötigt das Compose-v2-Plugin; Python Compose v1 reicht nicht.
@@ -2741,12 +2751,12 @@ zelyra db plan main.zyl
 Prüfe die Ausgabe. Erprobe Backup und Wiederherstellung in einer getrennten Testdatenbank, bevor du Schemaänderungen übernimmst.
 
 ### 9. Übungsaufgaben
-- **Stufe 1 (Leicht):** Führe `zelyra --version` und `zelyra doctor` in deinem Terminal aus. Prüfe, ob Docker Compose v2 erkannt wird und ob deine Umgebung für Zelyra 1.2.24 einsatzbereit ist.
+- **Stufe 1 (Leicht):** Führe `zelyra --version` und `zelyra doctor` in deinem Terminal aus. Prüfe, ob Docker Compose v2 erkannt wird und ob deine Umgebung für Zelyra 1.8.0 einsatzbereit ist.
 - **Stufe 2 (Mittel):** Erzeuge das Rechnungstutorial mit `zelyra --tutorial invoice --no-start`. Führe im erzeugten Verzeichnis `zelyra db plan main.zyl` aus und analysiere die geplanten DDL-Statements für Kunden, Artikel und Rechnungen.
 - **Stufe 3 (Anspruchsvoll):** Simuliere ein risikofreies Datenbank-Upgrade: Starte eine getrennte Test-MariaDB-Instanz, wende das Schema mit `zelyra db apply` an und teste die Sicherung mit `zelyra db backup`, um die Wiederherstellbarkeit ohne Beeinträchtigung der Produktivdaten zu verifizieren.
 
 ### 10. Zusammenfassung
-Zelyra 1.2.24 ist das aktuelle stabile Release. Das Rechnungstutorial startet MariaDB in Docker; die Webvorschau läuft als lokaler Zelyra-Prozess. Zelyra UI stellt ein compilergeprüftes Designsystem bereit, und neuere Versionen erweitern Sprache und Laufzeit um If-Ausdrücke, Record-Updates, Lambdas, Match-Guards, Tupel, Schrittbudgets (`--max-steps`), serverseitiges Text-PDF (`render_pdf`), residenten Scheduler, Systemd-Dienste und modulare CRUD-Erweiterungen.
+Zelyra 1.8.0 ist das aktuelle stabile Release; 1.9.0 befindet sich noch in Entwicklung. Das Rechnungstutorial startet MariaDB in Docker; die Webvorschau läuft als lokaler Zelyra-Prozess. Neuere Releases erweiterten Sprache und Laufzeit um geprüfte Workflows, finanzielle Integrität, Datenschutz- und Autorisierungsregeln, Proof-Verifikation und signierte Bundles. Unveröffentlichte 1.9-Funktionen sowie ihre Grenzen sind in der [Handbuchergänzung](release-1.9.0.md) beschrieben.
 
 ### 11. Kontrollfragen
 1. Was unterscheidet Compiler-Version und Sprachkompatibilitätslinie?
@@ -2884,7 +2894,7 @@ Studio zeigt Compilerdiagnosen beim Bearbeiten. Wähle danach `main.zyl` und kli
 
 `/invoices/new` wird nicht als eigene `page`-Route deklariert. Die Deklaration `crud Invoice -> invoices` in `src/invoices.zyl` erzeugt automatisch die CRUD-Routen für den Tabellenpfad `invoices`, darunter `GET /invoices/new` für das Formular und `POST /invoices/new` zum Speichern. Der Name rechts von `->` bestimmt also den URL-Basispfad. Die Druckroute `page "/invoices/{invoice_number}/print"` ist dagegen ausdrücklich im Quelltext eingetragen. Mit `zelyra routes main.zyl` lässt sich die Herkunft prüfen: Die Ausgabe nennt Methode, Pfad, Routentyp sowie Quelldatei und Zeile; `/invoices/new` verweist so auf die CRUD-Deklaration.
 
-Die Route `/views/invoicedashboard` ist eine durchsuchbare und filterbare Tabellenansicht von Rechnungen mit berechneten Netto-, Steuer- und Bruttosummen. Sie ist keine zweite Dashboard-Startseite. Die Startseite `/` zeigt derzeit Kennzahlen und führt durch den Tutorialablauf. Die Trennung und Gestaltung dieser Ansichten ist zur Überarbeitung für 1.0.5 vorgemerkt.
+Die Route `/views/invoicedashboard` ist eine durchsuchbare und filterbare Tabellenansicht von Rechnungen mit berechneten Netto-, Steuer- und Bruttosummen. Sie ist keine zweite Dashboard-Startseite. Die Startseite `/` zeigt derzeit Kennzahlen und führt durch den Tutorialablauf. Startseite und Rechnungsübersicht erfüllen unterschiedliche Aufgaben; beide Ansichten gehören zum Rechnungstutorial.
 
 Wenn du `zelyra update` ausführst, während Studio geöffnet ist, beende die Sitzung mit `Ctrl+C` und starte Studio danach neu. Bereits laufende IDE-Sitzungen laden eine aktualisierte Programmdatei nicht automatisch nach.
 
@@ -2926,7 +2936,7 @@ Das Tutorial enthält mehrere Quelldateien und führt von Kunden und Artikeln zu
 - Der CRUD-Assistent arbeitet mit bereits deklarierten und live vorhandenen Tabellen; er entwirft kein beliebiges Datenmodell.
 - Datenbankunterstützung ist backend- und funktionsabhängig. Lies die Supportmatrix, bevor du einen Pfad einplanst.
 - Vorschau und Compilerprüfung helfen beim sicheren Ändern, beweisen aber nicht die Korrektheit der gesamten Anwendung.
-- Zelyra 1.0.4 ist ein stabiles Release. Prüfe für den konkreten Einsatz die dokumentierten Funktions-, Datenbank- und Sicherheitsgrenzen.
+- Zelyra 1.8.0 ist das aktuelle stabile Release. Prüfe für den konkreten Einsatz die dokumentierten Funktions-, Datenbank- und Sicherheitsgrenzen.
 
 ### 9. Übungsaufgaben
 

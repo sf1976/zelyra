@@ -141,6 +141,7 @@ def main():
             root / "docs/handbook/de/lehrbuch-grundlagen.md",
             root / "docs/handbook/de/lehrbuch-anwendungen.md",
             root / "docs/handbook/de/technisches-referenzhandbuch.md",
+            root / "docs/handbook/de/release-1.9.0.md",
             root / "docs/handbook/de/anhaenge.md",
         ],
         "English Handbook": [
@@ -148,6 +149,7 @@ def main():
             root / "docs/handbook/en/textbook-foundations.md",
             root / "docs/handbook/en/textbook-applications.md",
             root / "docs/handbook/en/technical-reference.md",
+            root / "docs/handbook/en/release-1.9.0.md",
             root / "docs/handbook/en/appendices.md",
         ],
     }

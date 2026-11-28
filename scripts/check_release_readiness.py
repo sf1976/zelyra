@@ -226,6 +226,10 @@ RELEASE_PLAN_CHECKLISTS = {
         ("docs/release-notes/1.8.0.en.md", "## Release gates"),
         ("docs/release-notes/1.8.0.de.md", "## Release-Gates"),
     ),
+    "1.9.0": (
+        ("docs/release-notes/1.9.0.en.md", "## Release gates"),
+        ("docs/release-notes/1.9.0.de.md", "## Release-Gates"),
+    ),
 }
 
 
@@ -234,6 +238,13 @@ REQUIRED_RELEASE_GATE_IDS = {
         "ci", "security", "non-regression", "database-parity", "artifacts",
         "benchmarks", "documentation", "compatibility", "proof-boundaries",
         "fail-closed", "exit-criteria", "external-effects", "legal-scope",
+    }),
+    "1.9.0": frozenset({
+        "ci", "security", "non-regression", "database-parity", "artifacts",
+        "benchmarks", "documentation", "compatibility", "proof-boundaries",
+        "fail-closed", "exit-criteria", "external-effects", "legal-scope",
+        "formal-semantics", "fuzzing", "resilience", "zero-downtime",
+        "enterprise-dx", "external-review",
     }),
 }
 

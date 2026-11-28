@@ -11,7 +11,7 @@ Business-, Datenbank- und Webanwendungen. Schemaabhängiges SQL, Formulare,
 CRUD, Views und Geschäftslogik greifen ineinander; gewöhnlicher Programmcode
 und natives SQL bleiben jederzeit möglich.
 
-> **Stabiles Release 1.8.0 · Sprachkompatibilitätslinie: 0.1** · [GitHub-Release](https://github.com/sf1976/zelyra/releases/tag/v1.8.0)
+> **Stabiles Release 1.8.0 · 1.9.0 in Entwicklung · Sprachkompatibilitätslinie: 0.1** · [GitHub-Release](https://github.com/sf1976/zelyra/releases/tag/v1.8.0)
 >
 > Die Compilerprüfung und der Verifier decken klar abgegrenzte Bereiche ab. Sie beweisen nicht die Korrektheit beliebiger Anwendungen oder rechtliche Konformität (`ASSUMED`). Prüfe vor dem Einsatz die unterstützten Abläufe und Grenzen in der jeweiligen Dokumentation.
 
@@ -19,6 +19,10 @@ Zelyra 1.8.0 ergänzt quellgebundene Nachweise mit unabhängigem Checker,
 semantische Sicherheitsvergleiche, signierte Deployments und Entscheidungsprotokolle
 ohne Eingabe- oder Rückgabewerte. AST bleibt Standard. Bytecode und reine
 Ganzzahl-WebAssembly-Erweiterungen sind opt-in. [Release-Notizen und Beispiele zu 1.8.0](docs/release-notes/1.8.0.de.md).
+
+Der Zweig `1.9.0` befindet sich noch in Entwicklung und ist kein Release.
+Verifikations-, Resilienz-, Migrations-, Studio- und Betriebsarbeiten unterliegen
+weiterhin den offenen Gates in den [1.9.0-Notizen](docs/release-notes/1.9.0.de.md).
 
 Das Release 1.7.0 ergänzt statische Informationsflusskontrolle (`@pii`, `@secret`,
 `@redact`, `redact(...)` mit `E-PRIVACY-001`), den compiler-abgeleiteten

@@ -4,82 +4,79 @@
 
 English · [Deutsche Ausgabe](/handbuch)
 
-Welcome to the complete Zelyra Handbook. It includes both the introductory textbook **"Learning Zelyra – Understandable Programming from the Foundations to Your Own Application"** (Parts I to X, Chapters 1 to 43), the **Technical Reference Manual** (Sections 1 to 36), and comprehensive **Appendices** (A to K).
+Welcome to the complete Zelyra Handbook. It includes both the introductory textbook **"Learning Zelyra – Understandable Programming from the Foundations to Your Own Application"** (Parts I to X, Chapters 1 to 43), the **Technical Reference Manual** (Sections 1 to 36), comprehensive **Appendices** (A to K), and a current supplement on the capabilities and limits of 1.9.0 development.
 
-## Zelyra 1.2.24: current scope
+## Version status
 
-This handbook describes **Zelyra 1.2.24** (as of October 19, 2026) with an outlook toward the target milestone 1.3.0. Zelyra 1.0.0 was its first stable major release; the language compatibility line remains `0.1`. Individual compiler, database, operational, and IDE capabilities have defined limits described in their relevant sections. The experimental Laravel migrator (`zelyra migrate laravel`) was removed entirely in version 1.1.2; Zelyra is strictly focused on its native, contract-driven architecture.
+**Zelyra 1.8.0 is the latest published stable release.** Version 1.9.0 is
+still under development and has not been approved for release. The language
+compatibility line remains `0.1`. Version numbers in learning examples may
+refer to the sample application; they are not necessarily compiler versions.
+The experimental Laravel migrator (`zelyra migrate laravel`) was removed from
+the product in Zelyra 1.1.2.
 
-- **Language and type system:** typed functions, immutable bindings, user-defined generic records and enums, payload-carrying enums, named function values (`&name`), exhaustive `match` checking, exact 9-scale decimal arithmetic (`Decimal`), typed calendar/temporal values (`Date`, `Time`, `DateTime`, `Instant`), contracts (`requires`, `ensures`), and declared capabilities.
-- **Language extensions and runtime:** typed value-producing `if` expressions, functional record updates (`Customer { ..old, active: true }`), typed lexical lambdas in pipelines (`map`, `filter`, `find`, `reduce`), boolean match guards and nested record patterns, first-class tuples and destructuring bindings, contextual field names (`version`, `type`), nominal Id aliases (`type OrderId = Id`), configurable execution step budgets (`--max-steps N`), server-side local text-PDF rendering (`render_pdf`), and transactional PDF mail attachments via MariaDB outbox.
-- **Databases and relational CRUD:** multi-backend support for tested workflows across MariaDB 11.4.13, MySQL 8.4.11, and PostgreSQL 16.15. Typed parameterized SQL, transactions with dynamic deadline-bound locks (`innodb_lock_wait_timeout`), real foreign key constraints with orphan row rejection (`error[E-DB-005]`), relational joins, tenant-scoped CRUD, ordered restrictive deletion (RESTRICT), and schema previews with controlled apply boundaries (`zelyra db plan/apply/history`).
-- **Tenant isolation and composite foreign keys (v1.2.17 – v1.2.19):** `table ... scoped by tenant_id: TenantId` enforces multi-tenancy at the database level. Zelyra generates `uq_{table}_tenant_id UNIQUE (tenant_id, id)` and composite foreign keys `FOREIGN KEY (tenant_id, fk_id) REFERENCES target (tenant_id, id) ON DELETE RESTRICT`. `unique within tenant` declares tenant-scoped uniqueness (`customer_number: String(50) required unique within tenant`), and optional relations (`Customer?`) generate typed `BIGINT NULL`.
-- **Table invariants and typed validation (v1.2.20):** `table ... { validate { due_date >= invoice_date: "..." } }` anchors typed, cross-field invariants directly to the data schema. Declarative forms, CRUD, and mutating APIs (`validates`) enforce these rules before committing writes, returning standardized HTTP 422 contracts.
-- **Lifecycle guards and row policies (v1.2.21):** Declarative locks for `edit` and `delete` (`guard edit when is_locked == true { error: "..." }`) block illegal mutations directly inside the mutation transaction. `tableview` action slots and detail pages dynamically disable or hide edit and delete actions based on row state.
-- **Transactional master-detail CRUD forms and multiple child collections (v1.2.22 – v1.2.24):** `has_many items: InvoiceItem { ... }` and additional collections (`has_many attachments: InvoiceAttachment { ... }`) render server-side 1:N line-item grids and attachments with atomic parent-child transactions and automated server-side summary aggregates (`aggregates`).
-- **Validated tenant APIs (v1.2.23):** Tenant-scoped APIs (`scoped by tenant_id`) strictly validate tenant context from authenticated user sessions.
-- **Canonical project layout (v1.2.13 – v1.2.14):** `zelyra new --layout standard` scaffolds a verified directory layout (`routes/`, `domain/`, `schema/`, `public/`, `assets/`). Architecture linting (`strict_architecture = true`) checks declaration placement (`E-ARCH-001`), writes or unclassified SQL in statically reachable API handlers and form/CRUD actions (`E-ARCH-002`/`003`), and rejects route imports in domain modules (`E-ARCH-004`); `zelyra migrate-layout --check` provides a read-only preview.
-- **Extensible CRUD and TableViews (v1.2.15 – v1.2.16):** compiler-checked extension regions, field help, and row action slots on generated `crud.view.create`, `crud.view.edit`, and `tableview` pages while preserving generated routing, validation, CSRF, and tenant scoping.
-- **Systemd services, scheduler, and jobs (v1.2.5 – v1.2.9):** `zelyra service install --port <port>` installs a managed Linux systemd user service with fixed-port verification. The resident scheduler processes declared crons, dispatching persistent background jobs with renewable leases to the MariaDB outbox (`zelyra schedule jobs`).
-- **Package ecosystem (v1.1.5 – v1.2.12):** reusable local and registry packages (`pkg:`), offline lockfile (`zelyra.lock`), Ed25519-signed packages, recoverable mutations with transactional journal rollback (`zelyra package recover`), and authenticated app-level module settings (`/__zelyra/module-settings`).
-- **Zelyra UI & Design System:** locally bundled, compiler-checked design system without npm or Webpack (`zelyra-ui.v1.css`). Typed UI components, themes (`light`, `dark`, `system`), harmonized app shell, modal dialogs, and responsive print layouts.
-- **Zelyra Studio (IDE):** local editor with session protection, saving, live diagnostics, contextual help, action finder, code completion, navigation, bounded execution, structured logs panel, theme editor, and CRUD preview.
-- **Invoice tutorial:** customers, items, invoices, and line items in a unified Tabler/Zelyra UI theme with an interactive "Code Explained" dialog, aligned cards, and browser printing.
-- **Email and security:** transactional MariaDB outbox (`mail_queue`), SMTP worker with TLS and CA validation, header-injection protection, restart-resilient persistent password reset limits (`password_reset_limits`), and integrated TOTP two-factor authentication (RFC 6238, AES-256-GCM, Argon2id recovery codes).
-- **Notifications:** tenant- and recipient-scoped in-app center (`recipient: user_id`), dynamic unread counter (`unread: read_at`), personal CSRF-protected read receipts with audit logging, expiry filtering, and archiving.
-- **Dual-tier execution pipeline (Roadmap 1.3.0):** AST interpreter serves as a reference oracle for development and differential testing; high-speed pipeline lowers typed MIR into versioned bytecode (v24) executed by an iterative Rust VM.
+### Published versions in chronological order
 
-### Changes since version 1.0.0
+This sequence follows stable published GitHub releases and tags as of
+28 November 2026. Pre-releases such as `rc` and `alpha` are omitted. Patch
+releases are grouped; skipped version numbers are not presented as releases.
 
-- **1.0.1:** Compose v2 is supported; Python Compose v1 is rejected with an update hint. Studio's Run button starts the project entry point.
-- **1.0.2:** Studio can start MariaDB for the local invoice tutorial, apply its schema, and load sample data. `for` ranges accept step sizes; `range(start, end, step)` returns the corresponding sequence.
-- **1.0.3:** The standard library expanded across math, text, arrays, sets, maps, dates, parsing, encodings, and paths. The release also adds type-checked `|>` pipelines, flat `else if` chains, schema display while the database is unavailable, automatic tutorial setup, free ports, repeatable sample data, and bounded recursion. Full signatures are in [Appendix D](technical-reference.md#appendix-d-standard-library-overview-zelyra-103).
-- **1.0.4:** Invoice tutorials receive a dedicated Compose project name. Older volumes can fall back to an isolated database without deleting or changing the previous volume. Compose detection accepts short versions such as `2.40`.
-- **1.0.5:** Studio adds local structured Logs; `zelyra uninstall` safely removes the active user-owned binary after confirmation. The invoice tutorial adds date-only input, server-assigned invoice numbers, a workflow home, a named invoice overview, and detailed English and German source guides.
-- **1.0.6:** Zelyra UI supplies compiler-checked components and locally bundled styles for generated CRUD, starter projects, Studio properties, and the invoice tutorial. It adds themes, responsive layouts, chart components, browser print/PDF, and prefilled email drafts.
-- **1.0.7:** Value-producing `if` expressions, record updates (`Customer { ..old, active: true }`), typed lexical lambdas for pipelines (`map`, `filter`, `find`, `reduce`), boolean match guards, nested record patterns, tuple binding, step budgets (`--max-steps`), nominal Id aliases, server-side text PDF rendering (`render_pdf`), and transactional PDF mail attachments via the outbox.
-- **1.1.0:** Studio additions with typed-hole suggestions, data schema map, static page preview without code execution, and theme styling editor.
-- **1.1.1:** CLI and editor stability improvements for JSON-RPC diagnostics.
-- **1.1.2:** **Removal of the experimental Laravel analyzer and scaffold command (`zelyra migrate laravel`).** The migrator and previous reports were completely removed from Zelyra in favor of native contract-driven architecture.
-- **1.1.5:** Reusable local packages with typed public APIs, offline lockfiles, module inspection and bundling, local package settings, and CSV examples.
-- **1.2.0:** Operational and deployment foundation, declarative commands and schedules, static `public/` directory with MIME delivery, Apache/Nginx reverse proxy guides, and fixed-port service installation.
-- **1.2.5:** Fixed-port Linux systemd service management (`zelyra service`), resident scheduler, Ed25519-signed source packages, and idempotent outbox initialization.
-- **1.2.6:** Recoverable package mutations: serialized transactions, versioned journals, and quarantine recovery via `zelyra package recover`.
-- **1.2.7:** Cryptographically signed transitive registry packages with whole-closure trust checking and cycle detection.
-- **1.2.8:** Typed SQL metadata lowering from HIR to MIR with plan re-verification (`E-MIR-VERIFY-004`) and strict form redirect validation to local absolute paths (`E-FORM-007`).
-- **1.2.9:** Durable scheduler jobs in the MariaDB outbox; serial lease worker; job inspection with `zelyra schedule jobs`.
-- **1.2.10:** Serialized module settings persistence in Studio preventing secret leakage; versioned HostServices embedding contract.
-- **1.2.11:** Unified Zelyra UI styling for invoice tutorial, CLI SIGPIPE compliance, and improved Compose v2 packaging support.
-- **1.2.12:** Authenticated application-level module settings page (`/__zelyra/module-settings`), automatic modal dialog defaults, and direct theme file access in Studio.
-- **1.2.13:** Canonical project layout (`zelyra new --layout standard`) with `routes/`, `domain/`, `schema/`, `public/`, `assets/`, and namespace imports (`import "domain::sales::actions"`).
-- **1.2.14:** Deterministic `zelyra migrate-layout --check` preview, `strict_architecture = true` linter (`E-ARCH-001`), styled invoice document, and "Code Explained" dialog.
-- **1.2.15:** Extensible generated CRUD create/edit pages (`crud.view.create`, `crud.view.edit`), field help regions, and row actions in `tableview`.
-- **1.2.16:** Typed TableView cell content and formatted row action slots with HTML templates and safe escaping.
-- **1.2.17:** Enforced tenant isolation (`scoped by tenant_id: TenantId`), composite foreign keys `FOREIGN KEY (tenant_id, fk_id) REFERENCES target (tenant_id, id) ON DELETE RESTRICT`, typed optional relations (`Customer?`), and exact commercial decimal scaling (`Decimal(p, s)`).
-- **1.2.18 / 1.2.19:** Tenant-scoped uniqueness `unique within tenant` with automatic composite MariaDB unique index `UNIQUE (tenant_id, column)`.
-- **1.2.20:** Typed cross-field table invariants (`validate { condition: "error" }`) in forms and CRUD, plus typed API input validation with `validates`.
-- **1.2.21:** Record-dependent lifecycle guards (`guard edit when ...`, `guard delete when ...`) and policy evaluation in detail views and TableView slots.
-- **1.2.22:** Transactional master-detail CRUD forms (`has_many`) with atomic saving of parent and child records, cascade deletion, and server-side aggregates (`aggregates`).
-- **1.2.23:** Validation of tenant-scoped APIs (`scoped by tenant_id`) from authenticated user sessions; robust tenant isolation at API boundaries.
-- **1.2.24:** Support for multiple direct `has_many` child collections per CRUD resource (e.g. items and attachments) with atomic saving, independent row limits, and server-side aggregates.
-- **Milestone 1.3.0 outlook:** Canonical vertical slice standard, dual-tier pipeline with Bytecode VM v24, single-binary zero-ops distribution (`zelyra build --bundle`), audit trails (`auditable` with `as_of` time travel), and zero-sum ledgers (`ledger`).
+| Sequence | Published versions | Development focus |
+| --- | --- | --- |
+| Before 1.0 | `0.1.38`, `0.1.40`–`0.1.43`, `0.1.43.1`, `0.1.45`, `0.1.50`; then `0.2.0`, `0.3.0`, `0.4.0`, `0.5.0`, `0.6.0`, `0.7.0`, `0.8.0`, `0.9.0`–`0.9.9` | Language and compiler foundations, Studio, and early application workflows; see the [`v0.9.9` release](https://github.com/sf1976/zelyra/releases/tag/v0.9.9). |
+| 1 | `1.0.0` | First productive release. |
+| 2 | `1.0.1`–`1.0.7` | Installer and tutorial improvements, standard library, and language extensions; see [1.0.7](../../release-notes/1.0.7.en.md). |
+| 3 | `1.1.0`–`1.1.2`, `1.1.5` | Studio, language services, removal of the Laravel migrator, and native package/module support; see [1.1.5](../../release-notes/1.1.5.en.md). |
+| 4 | `1.2.5`–`1.2.17`, `1.2.21`–`1.2.29`, `1.2.31`–`1.2.56` | Operations, packages, tenant isolation, CRUD actions, import tools, and Studio; see [1.2.56](../../release-notes/1.2.56.en.md). |
+| 5 | `1.3.0`, `1.3.1`, `1.3.5`, `1.3.6` | Canonical project layout, architecture checks, and maintenance releases; see [1.3.0](../../release-notes/1.3.0.en.md). |
+| 6 | `1.4.0` | Declarative tests, LSP, and compiler/runtime assertion parity; see [release notes](../../release-notes/1.4.0.en.md). |
+| 7 | `1.5.0` | State machines, roles, four-eyes rules, and declarative workflows; see [release notes](../../release-notes/1.5.0.en.md). |
+| 8 | `1.6.0` | Currency-safe money, ledger, audit data, and e-invoice XML; see [release notes](../../release-notes/1.6.0.en.md). |
+| 9 | `1.7.0` | Information flow, privacy, resource-scoped capabilities, and verified authorization; see [release notes](../../release-notes/1.7.0.en.md). |
+| 10 | `1.8.0` | Independent proof checking, semantic security diffs, signed deployment bundles, explainable decision traces, and opt-in Wasm; see [release notes](../../release-notes/1.8.0.en.md). |
 
-Release details: [1.0.1](https://github.com/sf1976/zelyra/blob/main/docs/release-notes/1.0.1.en.md), [1.0.2](https://github.com/sf1976/zelyra/blob/main/docs/release-notes/1.0.2.en.md), [1.0.3](https://github.com/sf1976/zelyra/blob/main/docs/release-notes/1.0.3.en.md), [1.0.4](https://github.com/sf1976/zelyra/blob/main/docs/release-notes/1.0.4.en.md), [1.0.5](https://github.com/sf1976/zelyra/blob/main/docs/release-notes/1.0.5.en.md), [1.0.6](https://github.com/sf1976/zelyra/blob/main/docs/release-notes/1.0.6.en.md), and [1.0.7](https://github.com/sf1976/zelyra/blob/main/docs/release-notes/1.0.7.en.md). The [Studio guide](https://github.com/sf1976/zelyra/blob/main/docs/studio.en.md), [local logs guide](https://github.com/sf1976/zelyra/blob/main/docs/studio-logs.en.md), [uninstall guide](https://github.com/sf1976/zelyra/blob/main/docs/uninstall.en.md), [mail guide](https://github.com/sf1976/zelyra/blob/main/docs/mail.en.md), and [database matrix](https://github.com/sf1976/zelyra/blob/main/docs/database-support.en.md) describe additional capabilities and limits.
+The published sequence skips `1.1.3`–`1.1.4`, `1.2.0`–`1.2.4`,
+`1.2.18`–`1.2.20`, `1.2.30`, and `1.3.2`–`1.3.4`; these are not stable
+published GitHub releases. Notes for planned or unreleased versions do not
+change this sequence. The [complete GitHub release list](https://github.com/sf1976/zelyra/releases)
+contains the individual published artifacts.
+
+### Stable feature scope in 1.8.0
+
+- **Language and type system:** typed functions, immutable bindings, generic records and enums, payload-carrying enums, named function values (`&name`), exhaustive `match` checking, exact decimal arithmetic, temporal types, contracts (`requires`, `ensures`), and declared capabilities.
+- **Language and runtime:** value-producing `if`, record updates, typed lambdas and pipelines, match guards, tuples, nominal Id aliases, execution step limits, local text-PDF rendering, and transactional PDF mail attachments.
+- **Databases and CRUD:** typed parameterized SQL, relational joins, tenant isolation, foreign keys, validations, lifecycle guards, transactional master-detail forms, and controlled schema changes. Tested database paths are defined in the [database matrix](../../database-support.en.md).
+- **Business processes:** declarative state machines and workflows, roles and four-eyes rules, currency-safe values, ledger, and bitemporal audit data.
+- **Verification and privacy:** `zelyra test`, LSP, `zelyra verify`, the six evidence classes, privacy and authorization analysis, and the independent `zelyra-proof-check` checker.
+- **Deployment and Studio:** reproducible source bundles with SBOM and attestation, `zelyra diff-verify`, explainable decision traces, local Zelyra Studio, and opt-in Wasm without host capabilities.
+- **Execution:** The AST interpreter remains the default. MIR and bytecode are opt-in; bytecode becomes the default only after full parity and measured benefit are demonstrated for the release scope.
+
+### 1.9.0 development status
+
+The 1.9.0 work is unreleased. Its current scope includes formal semantics,
+bounded SMT preconditions, resilience, reviewed additive schema changes, and
+Studio improvements. Open limits and approval gates are documented in the
+[1.9 supplement](release-1.9.0.md), the [release notes](../../release-notes/1.9.0.en.md),
+and the [roadmap](../../ROADMAP.md).
+
+Additional installation, database, mail, and operations limits are described
+in the [Studio guide](../../studio.en.md), the [mail guide](../../mail.en.md),
+and the database matrix linked above.
 
 ### Development status and agreed architecture
 
-Zelyra is at stable release **1.2.24** with active development towards milestone **1.3.0**. The [Zelyra roadmap](https://github.com/sf1976/zelyra/blob/main/docs/ROADMAP.md) is the source of truth for ongoing progress.
+The latest stable release is **1.8.0**; the **1.9.0** work branch is not approved for release. The [Zelyra roadmap](../../ROADMAP.md) is the source of truth for ongoing progress.
 
-- **Resident schedules and integrated scheduler (✅ Implemented since 1.2.5/1.2.9):** Commands and five-field numeric schedules (`schedule <name> { cron: "..."; timezone: "..."; command: ... }`) are declared directly in Zelyra source code. For instance, a weekly run at noon on Saturday uses `cron: "0 12 * * 6"` and `timezone: "Europe/Berlin"`. The built-in resident scheduler runs automatically within the active Zelyra service (`zelyra service` or `zelyra serve`). At each minute boundary, it evaluates pending schedules and enqueues jobs transactionally into the MariaDB outbox. A serial lease worker (`zelyra schedule jobs`) processes pending tasks with lease renewals and bounded retries. Manual host `crontab -e` configuration is **not required** for regular operation. The `zelyra schedule export` command serves only as an optional preview or export for external third-party systems; Zelyra never silently touches external crontabs.
+- **Resident schedules and integrated scheduler (✅ Implemented):** Commands and five-field numeric schedules (`schedule <name> { cron: "..."; timezone: "..."; command: ... }`) are declared directly in Zelyra source code. For instance, a weekly run at noon on Saturday uses `cron: "0 12 * * 6"` and `timezone: "Europe/Berlin"`. The built-in resident scheduler runs automatically within the active Zelyra service (`zelyra service` or `zelyra serve`). At each minute boundary, it evaluates pending schedules and enqueues jobs transactionally into the MariaDB outbox. A serial lease worker (`zelyra schedule jobs`) processes pending tasks with lease renewals and bounded retries. Manual host `crontab -e` configuration is **not required** for regular operation. The `zelyra schedule export` command serves only as an optional preview or export for external third-party systems; Zelyra never silently touches external crontabs.
 - **Operating system services (✅ Implemented):** `zelyra service install --port <port>` configures a systemd user service on an explicitly selected fixed port. `zelyra service status`, `restart`, `change --port <port>`, and `remove` manage its lifecycle with atomic rollback on failure.
-- **Canonical project structure and vertical slices (✅ Implemented since 1.2.13/1.2.14):** `--layout standard` enforces a structured layout (`schema/`, `domain/`, `routes/`, static `public/`). `strict_architecture = true` validates architectural boundaries (`E-ARCH-001`), and `zelyra migrate-layout --check` provides deterministic layout migration previews.
-- **Extensible CRUD and TableView pages (✅ Implemented since 1.2.15/1.2.16):** Generated create and edit pages provide compiler-checked extension points (`crud.view.create`, `crud.view.edit`), while table views support field help and row actions.
-- **Tenant isolation and composite foreign keys (✅ Implemented since 1.2.17/1.2.19):** `table ... scoped by tenant_id: TenantId` enforces multi-tenant boundary on database level using composite foreign keys. `unique within tenant` prevents numbering sequence clashes per tenant.
-- **Table invariants and validation rules (✅ Implemented since 1.2.20):** Typed table invariants (`validate`) are evaluated prior to database writes in forms and CRUD.
-- **Lifecycle guards and master-detail CRUD with multiple child collections (✅ Implemented since 1.2.21 – 1.2.24):** GoBD-compliant mutation guards for `edit` and `delete` (`guard`), transactional collection forms for multiple 1:N child collections (`has_many`) with server-side aggregates, and API tenant validation from verified sessions.
+- **Canonical project structure and vertical slices (✅ Implemented):** `--layout standard` enforces a structured layout (`schema/`, `domain/`, `routes/`, static `public/`). `strict_architecture = true` validates architectural boundaries (`E-ARCH-001`), and `zelyra migrate-layout --check` provides deterministic layout migration previews.
+- **Extensible CRUD and TableView pages (✅ Implemented):** Generated create and edit pages provide compiler-checked extension points (`crud.view.create`, `crud.view.edit`), while table views support field help and row actions.
+- **Tenant isolation and composite foreign keys (✅ Implemented):** `table ... scoped by tenant_id: TenantId` enforces multi-tenant boundaries at the database level using composite foreign keys. `unique within tenant` prevents numbering sequence clashes per tenant.
+- **Table invariants and validation rules (✅ Implemented):** Typed table invariants (`validate`) are evaluated before database writes in forms and CRUD.
+- **Lifecycle guards and master-detail CRUD with multiple child collections (✅ Implemented):** Mutation guards for `edit` and `delete` (`guard`), transactional forms for multiple 1:N child collections (`has_many`) with server-side aggregates, and tenant validation for APIs from verified sessions.
 - **Generated `.env` files:** Supported project templates include commented optional configuration examples alongside active values. Comment lines are documentation only and are never executed as shell scripts or Docker commands. Keep credentials in the protected local `.env`, never in Git or source code.
 - **Database development:** Zelyra projects describe schema declaratively with Zelyra tables. `zelyra db plan`, `apply`, and `history` are the primary tools; Laravel migration files are not a runtime requirement. The former experimental Laravel migrator was removed from the Zelyra product.
-- **Milestone 1.3.0 outlook:** Dual-tier execution model with Bytecode VM v24, compile-time multi-tenancy (`table ... scoped by TenantId`), GoBD-compliant audit trails (`auditable` with `as_of` time travel), zero-sum ledgers (`ledger`), and single-binary deployment (`zelyra build --bundle`).
+- **Current 1.9.0 development:** Optional SMT interface, verified resilience paths, phased additive migrations, and local Studio/observability additions. See the [supplement and its limits](release-1.9.0.md); planned or ongoing reviews do not imply approval.
 
 ### Schedules and outbox in operations
 

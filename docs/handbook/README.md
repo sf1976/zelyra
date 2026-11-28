@@ -3,7 +3,7 @@
 The handbook is available in synchronized editions and formats:
 
 ### 1. Complete Master Edition (Lehrbuch & Technische Referenz)
-The comprehensive 90-section textbook (43 chapters), technical reference (36 sections), and complete appendices (A–K including the Cookbook):
+The comprehensive 90-section textbook (43 chapters), technical reference (36 sections), complete appendices (A–K including the Cookbook), and the bilingual 1.9.0 operational supplement:
 - **[Deutsch: Vollständiges Zelyra-Handbuch (de/handbuch.md)](de/handbuch.md)**
 - **[English: Complete Zelyra Handbook (en/handbook.md)](en/handbook.md)**
 - **Online (Interactive with search):** [https://zelyra.eu/handbuch](https://zelyra.eu/handbuch) · [https://zelyra.eu/handbook](https://zelyra.eu/handbook)
@@ -30,7 +30,7 @@ For the binding order of language sources and the required validation workflow,
 see the [source authority guide](../source-authority.md) and the
 [deutsche Quellenlandkarte](../source-authority.de.md).
 
-> Zelyra 1.2.25 is the current release (with stable 1.2.24 and architecture preview for 1.3.0).
+> Zelyra 1.8.0 is the current stable release; the 1.9.0 supplement describes unreleased work on the active branch.
 > Supported workflows and limits are documented in the [implementation inventory](../implemented.en.md)
 > and [database support matrix](../database-support.en.md). Keep backups, inspect
 > generated SQL, and never test a destructive schema plan on data you cannot

@@ -544,38 +544,7 @@ page "/secure/{user_input}" {
 }
 ```
 
-**Example 4: Reusable view layouts and named slots (from Zelyra 0.1.41)**
-Instead of repeating `<html>`, `<head>`, headers, and footers on every page, you declare reusable layout shells with `view`. A view defines exactly one default slot `<slot />` and optional named slots with safe fallback content:
-```zelyra
-view AppShell {
-    html {
-        <html lang="en">
-            <head><title>Zelyra Application</title></head>
-            <body>
-                <header>
-                    <slot name="header"><h1>Zelyra Portal</h1></slot>
-                </header>
-                <main>
-                    <slot />
-                </main>
-                <footer>
-                    <slot name="footer"><p>Built with Zelyra</p></slot>
-                </footer>
-            </body>
-        </html>
-    }
-}
-
-page "/dashboard" {
-    view: AppShell
-    html {
-        <slot name="header"><h1>My Dashboard</h1></slot>
-        <p>Specific page content is inserted into the default slot of the AppShell.</p>
-    }
-}
-```
-
-**Example 5: Declarative search, filtering, and pagination (from Zelyra 0.1.40)**
+**Example 4: Declarative search, filtering, and pagination (from Zelyra 0.1.40)**
 For data-driven collection pages, Zelyra automatically generates semantic form controls for search, sorting, and pagination with full URL state preservation:
 ```zelyra
 database main {
@@ -612,6 +581,37 @@ page "/tasks" {
 ```
 
 Zelyra automatically runs the optimized `COUNT(*)` query in the background, binds `total` and `pages` as typed `UInt` variables, and renders semantic filter fieldsets.
+**Example 5: Reusable view layouts and named slots (from Zelyra 0.1.41)**
+Instead of repeating `<html>`, `<head>`, headers, and footers on every page, you declare reusable layout shells with `view`. A view defines exactly one default slot `<slot />` and optional named slots with safe fallback content:
+```zelyra
+view AppShell {
+    html {
+        <html lang="en">
+            <head><title>Zelyra Application</title></head>
+            <body>
+                <header>
+                    <slot name="header"><h1>Zelyra Portal</h1></slot>
+                </header>
+                <main>
+                    <slot />
+                </main>
+                <footer>
+                    <slot name="footer"><p>Built with Zelyra</p></slot>
+                </footer>
+            </body>
+        </html>
+    }
+}
+
+page "/dashboard" {
+    view: AppShell
+    html {
+        <slot name="header"><h1>My Dashboard</h1></slot>
+        <p>Specific page content is inserted into the default slot of the AppShell.</p>
+    }
+}
+```
+
 
 ### 5. Typical errors and their causes
 - **Error:** Failing to properly close HTML tags (e.g., `<h1>` without `</h1>`).
@@ -935,7 +935,7 @@ crud Task -> tasks {
 > **Transactional behavior and limits of CRUD actions:**
 > - **Multiple SQL statements in one transaction:** An action can execute multiple SQL queries sequentially within its `sql { ... }` block (e.g. updating a record and appending an audit record). Zelyra bundles all statements into a single MariaDB transaction. If any statement fails, the entire transaction is rolled back atomically.
 > - **Automatic parameter binding:** The `:id` parameter is bound automatically from the URL path of the target row. Custom fields declared with `field name: Type` are rendered in the confirmation dialog, validated upfront, and passed as `:name` parameters to the SQL statements.
-> - **Current execution boundaries:** In Zelyra 1.2.24, actions are strictly limited to SQL statements. General Zelyra expressions, function calls, and row or session objects (`row`, `session`) cannot be evaluated inside actions.
+> - **Scope of this example:** This action uses the SQL sub-block. Release 1.2.28 added typed transactional CRUD actions with checked `row`/`session` contexts, guards, and capabilities. See the [1.2.28 release notes](../../release-notes/1.2.28.en.md) and technical reference for the supported subset and database limits.
 
 **Example 3: CRUD resources with reusable view layouts (from Zelyra 0.1.43)**
 With `layout: ViewName`, you automatically embed all generated CRUD screens (list, details, form, and delete dialogs) into an existing layout shell:
@@ -2674,7 +2674,7 @@ Navigate to `http://localhost:8080` in your browser—your own live Zelyra appli
 ## Chapter 41: Functionality and safe operation
 
 ### 1. What will I learn in this chapter?
-- What changed in Zelyra 1.0.1 through 1.0.7.
+- What has changed since Zelyra 1.0.0 and how to assess the current release safely.
 - How compiler versions, language compatibility, and database support relate.
 - How to review local changes safely and edit the invoice tutorial in Studio.
 
@@ -2682,9 +2682,19 @@ Navigate to `http://localhost:8080` in your browser—your own live Zelyra appli
 A program can compile successfully and still contain business errors. A successful schema update does not replace a backup. Check the application and its database workflow before applying a new version.
 
 ### 3. Current scope
-Zelyra 1.2.24 is the current stable release; the language compatibility line remains `0.1`. MariaDB has the broadest tested runtime path. PostgreSQL and MySQL support selected workflows, but do not automatically provide identical CRUD, authentication, mail, or recovery features. See the [database matrix](https://github.com/sf1976/zelyra/blob/main/docs/database-support.en.md) for tested paths.
+Zelyra 1.8.0 is the current stable release; the language compatibility line remains `0.1`. Version 1.9.0 is still in development. MariaDB has the broadest tested runtime path. PostgreSQL and MySQL support selected workflows, but do not automatically provide identical CRUD, authentication, mail, or recovery features. See the [database matrix](../../database-support.en.md) for tested paths and the [1.9 supplement](release-1.9.0.md) for unreleased work.
 
-Since 1.0.0, releases added Compose v2 detection and a repaired Studio Run entry point (1.0.1); automatic local tutorial database, schema, and sample-data setup plus `for ... step` and `range` (1.0.2); the expanded standard library, `|>` pipelines, `else if`, free ports, and repeatable sample data (1.0.3); dedicated Compose project names and isolated database fallback without deleting old volumes (1.0.4); local Studio logs, safe uninstall, date-only invoice entry, server-assigned invoice numbers, a workflow-focused tutorial home, and detailed bilingual source guides (1.0.5); Zelyra UI compiler-loaded component library with 55 typed components, themes, variants, responsive layouts, charts, and browser print previews (1.0.6); value-producing `if` expressions, functional record updates (`Customer { ..old, active: true }`), typed lexical lambdas for pipelines (`map`, `filter`, `find`, `reduce`), boolean match guards, nested record patterns, tuple binding, execution step budgets (`--max-steps`), nominal Id aliases (`type OrderId = Id`), server-side text PDF rendering (`render_pdf`), and transactional PDF mail attachments via the outbox (1.0.7). The guide explains that `crud Invoice -> invoices` declares the resource from which Zelyra generates routes such as `/invoices/new`. Full lists are in [Appendix D](#appendix-d-standard-library-overview-zelyra-103) and the [release notes](https://github.com/sf1976/zelyra/tree/main/docs/release-notes).
+The complete publication sequence is listed in the handbook's
+[chronological version history](handbook.md#published-versions-in-chronological-order).
+In brief: `1.0.0` was the first productive release, followed by the `1.0.x`,
+`1.1.x`, and `1.2.x` series (with explicitly skipped version numbers), then
+`1.3.0`, `1.3.1`, `1.3.5`, `1.3.6`, and the major releases `1.4.0` through
+`1.8.0`. Version `1.9.0` is under development and is not a release. The
+[release notes](../../release-notes/) document the scope and limits of each
+version. AST remains the default; bytecode stays opt-in until parity and
+measured benefit are demonstrated. This guide explains how `crud Invoice ->
+invoices` declares the resource from which Zelyra generates routes such as
+`/invoices/new`.
 
 ### 4. Invoice tutorial in Studio
 Generate the tutorial without a separate CLI startup, then open it in the editor:
@@ -2701,8 +2711,8 @@ Edit `src/customers.zyl`, `src/items.zyl`, `src/invoices.zyl`, `src/dashboard.zy
 ### 5. Installation and safe changes
 Check the installed version with `zelyra --version` and the environment with `zelyra doctor`. Back up source, configuration, and database before changes. Read `zelyra db plan main.zyl` before running `db apply`. A reverse migration can remove later data; interrupted DDL can leave a partially changed state.
 
-### 6. 1.0.7 release and tutorial details
-The [1.0.7 release notes](https://github.com/sf1976/zelyra/blob/main/docs/release-notes/1.0.7.en.md) and [roadmap](https://github.com/sf1976/zelyra/blob/main/docs/ROADMAP.md) distinguish released features from future work. The tutorial now documents every setup command and option, describes each source file and explains its source lines. In particular, `crud Invoice -> invoices` in `src/invoices.zyl` declares an invoice resource; Zelyra derives routes such as `/invoices/new` from that declaration and its standard CRUD actions. See the generated project guides `TUTORIAL.en.md` and `TUTORIAL.de.md`, or the [invoice tutorial guide](https://github.com/sf1976/zelyra/blob/main/docs/tutorials/invoice.en.md). Studio Logs show local Run and preview output and setup events; `zelyra uninstall` removes the active user-owned binary after confirmation and does not remove project data.
+### 6. Historical context: the 1.0.7 release and invoice tutorial
+The [1.0.7 release notes](../../release-notes/1.0.7.en.md) document an earlier language version; they are not the current version reference. The handbook's [version history](handbook.md#published-versions-in-chronological-order) places that release in sequence. The tutorial now documents every setup command and option, describes each source file and explains its source lines. In particular, `crud Invoice -> invoices` in `src/invoices.zyl` declares an invoice resource; Zelyra derives routes such as `/invoices/new` from that declaration and its standard CRUD actions. See the generated project guides `TUTORIAL.en.md` and `TUTORIAL.de.md`, or the [invoice tutorial guide](../../tutorials/invoice.en.md). Studio Logs show local Run and preview output and setup events; `zelyra uninstall` removes the active user-owned binary after confirmation and does not remove project data.
 
 ### 7. Common errors
 - **Compose is not detected:** Check `docker compose version`. Zelyra requires the Compose v2 plugin; Python Compose v1 is not sufficient.
@@ -2719,7 +2729,7 @@ zelyra db plan main.zyl
 Review the output. Rehearse backup and restore in a separate test database before applying schema changes.
 
 ### 9. Summary
-Zelyra 1.2.24 is the current stable release. The invoice tutorial starts MariaDB in Docker and runs the web preview as a local Zelyra process. Zelyra UI supplies compiler-checked components and responsive styling, while newer releases add if-expressions, record updates, lambdas, match guards, tuples, step budgets (`--max-steps`), server-side text PDF rendering (`render_pdf`), the resident scheduler, systemd service management, and modular CRUD enhancements.
+Zelyra 1.8.0 is the current stable release; 1.9.0 is still in development. The invoice tutorial starts MariaDB in Docker and runs the web preview as a local Zelyra process. Newer releases added checked workflows, financial integrity, privacy and authorization rules, proof verification, and signed bundles. Unreleased 1.9 features and their limits are documented in the [handbook supplement](release-1.9.0.md).
 
 ### 10. Review questions
 1. What is the difference between compiler version and language compatibility line?
@@ -2906,7 +2916,7 @@ Studio shows compiler diagnostics while you edit. Select `main.zyl` and click **
 
 `/invoices/new` is not declared as an explicit `page` route. The `crud Invoice -> invoices` declaration in `src/invoices.zyl` generates CRUD routes for the `invoices` table path, including `GET /invoices/new` for the form and `POST /invoices/new` to save it. The name after `->` supplies the URL base path. By contrast, the print route `page "/invoices/{invoice_number}/print"` is written explicitly in the source. Run `zelyra routes main.zyl` to inspect where a route comes from: its output lists the method, path, route kind, source file, and line. `/invoices/new` therefore points back to the CRUD declaration.
 
-The `/views/invoicedashboard` route is a searchable and filterable invoice table with calculated net, tax, and gross totals. It is not a second dashboard home page. The `/` route currently shows metrics and guides you through the tutorial workflow. The separation and design of these views are scheduled for review in 1.0.5.
+The `/views/invoicedashboard` route is a searchable and filterable invoice table with calculated net, tax, and gross totals. It is not a second dashboard home page. The `/` route currently shows metrics and guides you through the tutorial workflow. The home page and invoice overview serve different purposes; both are part of the invoice tutorial.
 
 If you run `zelyra update` while Studio is open, stop the session with `Ctrl+C` and restart Studio afterward. An IDE session that is already running does not automatically load a replaced executable.
 
@@ -2948,7 +2958,7 @@ The tutorial uses multiple source files and connects customers and items to invo
 - The CRUD guide uses tables that are already declared and live; it does not design arbitrary data models.
 - Database support depends on both backend and feature. Read the support matrix before planning a workflow.
 - Preview and compiler checks help with safe edits, but they do not prove the entire application correct.
-- Zelyra 1.0.4 is a stable release. Check documented feature, database, and security limits for the intended workflow.
+- Zelyra 1.8.0 is the current stable release. Check documented feature, database, and security limits for the intended workflow.
 
 ### 9. Exercises
 

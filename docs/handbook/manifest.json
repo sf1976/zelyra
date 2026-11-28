@@ -7,6 +7,7 @@
       "docs/handbook/de/lehrbuch-grundlagen.md",
       "docs/handbook/de/lehrbuch-anwendungen.md",
       "docs/handbook/de/technisches-referenzhandbuch.md",
+      "docs/handbook/de/release-1.9.0.md",
       "docs/handbook/de/anhaenge.md"
     ],
     "en": [
@@ -14,6 +15,7 @@
       "docs/handbook/en/textbook-foundations.md",
       "docs/handbook/en/textbook-applications.md",
       "docs/handbook/en/technical-reference.md",
+      "docs/handbook/en/release-1.9.0.md",
       "docs/handbook/en/appendices.md"
     ]
   }
