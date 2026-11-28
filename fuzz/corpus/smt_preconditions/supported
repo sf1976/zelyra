@@ -1,0 +1,2 @@
+fn transfer(amount: Int, enabled: Bool) requires { amount > 0 enabled } { }
+fn main() { }

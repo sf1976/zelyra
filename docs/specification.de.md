@@ -27,6 +27,7 @@ zelyra impact <file.zyl> --format=json
 zelyra impact <file.zyl> --symbol <kind:name> --format=json
 zelyra edit --format=json change.json
 zelyra fmt <file.zyl> --check
+zelyra verify <file.zyl> --smt-solver <pfad> --json
 ```
 
 Die JSON-Schnittstellen verwenden Maschinen-Schema-Version `1`. JSON geht ausschließlich auf
@@ -45,6 +46,9 @@ versionierte Vorschauen für semantische Umbenennungen sind als erste Stufen
 implementiert. Typed Holes in
 Deklarationskontexten, vollständige Laufzeit-/Schema-Wirkungsanalyse,
 umfangreichere Edit-Operationen, feinere Effekte und Benchmarks bleiben geplant.
+
+Das optionale SMT-Vorbedingungenfragment und seine Vertrauensgrenzen stehen in
+[Formale Kernaussagen und SMT-Fragment v1](formal-core-semantics.de.md).
 
 String- und Zeichenliterale bewahren gültige Unicode-Zeichen unverändert.
 Source-Spans verwenden weiterhin UTF-8-Byte-Offsets.

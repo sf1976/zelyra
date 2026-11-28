@@ -180,6 +180,11 @@ pub use verifier::{
     authorization_matrix, verify, ContractKind, EvidenceClass, VerificationResult,
     VerificationStatus,
 };
+mod smt;
+pub use smt::{
+    parse_smt_solver_response, translate_preconditions as translate_smt_preconditions,
+    SmtSolverResponse, SmtTranslation,
+};
 mod type_checker;
 pub use type_checker::{
     check, check_with_inferred_types, inspect_expression_types, substitute_generic_type,

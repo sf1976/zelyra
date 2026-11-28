@@ -1,0 +1,2 @@
+fn lookup(name: String) requires { name == "known" } { }
+fn main() { }

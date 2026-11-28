@@ -1202,6 +1202,25 @@ fn every_documented_cli_command_has_specific_nested_help() {
     }
 }
 
+#[test]
+fn verify_help_documents_smt_trust_and_fail_closed_statuses_in_both_languages() {
+    for (language, expected_fragment) in [
+        ("de", "nicht unabhängig als Beweis geprüft"),
+        ("en", "not independently proof-checked"),
+    ] {
+        let output = Command::new(binary())
+            .args(["verify", "--help"])
+            .env("ZELYRA_LANGUAGE", language)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let help = String::from_utf8_lossy(&output.stdout);
+        assert!(help.contains("SMT-LIB"));
+        assert!(help.contains("UNVERIFIED"));
+        assert!(help.contains(expected_fragment), "{language}: {help}");
+    }
+}
+
 fn example(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -1234,6 +1253,20 @@ fn temporary_project_source(name: &str, source: &str) -> (PathBuf, PathBuf) {
     let source_path = directory.join("main.zyl");
     fs::write(&source_path, source).expect("temporary project source should be written");
     (directory, source_path)
+}
+
+#[cfg(unix)]
+fn temporary_solver(directory: &Path, name: &str, script: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = directory.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{script}\n")).expect("solver script should be written");
+    let mut permissions = fs::metadata(&path)
+        .expect("solver script metadata should be available")
+        .permissions();
+    permissions.set_mode(0o700);
+    fs::set_permissions(&path, permissions).expect("solver should be executable");
+    path
 }
 
 #[test]
@@ -5836,6 +5869,229 @@ test "undeclared filesystem read is rejected" {
         "{}",
         String::from_utf8_lossy(&cap_fail.stderr)
     );
+
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn optional_smt_verification_is_bounded_and_never_upgrades_solver_output_to_proven() {
+    let source = r#"
+fn supported(amount: Int) requires { amount > 0 } { }
+fn unsupported(x: String) requires { x == "ok" } { }
+fn main() { }
+"#;
+    let (directory, path) = temporary_project_source("optional-smt", source);
+    let marker = directory.join("solver-was-run");
+    let _unused_solver = temporary_solver(
+        &directory,
+        "unused-solver",
+        &format!(
+            "touch {}\ncat >/dev/null\nprintf 'sat\\n'",
+            marker.display()
+        ),
+    );
+
+    let without_solver = run(&["verify", path.to_str().unwrap(), "--json"]);
+    assert!(
+        without_solver.status.success(),
+        "{}",
+        String::from_utf8_lossy(&without_solver.stderr)
+    );
+    let legacy_json: serde_json::Value = serde_json::from_slice(&without_solver.stdout).unwrap();
+    assert!(legacy_json.is_array());
+    assert!(
+        !marker.exists(),
+        "solver must not start unless explicitly selected"
+    );
+
+    let sat_solver = temporary_solver(&directory, "sat-solver", "cat >/dev/null\nprintf 'sat\\n'");
+    let sat = Command::new(binary())
+        .args([
+            "verify",
+            path.to_str().unwrap(),
+            "--smt-solver",
+            sat_solver.to_str().unwrap(),
+            "--smt-solver-version",
+            "test-1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sat.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sat.stderr)
+    );
+    let sat_json: serde_json::Value = serde_json::from_slice(&sat.stdout).unwrap();
+    assert_eq!(sat_json["schema_version"], 1);
+    let reports = sat_json["smt_preconditions"].as_array().unwrap();
+    let supported = reports
+        .iter()
+        .find(|report| report["function"] == "supported")
+        .unwrap();
+    assert_eq!(supported["status"], "SAT");
+    assert_eq!(supported["evidence_class"], "ASSUMED");
+    assert_eq!(supported["solver"]["version"], "test-1");
+    assert!(supported["trust_assumption"]
+        .as_str()
+        .unwrap()
+        .contains("not independently proof-checked"));
+    let unsupported = reports
+        .iter()
+        .find(|report| report["function"] == "unsupported")
+        .unwrap();
+    assert_eq!(unsupported["status"], "UNSUPPORTED");
+    assert_eq!(unsupported["evidence_class"], "UNVERIFIED");
+
+    let unsat_solver = temporary_solver(
+        &directory,
+        "unsat-solver",
+        "cat >/dev/null\nprintf 'unsat\\n'",
+    );
+    let unsat = Command::new(binary())
+        .args([
+            "verify",
+            path.to_str().unwrap(),
+            "--smt-solver",
+            unsat_solver.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let unsat_json: serde_json::Value = serde_json::from_slice(&unsat.stdout).unwrap();
+    assert_eq!(unsat_json["smt_preconditions"][0]["status"], "UNSAT");
+    assert_eq!(
+        unsat_json["smt_preconditions"][0]["evidence_class"],
+        "ASSUMED"
+    );
+
+    let unknown_solver = temporary_solver(
+        &directory,
+        "unknown-solver",
+        "cat >/dev/null\nprintf 'unknown\\n'",
+    );
+    let unknown = Command::new(binary())
+        .args([
+            "verify",
+            path.to_str().unwrap(),
+            "--smt-solver",
+            unknown_solver.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let unknown_json: serde_json::Value = serde_json::from_slice(&unknown.stdout).unwrap();
+    assert_eq!(unknown_json["smt_preconditions"][0]["status"], "UNKNOWN");
+    assert_eq!(
+        unknown_json["smt_preconditions"][0]["evidence_class"],
+        "UNVERIFIED"
+    );
+
+    let timeout_solver = temporary_solver(&directory, "timeout-solver", "exec sleep 1");
+    let timeout = Command::new(binary())
+        .args([
+            "verify",
+            path.to_str().unwrap(),
+            "--smt-solver",
+            timeout_solver.to_str().unwrap(),
+            "--smt-timeout-ms",
+            "25",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let timeout_json: serde_json::Value = serde_json::from_slice(&timeout.stdout).unwrap();
+    assert_eq!(timeout_json["smt_preconditions"][0]["status"], "TIMEOUT");
+    assert_eq!(
+        timeout_json["smt_preconditions"][0]["evidence_class"],
+        "UNVERIFIED"
+    );
+
+    let malformed_solver = temporary_solver(
+        &directory,
+        "malformed-solver",
+        "cat >/dev/null\nprintf 'sat\\nextra\\n'",
+    );
+    let malformed = Command::new(binary())
+        .args([
+            "verify",
+            path.to_str().unwrap(),
+            "--smt-solver",
+            malformed_solver.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let malformed_json: serde_json::Value = serde_json::from_slice(&malformed.stdout).unwrap();
+    assert_eq!(
+        malformed_json["smt_preconditions"][0]["status"],
+        "MALFORMED_RESPONSE"
+    );
+    assert_eq!(
+        malformed_json["smt_preconditions"][0]["evidence_class"],
+        "UNVERIFIED"
+    );
+
+    let oversized_solver = temporary_solver(
+        &directory,
+        "oversized-solver",
+        "cat >/dev/null\ndd if=/dev/zero bs=70000 count=1 2>/dev/null",
+    );
+    let oversized = Command::new(binary())
+        .args([
+            "verify",
+            path.to_str().unwrap(),
+            "--smt-solver",
+            oversized_solver.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let oversized_json: serde_json::Value = serde_json::from_slice(&oversized.stdout).unwrap();
+    assert_eq!(
+        oversized_json["smt_preconditions"][0]["status"],
+        "MALFORMED_RESPONSE"
+    );
+    assert_eq!(
+        oversized_json["smt_preconditions"][0]["evidence_class"],
+        "UNVERIFIED"
+    );
+    assert!(oversized_json["smt_preconditions"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("64 KiB"));
+
+    let failing_solver = temporary_solver(&directory, "failing-solver", "cat >/dev/null\nexit 2");
+    let failing = Command::new(binary())
+        .args([
+            "verify",
+            path.to_str().unwrap(),
+            "--smt-solver",
+            failing_solver.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let failing_json: serde_json::Value = serde_json::from_slice(&failing.stdout).unwrap();
+    assert_eq!(
+        failing_json["smt_preconditions"][0]["status"],
+        "SOLVER_ERROR"
+    );
+    assert_eq!(
+        failing_json["smt_preconditions"][0]["evidence_class"],
+        "UNVERIFIED"
+    );
+
+    let invalid_timeout = run(&[
+        "verify",
+        path.to_str().unwrap(),
+        "--smt-solver",
+        sat_solver.to_str().unwrap(),
+        "--smt-timeout-ms",
+        "0",
+    ]);
+    assert_eq!(invalid_timeout.status.code(), Some(2));
 
     fs::remove_dir_all(directory).unwrap();
 }
