@@ -1255,6 +1255,63 @@ fn temporary_project_source(name: &str, source: &str) -> (PathBuf, PathBuf) {
     (directory, source_path)
 }
 
+struct TemporaryDatabase {
+    admin_url: String,
+    name: String,
+    postgres: bool,
+}
+
+impl Drop for TemporaryDatabase {
+    fn drop(&mut self) {
+        let statement = if self.postgres {
+            format!("DROP DATABASE IF EXISTS \"{}\"", self.name)
+        } else {
+            format!("DROP DATABASE IF EXISTS `{}`", self.name)
+        };
+        if self.postgres {
+            let _ = zelyra_database::query_postgres(&self.admin_url, &statement);
+        } else {
+            let _ = zelyra_database::query_mariadb(&self.admin_url, &statement);
+        }
+    }
+}
+
+fn database_url_with_name(database_url: &str, name: &str) -> String {
+    let (scheme, rest) = database_url
+        .split_once("://")
+        .expect("test database URL must contain a scheme");
+    let (authority, path) = rest
+        .split_once('/')
+        .expect("test database URL must contain a database name");
+    let suffix = path.find('?').map(|index| &path[index..]).unwrap_or("");
+    format!("{scheme}://{authority}/{name}{suffix}")
+}
+
+#[cfg(unix)]
+fn spawn_in_process_group(command: &mut Command) -> std::io::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+
+    command.process_group(0).spawn()
+}
+
+#[cfg(not(unix))]
+fn spawn_in_process_group(command: &mut Command) -> std::io::Result<std::process::Child> {
+    command.spawn()
+}
+
+#[cfg(unix)]
+fn kill_process_group(child: &std::process::Child) -> bool {
+    Command::new("kill")
+        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_child: &std::process::Child) -> bool {
+    false
+}
+
 #[cfg(unix)]
 fn temporary_solver(directory: &Path, name: &str, script: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -2093,6 +2150,11 @@ fn command_help_explains_options_without_running_the_command() {
     let database = run(&["db", "plan", "--help"]);
     assert!(database.status.success());
     assert!(String::from_utf8_lossy(&database.stdout).contains("zelyra db plan <datei.zyl>"));
+    let database_apply = run(&["db", "apply", "--help"]);
+    assert!(database_apply.status.success());
+    let database_apply_help = String::from_utf8_lossy(&database_apply.stdout);
+    assert!(database_apply_help.contains("--phase expand|backfill|contract"));
+    assert!(database_apply_help.contains("--confirm-contract"));
 
     let database_group = run(&["db", "--help"]);
     assert!(database_group.status.success());
@@ -2120,6 +2182,16 @@ fn command_help_is_available_in_english() {
     let help = String::from_utf8_lossy(&output.stdout);
     assert!(help.contains("Command: zelyra fmt <file.zyl> [--check]"));
     assert!(help.contains("do not write changes"));
+
+    let database_apply = Command::new(binary())
+        .args(["db", "apply", "--help"])
+        .env("ZELYRA_LANGUAGE", "en")
+        .output()
+        .expect("database apply help command should run");
+    assert!(database_apply.status.success());
+    let database_apply_help = String::from_utf8_lossy(&database_apply.stdout);
+    assert!(database_apply_help.contains("--phase expand|backfill|contract"));
+    assert!(database_apply_help.contains("--confirm-contract"));
 
     let database = Command::new(binary())
         .args(["db", "--help"])
@@ -3824,6 +3896,357 @@ fn db_plan_zero_downtime_marks_unsupported_database_backends_without_applying() 
         "planning must not add the declared column"
     );
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[ignore = "requires ZELYRA_TEST_DATABASE_URL pointing to a disposable MariaDB or PostgreSQL database"]
+fn zero_downtime_migration_phases_resume_and_require_contract_confirmation() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let admin_url = std::env::var("ZELYRA_TEST_DATABASE_URL")
+        .expect("integration test requires ZELYRA_TEST_DATABASE_URL");
+    let postgres = zelyra_database::is_postgres_url(&admin_url);
+    let engine = if postgres { "postgres" } else { "mariadb" };
+    let backend = if postgres {
+        zelyra_database::Backend::Postgres
+    } else {
+        zelyra_database::Backend::MariaDb
+    };
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        % 1_000_000_000;
+    let database_name = format!("zelyra_zdt_{}_{}", std::process::id(), suffix);
+    let create_database = if postgres {
+        format!("CREATE DATABASE \"{database_name}\"")
+    } else {
+        format!("CREATE DATABASE `{database_name}`")
+    };
+    if postgres {
+        zelyra_database::query_postgres(&admin_url, &create_database).unwrap();
+    } else {
+        zelyra_database::query_mariadb(&admin_url, &create_database).unwrap();
+    }
+    let _database_guard = TemporaryDatabase {
+        admin_url: admin_url.clone(),
+        name: database_name.clone(),
+        postgres,
+    };
+    let database_url = database_url_with_name(&admin_url, &database_name);
+    let table = format!("zelyra_zdt_{}_{}", std::process::id(), suffix);
+    let quoted_table = if postgres {
+        format!("\"{table}\"")
+    } else {
+        format!("`{table}`")
+    };
+    let seeded_rows = (1..=55_000)
+        .map(|row| format!("('row-{row}')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let initialize = format!(
+        "CREATE TABLE {quoted_table} (id VARCHAR(64) NOT NULL PRIMARY KEY); INSERT INTO {quoted_table} (id) VALUES {seeded_rows};"
+    );
+    if postgres {
+        zelyra_database::apply_postgres(&database_url, &initialize).unwrap();
+    } else {
+        zelyra_database::apply_mariadb(&database_url, &initialize).unwrap();
+    }
+    let source = temporary_source(
+        "zero-downtime-live-migration",
+        &format!(
+            "database main {{ engine: {engine} database: \"{database_name}\" }}\ntable {table} {{ id: String(64) required primary status: String(20) required default \"active\" }}\n"
+        ),
+    );
+    let arguments = |phase: &str, plan_id: &str| {
+        vec![
+            "db".to_owned(),
+            "apply".to_owned(),
+            source.to_string_lossy().into_owned(),
+            "--zero-downtime".to_owned(),
+            "--phase".to_owned(),
+            phase.to_owned(),
+            "--plan-id".to_owned(),
+            plan_id.to_owned(),
+        ]
+    };
+    let run = |args: &[String]| {
+        Command::new(binary())
+            .args(args)
+            .env("DATABASE_URL", &database_url)
+            .env_remove("ZELYRA_DATABASE_MAIN_URL")
+            .output()
+            .unwrap()
+    };
+    let plan_output = Command::new(binary())
+        .args([
+            "db",
+            "plan",
+            source.to_str().unwrap(),
+            "--zero-downtime",
+            "--format=json",
+        ])
+        .env("DATABASE_URL", &database_url)
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .output()
+        .unwrap();
+    assert!(
+        plan_output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&plan_output.stdout),
+        String::from_utf8_lossy(&plan_output.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&plan_output.stdout).unwrap();
+    let plan_id = plan["plan_id"].as_str().unwrap();
+    assert!(plan["unsupported"].as_array().unwrap().is_empty());
+
+    let bad_plan_id = format!("sha256:{}", "0".repeat(64));
+    let bad_plan = arguments("expand", &bad_plan_id);
+    let refused = run(&bad_plan);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("reviewed zero-downtime plan id"),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let history_table_count_query = if postgres {
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public' AND table_name='_zelyra_zero_downtime_migrations'"
+    } else {
+        "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='_zelyra_zero_downtime_migrations'"
+    };
+    let history_table_count = if postgres {
+        zelyra_database::query_postgres(&database_url, history_table_count_query).unwrap()
+    } else {
+        zelyra_database::query_mariadb(&database_url, history_table_count_query).unwrap()
+    };
+    assert_eq!(
+        history_table_count.trim(),
+        "0",
+        "wrong plan id must not mutate the database"
+    );
+
+    let expand = arguments("expand", plan_id);
+    let expanded = run(&expand);
+    assert!(
+        expanded.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&expanded.stdout),
+        String::from_utf8_lossy(&expanded.stderr)
+    );
+    let expanded_schema = match backend {
+        zelyra_database::Backend::Postgres => {
+            zelyra_database::inspect_postgres(&database_url).unwrap()
+        }
+        zelyra_database::Backend::MariaDb => {
+            zelyra_database::inspect_mariadb(&database_url).unwrap()
+        }
+        zelyra_database::Backend::Sqlite => unreachable!(),
+    };
+    let status_column = expanded_schema
+        .tables
+        .iter()
+        .find(|candidate| candidate.name == table)
+        .unwrap()
+        .columns
+        .iter()
+        .find(|column| column.name == "status")
+        .unwrap();
+    assert!(status_column.nullable);
+
+    let delay_trigger = format!("zelyra_zdt_delay_{}_{}", std::process::id(), suffix);
+    if postgres {
+        zelyra_database::apply_postgres(
+            &database_url,
+            &format!(
+                "CREATE FUNCTION {delay_trigger}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.005); RETURN NEW; END $$; CREATE TRIGGER {delay_trigger} BEFORE UPDATE ON {quoted_table} FOR EACH ROW EXECUTE FUNCTION {delay_trigger}();"
+            ),
+        )
+        .unwrap();
+    } else {
+        zelyra_database::apply_mariadb(
+            &database_url,
+            &format!(
+                "CREATE TRIGGER `{delay_trigger}` BEFORE UPDATE ON {quoted_table} FOR EACH ROW SET @zelyra_test_delay = SLEEP(0.005);"
+            ),
+        )
+        .unwrap();
+    }
+    let backfill = arguments("backfill", plan_id);
+    let mut backfill_command = Command::new(binary());
+    backfill_command
+        .args(&backfill)
+        .env("DATABASE_URL", &database_url)
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut backfill_child = spawn_in_process_group(&mut backfill_command).unwrap();
+    let mut interrupted_after_committed_batch = false;
+    for _ in 0..300 {
+        if backfill_child.try_wait().unwrap().is_some() {
+            break;
+        }
+        let batch_query = format!(
+            "SELECT completed_batches FROM _zelyra_zero_downtime_migrations WHERE plan_id='{}'",
+            plan_id
+        );
+        let batch_output = if postgres {
+            zelyra_database::query_postgres(&database_url, &batch_query).unwrap()
+        } else {
+            zelyra_database::query_mariadb(&database_url, &batch_query).unwrap()
+        };
+        let committed_batches = batch_output
+            .lines()
+            .find_map(|line| line.trim().parse::<u64>().ok())
+            .unwrap_or_default();
+        if committed_batches > 0 && backfill_child.try_wait().unwrap().is_none() {
+            interrupted_after_committed_batch = kill_process_group(&backfill_child);
+            if interrupted_after_committed_batch {
+                let _ = backfill_child.wait();
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if backfill_child.try_wait().unwrap().is_none() {
+        interrupted_after_committed_batch = kill_process_group(&backfill_child);
+        if interrupted_after_committed_batch {
+            let _ = backfill_child.wait();
+        }
+    }
+    #[cfg(unix)]
+    if !interrupted_after_committed_batch {
+        let output = backfill_child.wait_with_output().unwrap();
+        panic!(
+            "backfill finished before the test could terminate its process group (status: {:?}); stdout: {}; stderr: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let interrupted_batches = {
+        let query = format!(
+            "SELECT completed_batches FROM _zelyra_zero_downtime_migrations WHERE plan_id='{}'",
+            plan_id
+        );
+        let output = if postgres {
+            zelyra_database::query_postgres(&database_url, &query).unwrap()
+        } else {
+            zelyra_database::query_mariadb(&database_url, &query).unwrap()
+        };
+        output
+            .lines()
+            .find_map(|line| line.trim().parse::<u64>().ok())
+            .unwrap_or_default()
+    };
+    assert!(interrupted_batches > 0);
+    if postgres {
+        zelyra_database::apply_postgres(
+            &database_url,
+            &format!(
+                "DROP TRIGGER {delay_trigger} ON {quoted_table}; DROP FUNCTION {delay_trigger}();"
+            ),
+        )
+        .unwrap();
+    } else {
+        zelyra_database::apply_mariadb(&database_url, &format!("DROP TRIGGER `{delay_trigger}`"))
+            .unwrap();
+    }
+    let mut backfill_complete = false;
+    for _ in 0..4 {
+        let output = run(&backfill);
+        assert!(
+            output.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let phase_query = format!(
+            "SELECT phase_index FROM _zelyra_zero_downtime_migrations WHERE plan_id='{}'",
+            plan_id
+        );
+        let phase_output = if postgres {
+            zelyra_database::query_postgres(&database_url, &phase_query).unwrap()
+        } else {
+            zelyra_database::query_mariadb(&database_url, &phase_query).unwrap()
+        };
+        let phase_index = phase_output
+            .lines()
+            .find_map(|line| line.trim().parse::<usize>().ok())
+            .unwrap_or_default();
+        if phase_index >= 2 {
+            backfill_complete = true;
+            break;
+        }
+    }
+    assert!(
+        backfill_complete,
+        "bounded backfill did not finish after resumption"
+    );
+    let resume_noop = run(&backfill);
+    assert!(resume_noop.status.success());
+    assert!(String::from_utf8_lossy(&resume_noop.stdout).contains("already complete"));
+    let remaining =
+        zelyra_database::count_null_values(&database_url, backend, &table, "status").unwrap();
+    assert_eq!(remaining, 0);
+
+    let contract = arguments("contract", plan_id);
+    let missing_confirmation = run(&contract);
+    assert_eq!(missing_confirmation.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing_confirmation.stderr).contains("--confirm-contract"));
+    let mut confirmed_contract = contract;
+    confirmed_contract.push("--confirm-contract".to_owned());
+    let contracted = run(&confirmed_contract);
+    assert!(
+        contracted.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&contracted.stdout),
+        String::from_utf8_lossy(&contracted.stderr)
+    );
+    let final_schema = match backend {
+        zelyra_database::Backend::Postgres => {
+            zelyra_database::inspect_postgres(&database_url).unwrap()
+        }
+        zelyra_database::Backend::MariaDb => {
+            zelyra_database::inspect_mariadb(&database_url).unwrap()
+        }
+        zelyra_database::Backend::Sqlite => unreachable!(),
+    };
+    assert!(
+        !final_schema
+            .tables
+            .iter()
+            .find(|candidate| candidate.name == table)
+            .unwrap()
+            .columns
+            .iter()
+            .find(|column| column.name == "status")
+            .unwrap()
+            .nullable
+    );
+
+    let history_args = vec![
+        "db".to_owned(),
+        "history".to_owned(),
+        source.to_string_lossy().into_owned(),
+        "--format=json".to_owned(),
+    ];
+    let history = run(&history_args);
+    assert!(history.status.success());
+    let entries: serde_json::Value = serde_json::from_slice(&history.stdout).unwrap();
+    assert!(entries.as_array().unwrap().iter().any(|entry| {
+        entry["migration_kind"] == "zero_downtime"
+            && entry["plan_id"] == plan_id
+            && entry["status"] == "applied"
+            && entry["phase_index"] == 3
+            && entry["completed_batches"].as_u64().unwrap_or_default() > 0
+    }));
+    let drop = format!("DROP TABLE {quoted_table}");
+    if postgres {
+        zelyra_database::apply_postgres(&database_url, &drop).unwrap();
+    } else {
+        zelyra_database::apply_mariadb(&database_url, &drop).unwrap();
+    }
 }
 
 #[test]

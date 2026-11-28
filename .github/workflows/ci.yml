@@ -442,6 +442,10 @@ jobs:
           python3 ./tests/temporal-sql-e2e.py
           python3 ./tests/typed-sql-results-e2e.py
           python3 ./tests/null-edit-snapshots-e2e.py
+      - name: Verify reviewed zero-downtime migration phases on MariaDB
+        env:
+          ZELYRA_TEST_DATABASE_URL: mariadb://root:root@127.0.0.1:3306/zelyra_ci
+        run: cargo test --locked -p zelyra-cli --test machine_interfaces zero_downtime_migration_phases_resume_and_require_contract_confirmation -- --ignored --nocapture
       - name: Verify exact decimal forms, filters, APIs, and legacy schemas on PostgreSQL
         env:
           DATABASE_URL: postgres://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_ci
@@ -456,6 +460,10 @@ jobs:
         env:
           ZELYRA_TEST_DATABASE_URL: postgres://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_ci
         run: cargo test --locked -p zelyra-database --lib postgres_outbox_transactions_retries_and_crash_recovery -- --ignored --nocapture
+      - name: Verify reviewed zero-downtime migration phases on PostgreSQL
+        env:
+          ZELYRA_TEST_DATABASE_URL: postgres://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_ci
+        run: cargo test --locked -p zelyra-cli --test machine_interfaces zero_downtime_migration_phases_resume_and_require_contract_confirmation -- --ignored --nocapture
       - name: Verify native dates, times, UTC milliseconds, and legacy schemas on PostgreSQL
         env:
           DATABASE_URL: postgres://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_ci
@@ -811,6 +819,10 @@ jobs:
           ZELYRA_SCHEMA_SAFETY_MARIADB_URL: mariadb://root:root@127.0.0.1:3306/zelyra_ci
           ZELYRA_BIN: target/debug/zelyra
         run: bash ./tests/schema-safety-e2e.sh
+      - name: Verify reviewed zero-downtime migration phases on this MariaDB version
+        env:
+          ZELYRA_TEST_DATABASE_URL: mariadb://root:root@127.0.0.1:3306/zelyra_ci
+        run: cargo test --locked -p zelyra-cli --test machine_interfaces zero_downtime_migration_phases_resume_and_require_contract_confirmation -- --ignored --nocapture
       - name: Run MariaDB backup and restore rehearsal
         env:
           ZELYRA_BACKUP_RESTORE_MARIADB_URL: mariadb://root:root@127.0.0.1:3306/zelyra_ci

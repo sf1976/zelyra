@@ -3130,7 +3130,7 @@ pub fn inspect_postgres(database_url: &str) -> Result<Schema, DatabaseError> {
                 c.column_default
             FROM information_schema.columns c
             WHERE c.table_schema = 'public'
-                AND c.table_name NOT IN ('_zelyra_schema_history', '_zelyra_outbox')
+                AND c.table_name NOT IN ('_zelyra_schema_history', '_zelyra_outbox', '_zelyra_zero_downtime_migrations')
         )
         SELECT
             table_name,
@@ -3154,12 +3154,12 @@ pub fn inspect_postgres(database_url: &str) -> Result<Schema, DatabaseError> {
     let mut schema = parse_inspection_output(&output)?;
     let index_output = run_psql(
         database_url,
-        "SELECT t.relname, i.relname, pg_get_indexdef(i.oid), EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.oid AND c.contype = 'u') FROM pg_index x JOIN pg_class t ON t.oid = x.indrelid JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_namespace n ON n.oid = t.relnamespace WHERE n.nspname = 'public' AND t.relname NOT IN ('_zelyra_schema_history', '_zelyra_outbox') AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.oid AND c.contype = 'p') ORDER BY t.relname, i.relname",
+        "SELECT t.relname, i.relname, pg_get_indexdef(i.oid), EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.oid AND c.contype = 'u') FROM pg_index x JOIN pg_class t ON t.oid = x.indrelid JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_namespace n ON n.oid = t.relnamespace WHERE n.nspname = 'public' AND t.relname NOT IN ('_zelyra_schema_history', '_zelyra_outbox', '_zelyra_zero_downtime_migrations') AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.oid AND c.contype = 'p') ORDER BY t.relname, i.relname",
     )?;
     parse_index_output(&mut schema, &index_output)?;
     let foreign_keys = run_psql(
         database_url,
-        "SELECT child.relname, child_column.attname, parent.relname, parent_column.attname, constraint_row.conname, CASE constraint_row.confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'r' THEN 'RESTRICT' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' ELSE 'NO ACTION' END FROM pg_constraint constraint_row JOIN pg_class child ON child.oid = constraint_row.conrelid JOIN pg_namespace child_schema ON child_schema.oid = child.relnamespace JOIN pg_class parent ON parent.oid = constraint_row.confrelid JOIN LATERAL unnest(constraint_row.conkey) WITH ORDINALITY AS child_key(attnum, position) ON TRUE JOIN LATERAL unnest(constraint_row.confkey) WITH ORDINALITY AS parent_key(attnum, position) ON parent_key.position = child_key.position JOIN pg_attribute child_column ON child_column.attrelid = child.oid AND child_column.attnum = child_key.attnum JOIN pg_attribute parent_column ON parent_column.attrelid = parent.oid AND parent_column.attnum = parent_key.attnum WHERE constraint_row.contype = 'f' AND child_schema.nspname = 'public' AND child.relname NOT IN ('_zelyra_schema_history', '_zelyra_outbox') ORDER BY child.relname, constraint_row.conname, child_key.position",
+        "SELECT child.relname, child_column.attname, parent.relname, parent_column.attname, constraint_row.conname, CASE constraint_row.confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'r' THEN 'RESTRICT' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' ELSE 'NO ACTION' END FROM pg_constraint constraint_row JOIN pg_class child ON child.oid = constraint_row.conrelid JOIN pg_namespace child_schema ON child_schema.oid = child.relnamespace JOIN pg_class parent ON parent.oid = constraint_row.confrelid JOIN LATERAL unnest(constraint_row.conkey) WITH ORDINALITY AS child_key(attnum, position) ON TRUE JOIN LATERAL unnest(constraint_row.confkey) WITH ORDINALITY AS parent_key(attnum, position) ON parent_key.position = child_key.position JOIN pg_attribute child_column ON child_column.attrelid = child.oid AND child_column.attnum = child_key.attnum JOIN pg_attribute parent_column ON parent_column.attrelid = parent.oid AND parent_column.attnum = parent_key.attnum WHERE constraint_row.contype = 'f' AND child_schema.nspname = 'public' AND child.relname NOT IN ('_zelyra_schema_history', '_zelyra_outbox', '_zelyra_zero_downtime_migrations') ORDER BY child.relname, constraint_row.conname, child_key.position",
     )?;
     parse_foreign_key_output(&mut schema, &foreign_keys)?;
     Ok(schema)
@@ -3354,28 +3354,28 @@ pub fn inspect_mariadb(database_url: &str) -> Result<Schema, DatabaseError> {
     let mysql_server = mysql_server_from_version(&server_version);
     let output = run_mariadb_command(
         database_url,
-        "SELECT c.TABLE_NAME, c.COLUMN_NAME, c.COLUMN_TYPE, c.IS_NULLABLE, c.COLUMN_KEY, c.EXTRA, COALESCE(c.CHARACTER_MAXIMUM_LENGTH, c.DATETIME_PRECISION, ''), COALESCE(c.NUMERIC_PRECISION, ''), COALESCE(c.NUMERIC_SCALE, ''), CASE WHEN c.COLUMN_DEFAULT IS NULL THEN 'N' ELSE CONCAT('V', HEX(CAST(c.COLUMN_DEFAULT AS CHAR CHARACTER SET utf8mb4))) END, EXISTS (SELECT 1 FROM information_schema.KEY_COLUMN_USAGE pk WHERE pk.CONSTRAINT_SCHEMA = c.TABLE_SCHEMA AND pk.TABLE_NAME = c.TABLE_NAME AND pk.COLUMN_NAME = c.COLUMN_NAME AND pk.CONSTRAINT_NAME = 'PRIMARY') FROM information_schema.COLUMNS c WHERE c.TABLE_SCHEMA = DATABASE() AND c.TABLE_NAME NOT IN ('_zelyra_schema_history', '_zelyra_outbox') ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION",
+        "SELECT c.TABLE_NAME, c.COLUMN_NAME, c.COLUMN_TYPE, c.IS_NULLABLE, c.COLUMN_KEY, c.EXTRA, COALESCE(c.CHARACTER_MAXIMUM_LENGTH, c.DATETIME_PRECISION, ''), COALESCE(c.NUMERIC_PRECISION, ''), COALESCE(c.NUMERIC_SCALE, ''), CASE WHEN c.COLUMN_DEFAULT IS NULL THEN 'N' ELSE CONCAT('V', HEX(CAST(c.COLUMN_DEFAULT AS CHAR CHARACTER SET utf8mb4))) END, EXISTS (SELECT 1 FROM information_schema.KEY_COLUMN_USAGE pk WHERE pk.CONSTRAINT_SCHEMA = c.TABLE_SCHEMA AND pk.TABLE_NAME = c.TABLE_NAME AND pk.COLUMN_NAME = c.COLUMN_NAME AND pk.CONSTRAINT_NAME = 'PRIMARY') FROM information_schema.COLUMNS c WHERE c.TABLE_SCHEMA = DATABASE() AND c.TABLE_NAME NOT IN ('_zelyra_schema_history', '_zelyra_outbox', '_zelyra_zero_downtime_migrations') ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION",
         None,
         Some(mysql_server),
     )?;
     let mut schema = parse_mariadb_columns(&output)?;
     let json_checks = run_mariadb_command(
         database_url,
-        "SELECT tc.TABLE_NAME, HEX(cc.CHECK_CLAUSE) FROM information_schema.TABLE_CONSTRAINTS tc JOIN information_schema.CHECK_CONSTRAINTS cc ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME WHERE tc.CONSTRAINT_SCHEMA = DATABASE() AND tc.TABLE_NAME NOT IN ('_zelyra_schema_history', '_zelyra_outbox') AND tc.CONSTRAINT_TYPE = 'CHECK' ORDER BY tc.TABLE_NAME, tc.CONSTRAINT_NAME",
+        "SELECT tc.TABLE_NAME, HEX(cc.CHECK_CLAUSE) FROM information_schema.TABLE_CONSTRAINTS tc JOIN information_schema.CHECK_CONSTRAINTS cc ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME WHERE tc.CONSTRAINT_SCHEMA = DATABASE() AND tc.TABLE_NAME NOT IN ('_zelyra_schema_history', '_zelyra_outbox', '_zelyra_zero_downtime_migrations') AND tc.CONSTRAINT_TYPE = 'CHECK' ORDER BY tc.TABLE_NAME, tc.CONSTRAINT_NAME",
         None,
         Some(mysql_server),
     )?;
     parse_mariadb_json_checks(&mut schema, &json_checks)?;
     let indexes = run_mariadb_command(
         database_url,
-        "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME NOT IN ('_zelyra_schema_history', '_zelyra_outbox') AND INDEX_NAME <> 'PRIMARY' ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX",
+        "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME NOT IN ('_zelyra_schema_history', '_zelyra_outbox', '_zelyra_zero_downtime_migrations') AND INDEX_NAME <> 'PRIMARY' ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX",
         None,
         Some(mysql_server),
     )?;
     parse_mariadb_indexes(&mut schema, &indexes)?;
     let foreign_keys = run_mariadb_command(
         database_url,
-        "SELECT kcu.TABLE_NAME, kcu.COLUMN_NAME, kcu.REFERENCED_TABLE_NAME, kcu.REFERENCED_COLUMN_NAME, kcu.CONSTRAINT_NAME, rules.DELETE_RULE FROM information_schema.KEY_COLUMN_USAGE kcu JOIN information_schema.REFERENTIAL_CONSTRAINTS rules ON rules.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA AND rules.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME AND rules.TABLE_NAME = kcu.TABLE_NAME WHERE kcu.TABLE_SCHEMA = DATABASE() AND kcu.TABLE_NAME NOT IN ('_zelyra_schema_history', '_zelyra_outbox') AND kcu.REFERENCED_TABLE_NAME IS NOT NULL ORDER BY kcu.TABLE_NAME, kcu.CONSTRAINT_NAME, kcu.ORDINAL_POSITION",
+        "SELECT kcu.TABLE_NAME, kcu.COLUMN_NAME, kcu.REFERENCED_TABLE_NAME, kcu.REFERENCED_COLUMN_NAME, kcu.CONSTRAINT_NAME, rules.DELETE_RULE FROM information_schema.KEY_COLUMN_USAGE kcu JOIN information_schema.REFERENTIAL_CONSTRAINTS rules ON rules.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA AND rules.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME AND rules.TABLE_NAME = kcu.TABLE_NAME WHERE kcu.TABLE_SCHEMA = DATABASE() AND kcu.TABLE_NAME NOT IN ('_zelyra_schema_history', '_zelyra_outbox', '_zelyra_zero_downtime_migrations') AND kcu.REFERENCED_TABLE_NAME IS NOT NULL ORDER BY kcu.TABLE_NAME, kcu.CONSTRAINT_NAME, kcu.ORDINAL_POSITION",
         None,
         Some(mysql_server),
     )?;
@@ -5388,7 +5388,7 @@ fn server_level_mariadb_connection(database_url: &str) -> Result<Conn, DatabaseE
 
 pub fn inspect_sqlite(database_url: &str) -> Result<Schema, DatabaseError> {
     let path = sqlite_path(database_url)?;
-    let tables_output = run_sqlite(&path, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> '_zelyra_schema_history' ORDER BY name;")?;
+    let tables_output = run_sqlite(&path, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('_zelyra_schema_history', '_zelyra_zero_downtime_migrations') ORDER BY name;")?;
     let mut schema = Schema {
         database: Some(DatabaseConfig {
             name: "sqlite".into(),
