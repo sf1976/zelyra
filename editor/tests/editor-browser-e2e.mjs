@@ -13,6 +13,7 @@ try {
   const databaseRowRequests = [];
   const chartRequests = [];
   const sqlQueryRequests = [];
+  let businessModelRequest = null;
   let databaseCreateRequest = null;
   const recordMutationRequests = [];
   let schemaApplyRequest = null;
@@ -52,6 +53,41 @@ try {
       }] }], unmapped_live_tables: [], crud_resources: [{ table: "customers", name: "CustomerResource" }], crud_targets: ["main.zyl"],
     }),
   }));
+  await page.route("**/__zelyra/editor/api/business-model", async (route) => {
+    const request = route.request();
+    assert.equal(request.headers()["x-zelyra-editor-token"], token);
+    if (request.method() === "POST") businessModelRequest = request.postDataJSON();
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        schema_version: 1,
+        status: "valid",
+        semantic_checks_passed: true,
+        source_data_included: false,
+        summary: { tables: 1, columns: 2, state_machines: 1, workflows: 1, classified_fields: 2 },
+        tables: [{
+          name: "orders",
+          source: "main.zyl",
+          columns: [
+            { name: "status", type: "String(24)", required: true, privacy: "public", redacted: false },
+            { name: "contact", type: "String(120)", required: true, privacy: "pii", redacted: true },
+            { name: "token", type: "String(128)", required: true, privacy: "secret", redacted: false },
+          ],
+          privacy_fields: [
+            { name: "contact", privacy: "pii", redacted: true },
+            { name: "token", privacy: "secret", redacted: false },
+          ],
+          state_machines: [{
+            column: "status", initial: "draft", states: ["draft", "approved"], final_states: ["approved"],
+            transitions: [{ from: "draft", to: ["approved"], final: false, guarded: true, required_roles: ["approver"], four_eyes: true }],
+          }],
+        }],
+        workflows: [{ name: "OrderApproval", table: "orders", column: "status", timers: [{ after_seconds: 3600, from: "draft", to: "approved" }], hooks: [{ kind: "on_enter", state: "approved", capabilities: ["Database(read)"] }] }],
+        limitations: ["Source declarations only."],
+      }),
+    });
+  });
   await page.route("**/__zelyra/editor/api/database-target", (route) => route.fulfill({
     status: 200,
     contentType: "application/json",
@@ -232,6 +268,21 @@ try {
   await page.locator("#project-map-dialog").waitFor({ state: "visible" });
   await page.waitForFunction(() => document.querySelector("#project-map-status")?.textContent === "");
   await page.locator("#project-map-close").click();
+  await page.locator('[data-studio-menu="help"]').click();
+  await page.locator('.studio-menu-popover [data-menu-target="business-model-button"]').click();
+  await page.locator("#business-model-dialog[open]").waitFor();
+  await page.getByText("orders", { exact: true }).waitFor();
+  assert.match(await page.locator("#business-model-content").textContent(), /contact/);
+  await page.locator("#business-model-tab-states").click();
+  assert.match(await page.locator("#business-model-content").textContent(), /Four-eyes rule|Vier-Augen-Prinzip/);
+  await page.locator("#business-model-tab-workflows").click();
+  assert.match(await page.locator("#business-model-content").textContent(), /OrderApproval/);
+  await page.locator("#business-model-tab-privacy").click();
+  const privacyText = await page.locator("#business-model-content").textContent();
+  assert.match(privacyText, /token/);
+  assert.equal(privacyText.includes("secret-canary-value"), false, "the explorer never shows secret values");
+  if (businessModelRequest) assert.equal(businessModelRequest.path?.endsWith(".zyl"), true);
+  await page.locator("#business-model-close").click();
   await page.locator('.tree-item.file[title="main.zyl"]').click();
   const sqlLine = page.locator(".cm-line", { hasText: "SELECT name FROM customers" });
   await sqlLine.waitFor();

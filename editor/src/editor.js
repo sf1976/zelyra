@@ -212,6 +212,9 @@ let semanticReferenceQuery = null;
 let databaseMap = null;
 let databaseTables = [];
 let selectedDatabaseTable = null;
+let businessModelData = null;
+let businessModelTab = "schema";
+let businessModelRequest = 0;
 let databaseFilter = "";
 let databaseRecordOffset = 0;
 let databaseRecordOffsets = [0];
@@ -241,6 +244,7 @@ const messages = {
     taskCheckHelp: "Compilerdiagnosen für das Projekt anzeigen", taskDatabase: "Datenbank öffnen", taskDatabaseHelp: "Tabellen und Beziehungen ansehen",
     taskRun: "Programm oder Web-App starten", taskRunHelp: "Konsolenprogramme mit Zelyras Laufzeit ausführen oder Webanwendungen lokal starten; konfigurierte Effekte sind möglich, interaktive Eingabe fehlt",
     projectMap: "Projektkarte", projectMapTitle: "Projektbeziehungen", projectMapOpenSource: "Quelltext öffnen", projectMapLoading: "Compiler-Projektmodell wird geladen …", projectMapUnavailable: "Projektkarte konnte nicht erstellt werden.", projectMapIncomplete: "Die Karte ist unvollständig. Nicht auflösbare oder begrenzte Beziehungen werden nicht geraten.", projectMapIssues: { "view.unresolved": "Ansicht nicht gefunden", "view.ambiguous": "Ansichtsname mehrfach vorhanden", "crud.table_unresolved": "CRUD-Tabelle nicht eindeutig", "api.handler_unresolved": "API-Funktion nicht eindeutig", "import.unresolved": "Importziel nicht gefunden", "edge.target_missing": "Beziehungsziel fehlt", "limit.nodes": "Knotenlimit erreicht", "limit.edges": "Beziehungslimit erreicht" }, projectMapEmpty: "Noch keine unterstützten Beziehungen im Projekt.", projectMapModules: "Module", projectMapData: "Daten und Ansichten", projectMapWeb: "Routen und APIs", projectMapLogic: "Funktionen",
+    businessModelButton: "Fachmodell", businessModelTitle: "Fachmodell-Explorer", businessModelLoading: "Deklarationen werden lokal analysiert …", businessModelUnavailable: "Das Fachmodell konnte nicht geladen werden.", businessModelIncomplete: "Die Projektanalyse ist unvollständig; angezeigte Einträge können fehlen.", businessModelValid: "Projektprüfung erfolgreich", businessModelScope: "Schreibgeschützte Quellansicht. Es werden keine Datenbankzeilen oder Werte aus geheimen und personenbezogenen Feldern geladen.", businessModelSchema: "Schema", businessModelStates: "Zustandsmodelle", businessModelWorkflows: "Workflows", businessModelPrivacy: "Datenschutz", businessModelEmpty: "Keine Einträge in diesem Bereich.", businessModelColumns: "Spalten", businessModelSource: "Quelle", businessModelRequired: "Pflicht", businessModelOptional: "Optional", businessModelPublic: "Öffentlich", businessModelPii: "Personenbezogen", businessModelSecret: "Geheimnis", businessModelRedacted: "Maskiert", businessModelState: "Zustand", businessModelInitial: "Startzustand", businessModelFinal: "Endzustand", businessModelTransition: "Übergang", businessModelGuarded: "Mit Bedingung", businessModelRoles: "Erforderliche Rollen", businessModelFourEyes: "Vier-Augen-Prinzip", businessModelTimer: "Zeitregel", businessModelHook: "Hook",
     pipelineBreadcrumbs: "Semantische Projektbeziehungen", projectMapNullability: "NULL-Radar (Compiler E-SQL-004)", projectMapIssuesExtra: { "form.table_unresolved": "Formular-Tabelle nicht eindeutig", "struct.unresolved": "Ergebnistyp nicht gefunden", "struct.ambiguous": "Ergebnistyp mehrfach vorhanden", "sql.access_unresolved": "SQL-Tabellenbezug nicht eindeutig" },
     pdfPreview: "PDF-Vorschau", pdfPreviewTitle: "PDF-Vorschau mit echten PDF-Bytes", pdfView: "Deklarierte View", pdfExampleData: "Beispieldaten als JSON-Objekt", pdfRender: "PDF erzeugen", pdfDownload: "PDF herunterladen", pdfNoViews: "Im Projekt ist keine View deklariert.", pdfReady: "PDF erzeugt ({0} Byte).", pdfLoading: "Views werden geladen …", pdfRendering: "PDF wird lokal erzeugt …", pdfInvalidData: "Bitte ein gültiges JSON-Objekt als Beispieldaten eingeben.", pdfError: "PDF-Vorschau fehlgeschlagen: {0}",
     moduleSettingsButton: "Moduleinstellungen", moduleSettingsTitle: "Typisierte Moduleinstellungen", moduleSettingsSave: "Einstellungen speichern", moduleSettingsLoading: "Moduleinstellungen werden geladen …", moduleSettingsEmpty: "Keine lokalen Pakete deklarieren Einstellungen.", moduleSettingsSaved: "Moduleinstellungen gespeichert.", moduleSettingsError: "Moduleinstellungen konnten nicht geladen oder gespeichert werden: {0}", moduleSettingsSecretHint: "Geheimnisse werden nicht im Projekt gespeichert. Trage hier den Namen einer Umgebungsvariablen ein; ein leeres Feld lässt die bisherige Referenz unverändert.", moduleSettingsStatus: "Status", moduleSettingsRequired: "Pflichtfeld", moduleSettingsDefault: "Standard", moduleSettingsUnset: "Nicht gesetzt", moduleSettingsValue: "Wert", moduleSettingsSecret: "Umgebungsvariable für Geheimnis",
@@ -354,6 +358,7 @@ const messages = {
     taskCheckHelp: "Show compiler diagnostics for the project", taskDatabase: "Open database", taskDatabaseHelp: "Inspect tables and relationships",
     taskRun: "Run program or web app", taskRunHelp: "Run console programs with Zelyra or start web applications locally; configured effects are possible, and interactive input is unavailable",
     projectMap: "Project map", projectMapTitle: "Project relationships", projectMapOpenSource: "Open source location", projectMapLoading: "Loading the compiler project model …", projectMapUnavailable: "Could not create the project map.", projectMapIncomplete: "The map is incomplete. Unresolved or limited relationships are not guessed.", projectMapIssues: { "view.unresolved": "View not found", "view.ambiguous": "View name is ambiguous", "crud.table_unresolved": "CRUD table is not unique", "api.handler_unresolved": "API function is not unique", "import.unresolved": "Import target not found", "edge.target_missing": "Relationship target is missing", "limit.nodes": "Node limit reached", "limit.edges": "Relationship limit reached" }, projectMapEmpty: "No supported relationships in this project yet.", projectMapModules: "Modules", projectMapData: "Data and views", projectMapWeb: "Routes and APIs", projectMapLogic: "Functions",
+    businessModelButton: "Business model", businessModelTitle: "Business model explorer", businessModelLoading: "Analyzing declarations locally …", businessModelUnavailable: "Could not load the business model.", businessModelIncomplete: "Project analysis is incomplete; some declarations may be missing.", businessModelValid: "Project checks passed", businessModelScope: "Read-only source view. No database rows or secret and personal field values are loaded.", businessModelSchema: "Schema", businessModelStates: "State machines", businessModelWorkflows: "Workflows", businessModelPrivacy: "Privacy", businessModelEmpty: "No entries in this section.", businessModelColumns: "Columns", businessModelSource: "Source", businessModelRequired: "Required", businessModelOptional: "Optional", businessModelPublic: "Public", businessModelPii: "Personal data", businessModelSecret: "Secret", businessModelRedacted: "Redacted", businessModelState: "State", businessModelInitial: "Initial state", businessModelFinal: "Final state", businessModelTransition: "Transition", businessModelGuarded: "Guarded", businessModelRoles: "Required roles", businessModelFourEyes: "Four-eyes rule", businessModelTimer: "Timer", businessModelHook: "Hook",
     pipelineBreadcrumbs: "Semantic project relationships", projectMapNullability: "NULL radar (compiler E-SQL-004)", projectMapIssuesExtra: { "form.table_unresolved": "Form table is not unique", "struct.unresolved": "Result type not found", "struct.ambiguous": "Result type is ambiguous", "sql.access_unresolved": "SQL table access is unresolved" },
     pdfPreview: "PDF preview", pdfPreviewTitle: "PDF preview with real PDF bytes", pdfView: "Declared view", pdfExampleData: "Example data as a JSON object", pdfRender: "Render PDF", pdfDownload: "Download PDF", pdfNoViews: "This project declares no view.", pdfReady: "PDF rendered ({0} bytes).", pdfLoading: "Loading views …", pdfRendering: "Rendering PDF locally …", pdfInvalidData: "Enter a valid JSON object for example data.", pdfError: "PDF preview failed: {0}",
     moduleSettingsButton: "Module settings", moduleSettingsTitle: "Typed module settings", moduleSettingsSave: "Save settings", moduleSettingsLoading: "Loading module settings …", moduleSettingsEmpty: "No local packages declare settings.", moduleSettingsSaved: "Module settings saved.", moduleSettingsError: "Could not load or save module settings: {0}", moduleSettingsSecretHint: "Secrets are not stored in the project. Enter an environment variable name; leaving it empty keeps the current reference.", moduleSettingsStatus: "Status", moduleSettingsRequired: "Required", moduleSettingsDefault: "Default", moduleSettingsUnset: "Unset", moduleSettingsValue: "Value", moduleSettingsSecret: "Environment variable for secret",
@@ -533,6 +538,7 @@ function setLanguage(next) {
     if (selectedDatabaseTable) selectDatabaseTable(selectedDatabaseTable.name);
     else renderDatabaseGraph();
   }
+  if (businessModelData) renderBusinessModelPane();
   if (editor && activePath) renderContextHelp(editor.state, activePath);
   if (signatureHelpResult) renderSignatureHelp(signatureHelpResult);
   if (!$("studio-assistant").hidden) renderFileProperties(activePath);
@@ -3752,6 +3758,149 @@ async function refreshPipelineContext(path, source, version) {
   }
 }
 
+function businessModelElement(tag, text, className = "") {
+  const element = document.createElement(tag);
+  if (text !== undefined && text !== null && text !== "") element.textContent = String(text);
+  if (className) element.className = className;
+  return element;
+}
+
+function businessModelBadge(parent, text, sensitive = false) {
+  parent.append(businessModelElement("span", text, `business-model-badge${sensitive ? " sensitive" : ""}`));
+}
+
+function businessModelCard(title, subtitle = "") {
+  const card = businessModelElement("article", undefined, "business-model-card");
+  card.append(businessModelElement("h3", title));
+  if (subtitle) card.append(businessModelElement("p", subtitle));
+  return card;
+}
+
+function businessModelEmpty(content) {
+  content.append(businessModelElement("p", t("businessModelEmpty"), "business-model-empty"));
+}
+
+function renderBusinessModelPane() {
+  const content = $("business-model-content");
+  content.replaceChildren();
+  const activeTab = $(`business-model-tab-${businessModelTab}`);
+  content.setAttribute("aria-labelledby", activeTab?.id || "business-model-tab-schema");
+  for (const tab of document.querySelectorAll("[data-model-tab]")) {
+    tab.setAttribute("aria-selected", String(tab.dataset.modelTab === businessModelTab));
+    tab.tabIndex = tab.dataset.modelTab === businessModelTab ? 0 : -1;
+  }
+  if (!businessModelData) {
+    businessModelEmpty(content);
+    return;
+  }
+
+  if (businessModelTab === "schema") {
+    for (const table of businessModelData.tables || []) {
+      const card = businessModelCard(table.name, table.source ? `${t("businessModelSource")}: ${table.source}` : "");
+      card.append(businessModelElement("h4", t("businessModelColumns")));
+      const fields = businessModelElement("ul", undefined, "business-model-list");
+      for (const column of table.columns || []) {
+        const item = businessModelElement("li");
+        item.append(businessModelElement("strong", column.name));
+        item.append(businessModelElement("small", column.type));
+        businessModelBadge(item, t(column.required ? "businessModelRequired" : "businessModelOptional"));
+        if (column.privacy !== "public") businessModelBadge(item, t(column.privacy === "secret" ? "businessModelSecret" : "businessModelPii"), true);
+        if (column.redacted) businessModelBadge(item, t("businessModelRedacted"), true);
+        fields.append(item);
+      }
+      card.append(fields);
+      content.append(card);
+    }
+  } else if (businessModelTab === "states") {
+    const machines = (businessModelData.tables || []).flatMap((table) => (table.state_machines || []).map((machine) => ({ table, machine })));
+    for (const { table, machine } of machines) {
+      const card = businessModelCard(`${table.name}.${machine.column}`);
+      card.append(businessModelElement("p", `${t("businessModelInitial")}: ${machine.initial || "—"}`));
+      card.append(businessModelElement("h4", t("businessModelState")));
+      const states = businessModelElement("ul", undefined, "business-model-list");
+      for (const state of machine.states || []) {
+        const item = businessModelElement("li", state);
+        if (state === machine.initial) businessModelBadge(item, t("businessModelInitial"));
+        if ((machine.final_states || []).includes(state)) businessModelBadge(item, t("businessModelFinal"));
+        states.append(item);
+      }
+      card.append(states, businessModelElement("h4", t("businessModelTransition")));
+      const transitions = businessModelElement("ul", undefined, "business-model-list");
+      for (const transition of machine.transitions || []) {
+        const item = businessModelElement("li", undefined, "business-model-transition");
+        item.append(businessModelElement("strong", transition.from));
+        item.append(businessModelElement("span", "→"));
+        item.append(businessModelElement("span", (transition.to || []).join(", ") || t("businessModelFinal")));
+        const badges = [];
+        if (transition.guarded) badges.push(t("businessModelGuarded"));
+        if (transition.four_eyes) badges.push(t("businessModelFourEyes"));
+        if (transition.final) badges.push(t("businessModelFinal"));
+        if ((transition.required_roles || []).length) badges.push(`${t("businessModelRoles")}: ${transition.required_roles.join(", ")}`);
+        for (const badge of badges) businessModelBadge(item, badge, true);
+        transitions.append(item);
+      }
+      card.append(transitions);
+      content.append(card);
+    }
+  } else if (businessModelTab === "workflows") {
+    for (const workflow of businessModelData.workflows || []) {
+      const card = businessModelCard(workflow.name, `${workflow.table}.${workflow.column}`);
+      const rules = businessModelElement("ul", undefined, "business-model-list");
+      for (const timer of workflow.timers || []) {
+        rules.append(businessModelElement("li", `${t("businessModelTimer")}: ${timer.after_seconds}s · ${timer.from} → ${timer.to}`));
+      }
+      for (const hook of workflow.hooks || []) {
+        const capabilities = (hook.capabilities || []).join(", ");
+        rules.append(businessModelElement("li", `${t("businessModelHook")}: ${hook.kind}${hook.state ? ` · ${hook.state}` : ""}${capabilities ? ` · ${capabilities}` : ""}`));
+      }
+      card.append(rules);
+      content.append(card);
+    }
+  } else if (businessModelTab === "privacy") {
+    for (const table of businessModelData.tables || []) {
+      const fields = table.privacy_fields || [];
+      if (!fields.length) continue;
+      const card = businessModelCard(table.name);
+      const list = businessModelElement("ul", undefined, "business-model-list");
+      for (const field of fields) {
+        const item = businessModelElement("li");
+        item.append(businessModelElement("strong", field.name));
+        businessModelBadge(item, t(field.privacy === "secret" ? "businessModelSecret" : "businessModelPii"), true);
+        if (field.redacted) businessModelBadge(item, t("businessModelRedacted"), true);
+        list.append(item);
+      }
+      card.append(list);
+      content.append(card);
+    }
+  }
+  if (!content.childElementCount) businessModelEmpty(content);
+}
+
+async function openBusinessModel() {
+  const dialog = $("business-model-dialog");
+  const status = $("business-model-status");
+  if (!dialog.open) dialog.showModal();
+  const requestId = ++businessModelRequest;
+  businessModelData = null;
+  businessModelTab = "schema";
+  status.textContent = t("businessModelLoading");
+  renderBusinessModelPane();
+  try {
+    const path = activePath?.endsWith(".zyl") ? activePath : null;
+    const source = path && editor ? editor.state.doc.toString() : null;
+    const version = liveCheckSequence;
+    const model = path
+      ? await api("business-model", { method: "POST", body: JSON.stringify(analysisRequest(path, source, version)) })
+      : await api("business-model");
+    if (!dialog.open || requestId !== businessModelRequest || (source !== null && (path !== activePath || editor?.state.doc.toString() !== source))) return;
+    businessModelData = model;
+    status.textContent = model.status === "valid" ? t("businessModelValid") : t("businessModelIncomplete");
+    renderBusinessModelPane();
+  } catch (error) {
+    if (dialog.open && requestId === businessModelRequest) status.textContent = `${t("businessModelUnavailable")} ${error.message}`;
+  }
+}
+
 async function openProjectMap() {
   const dialog = $("project-map-dialog");
   const status = $("project-map-status");
@@ -4697,6 +4846,24 @@ $("run-output-close").addEventListener("click", () => $("run-output").close());
 $("logs-close").addEventListener("click", () => $("logs-dialog").close());
 $("project-map-button").addEventListener("click", openProjectMap);
 $("project-map-close").addEventListener("click", () => $("project-map-dialog").close());
+$("business-model-button").addEventListener("click", () => void openBusinessModel());
+$("business-model-close").addEventListener("click", () => $("business-model-dialog").close());
+$("business-model-dialog").addEventListener("close", () => { businessModelRequest++; businessModelData = null; });
+for (const tab of document.querySelectorAll("[data-model-tab]")) {
+  tab.addEventListener("click", () => {
+    businessModelTab = tab.dataset.modelTab;
+    renderBusinessModelPane();
+  });
+  tab.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+    event.preventDefault();
+    const tabs = [...document.querySelectorAll("[data-model-tab]")];
+    const current = tabs.indexOf(tab);
+    const next = tabs[(current + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
+    next.click();
+    next.focus();
+  });
+}
 $("pdf-preview-button").addEventListener("click", openPdfPreview);
 $("pdf-preview-close").addEventListener("click", () => $("pdf-preview-dialog").close());
 $("pdf-preview-dialog").addEventListener("close", clearPdfPreview);

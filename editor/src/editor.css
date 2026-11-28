@@ -262,6 +262,25 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .project-map-node.kind-api rect, .project-map-node.kind-page rect { stroke: color-mix(in srgb, var(--accent) 60%, var(--border)); }
 .project-map-node.kind-crud rect, .project-map-node.kind-table rect { stroke: color-mix(in srgb, var(--success) 60%, var(--border)); }
 .project-map-node.kind-sql rect, .project-map-node.kind-struct rect { stroke: color-mix(in srgb, var(--warning) 60%, var(--border)); }
+.business-model-dialog { width: min(1060px, calc(100vw - 30px)); }
+.business-model-scope { margin: 0; padding: 9px 18px; color: var(--muted); font-size: 11px; }
+.business-model-tabs { display: flex; gap: 5px; overflow-x: auto; padding: 0 18px 10px; border-bottom: 1px solid var(--border); }
+.business-model-tabs button { flex: 0 0 auto; padding: 7px 11px; border: 1px solid var(--border); border-radius: 6px; color: var(--muted); background: var(--surface); font-size: 11px; }
+.business-model-tabs button[aria-selected="true"] { border-color: var(--accent); color: var(--ink); background: var(--accent-soft); }
+.business-model-content { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 10px; max-height: min(65vh, 680px); overflow: auto; padding: 14px 18px 18px; }
+.business-model-empty { grid-column: 1 / -1; margin: 12px 0; color: var(--muted); font-size: 12px; }
+.business-model-card { min-width: 0; padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.business-model-card h3 { margin: 0; color: var(--ink); font-size: 13px; }
+.business-model-card h4 { margin: 12px 0 6px; color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .7px; }
+.business-model-card p { margin: 5px 0 0; color: var(--muted); font-size: 10px; overflow-wrap: anywhere; }
+.business-model-list { display: grid; gap: 5px; margin: 8px 0 0; padding: 0; list-style: none; }
+.business-model-list li { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; color: var(--ink); font-size: 11px; }
+.business-model-list small { color: var(--muted); font-size: 10px; }
+.business-model-badge { padding: 2px 6px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); font-size: 9px; }
+.business-model-badge.sensitive { border-color: color-mix(in srgb, var(--warning) 60%, var(--border)); color: var(--warning); }
+.business-model-transition { display: grid !important; grid-template-columns: minmax(55px, auto) 16px minmax(55px, auto) 1fr; align-items: center; gap: 3px 6px !important; }
+.business-model-transition .business-model-badge { justify-self: start; }
+@media (max-width: 620px) { .business-model-content { grid-template-columns: minmax(0, 1fr); padding: 10px; } .business-model-tabs { padding-right: 10px; padding-left: 10px; } }
 .empty-state { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 24px; color: var(--muted); text-align: center; background: var(--editor-bg); }
 .empty-state[hidden] { display: none; }
 .empty-mark { width: 52px; height: 52px; border-radius: 16px; font-size: 25px; }
@@ -516,7 +535,7 @@ kbd { padding: 3px 5px; border: 1px solid var(--border); border-radius: 4px; col
 .menubar-quick-actions{gap:7px}.menubar-project-context{margin-right:8px;color:var(--faint);font-size:10px}
 .menubar-action{min-height:27px;padding:0 9px;border:1px solid var(--border);border-radius:6px;background:var(--surface-raised);color:var(--muted);font-size:10px;font-weight:650}
 .menubar-action:hover{color:var(--ink);border-color:var(--accent)}.menubar-action.primary{background:var(--accent-strong);border-color:var(--accent-strong);color:white}
-.top-actions #project-search-button,.top-actions #project-map-button,.top-actions #pdf-preview-button,.top-actions #outbox-button,.top-actions #task-finder-button,.top-actions #logs-button,.top-actions .font-size-button,.top-actions .help-link{display:none}
+.top-actions #project-search-button,.top-actions #project-map-button,.top-actions #business-model-button,.top-actions #pdf-preview-button,.top-actions #outbox-button,.top-actions #task-finder-button,.top-actions #logs-button,.top-actions .font-size-button,.top-actions .help-link{display:none}
 .toolbar-actions #save-all-button,.toolbar-actions #rename-file-button,.toolbar-actions #delete-file-button,.toolbar-actions #complete-button,.toolbar-actions #runtime-budget-button,.toolbar-actions #capability-button,.toolbar-actions #module-settings-button,.toolbar-actions #canvas-button{display:none}
 @media(max-width:760px){.studio-menubar{height:auto;min-height:38px;flex-wrap:wrap;padding:3px 8px}.studio-menu>button{padding:0 8px}.menubar-project-context{display:none}.menubar-quick-actions{margin-left:auto}}
 .studio-terminal-panel{display:flex;flex-direction:column;min-height:0;max-height:36vh;border-top:1px solid var(--border);background:var(--surface);color:var(--ink)}
