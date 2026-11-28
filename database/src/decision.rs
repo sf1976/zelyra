@@ -6,6 +6,7 @@ trait Executor: Send {
         false
     }
     fn execute(&mut self, query: &Query) -> Result<QueryResult, DatabaseError>;
+    fn execute_insert_affected_rows(&mut self, query: &Query) -> Result<u64, DatabaseError>;
 }
 
 /// One borrowed connection. This handle cannot escape the transaction closure.
@@ -32,6 +33,28 @@ impl DecisionTransaction<'_> {
         }
         result
     }
+
+    /// Execute a validated INSERT and return its affected row count. This is
+    /// useful for atomic idempotency keys where zero means a duplicate and one
+    /// means this transaction claimed the key.
+    pub fn execute_insert_affected_rows(&mut self, query: &Query) -> Result<u64, DatabaseError> {
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
+        }
+        let result = remaining_query_budget().and_then(|_| {
+            let command = sql::analyze_table_access(&query.sql, &[]).0;
+            if command != Some("INSERT") {
+                return Err(DatabaseError {
+                    message: "insert row counts require one validated INSERT statement".into(),
+                });
+            }
+            self.executor.execute_insert_affected_rows(query)
+        });
+        if let Err(error) = &result {
+            self.failed = Some(error.clone());
+        }
+        result
+    }
 }
 impl Executor for MariaDbTransaction<'_> {
     fn allows_generated_audit_init(&self) -> bool {
@@ -39,6 +62,10 @@ impl Executor for MariaDbTransaction<'_> {
     }
     fn execute(&mut self, query: &Query) -> Result<QueryResult, DatabaseError> {
         MariaDbTransaction::execute(self, query)
+    }
+
+    fn execute_insert_affected_rows(&mut self, query: &Query) -> Result<u64, DatabaseError> {
+        self.execute_insert_affected_rows(query)
     }
 }
 
@@ -146,6 +173,18 @@ impl Executor for PostgresDecision<'_> {
         execute_prepared_postgres_query(&mut self.transaction, &sql, &params, None, None)
             .map(|(result, _)| result)
     }
+
+    fn execute_insert_affected_rows(&mut self, query: &Query) -> Result<u64, DatabaseError> {
+        self.set_timeout()?;
+        let (sql, params) = prepare_postgres_query(query)?;
+        let params = params
+            .iter()
+            .map(|parameter| parameter.as_ref() as &(dyn PostgresToSql + Sync))
+            .collect::<Vec<_>>();
+        self.transaction
+            .execute(&sql, &params)
+            .map_err(postgres_driver_error)
+    }
 }
 fn on_postgres_client<T>(
     client: &mut PostgresClient,
@@ -189,6 +228,52 @@ fn on_postgres_client_rollback<T>(
 mod tests {
     use super::*;
     use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    struct InsertCounter {
+        calls: usize,
+        affected_rows: u64,
+    }
+
+    impl Executor for InsertCounter {
+        fn execute(&mut self, _query: &Query) -> Result<QueryResult, DatabaseError> {
+            Ok(QueryResult::default())
+        }
+
+        fn execute_insert_affected_rows(&mut self, _query: &Query) -> Result<u64, DatabaseError> {
+            self.calls += 1;
+            Ok(self.affected_rows)
+        }
+    }
+
+    #[test]
+    fn affected_row_api_accepts_only_insert_and_poisons_after_rejection() {
+        let mut executor = InsertCounter {
+            calls: 0,
+            affected_rows: 1,
+        };
+        {
+            let mut transaction = DecisionTransaction {
+                executor: &mut executor,
+                failed: None,
+            };
+            let update = transaction
+                .execute_insert_affected_rows(&Query {
+                    sql: "UPDATE customers SET name = :name".into(),
+                    params: vec![("name".into(), QueryValue::String("changed".into()))],
+                })
+                .unwrap_err();
+            assert!(update.message.contains("validated INSERT"));
+
+            let insert = transaction
+                .execute_insert_affected_rows(&Query {
+                    sql: "INSERT INTO customers (name) VALUES (:name)".into(),
+                    params: vec![("name".into(), QueryValue::String("new".into()))],
+                })
+                .unwrap_err();
+            assert_eq!(insert, update);
+        }
+        assert_eq!(executor.calls, 0);
+    }
 
     #[test]
     fn expired_decision_deadline_rejects_before_connection_access() {

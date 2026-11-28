@@ -23,6 +23,7 @@ use zelyra_ast::*;
 
 mod decision;
 pub use decision::{with_decision_transaction, with_rollback_transaction, DecisionTransaction};
+pub mod inbox;
 mod numeric;
 pub mod outbox;
 pub mod sql;
@@ -4680,6 +4681,28 @@ pub struct MariaDbTransaction<'a> {
 }
 
 impl MariaDbTransaction<'_> {
+    fn execute_insert_affected_rows(&mut self, query: &Query) -> Result<u64, DatabaseError> {
+        if let Some(remaining) = remaining_query_budget()? {
+            let seconds = remaining
+                .as_secs_f64()
+                .min(f64::from(self.settings.query_seconds));
+            if seconds < 0.001 {
+                return Err(DatabaseError {
+                    message: "request deadline exceeded before database statement".into(),
+                });
+            }
+            let timeout_sql = mysql_timeout_statement(self.mysql, seconds)?;
+            self.connection
+                .query_drop(timeout_sql)
+                .map_err(mariadb_driver_error)?;
+        }
+        let (sql, parameters) = prepare_mariadb_query(query)?;
+        self.connection
+            .exec_iter(sql, parameters)
+            .map(|result| result.affected_rows())
+            .map_err(mariadb_driver_error)
+    }
+
     pub fn execute(&mut self, query: &Query) -> Result<QueryResult, DatabaseError> {
         if let Some(remaining) = remaining_query_budget()? {
             let seconds = remaining
