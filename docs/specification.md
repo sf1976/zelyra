@@ -45,8 +45,9 @@ declaration-context holes, complete
 runtime/schema impact, richer edit operations, granular effects, and
 benchmarks remain roadmap work.
 
-The optional SMT precondition fragment and its trust boundaries are specified
-in [Formal Core Claims and SMT Fragment v1](formal-core-semantics.en.md).
+The executable runtime core contract, optional SMT precondition fragment, and
+their trust boundaries are specified in [Zelyra 0.1 Core Operational
+Semantics and SMT Fragment v1](formal-core-semantics.en.md).
 
 String and character literals preserve valid Unicode characters as written.
 Source spans continue to use UTF-8 byte offsets.

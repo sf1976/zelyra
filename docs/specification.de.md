@@ -47,8 +47,9 @@ implementiert. Typed Holes in
 Deklarationskontexten, vollständige Laufzeit-/Schema-Wirkungsanalyse,
 umfangreichere Edit-Operationen, feinere Effekte und Benchmarks bleiben geplant.
 
-Das optionale SMT-Vorbedingungenfragment und seine Vertrauensgrenzen stehen in
-[Formale Kernaussagen und SMT-Fragment v1](formal-core-semantics.de.md).
+Der ausführbare Laufzeitkernvertrag, das optionale SMT-Vorbedingungenfragment
+und ihre Vertrauensgrenzen stehen in
+[Zelyra 0.1: Formale Kernsemantik und SMT-Fragment v1](formal-core-semantics.de.md).
 
 String- und Zeichenliterale bewahren gültige Unicode-Zeichen unverändert.
 Source-Spans verwenden weiterhin UTF-8-Byte-Offsets.

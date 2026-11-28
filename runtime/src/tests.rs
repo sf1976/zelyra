@@ -2233,6 +2233,36 @@ fn unsigned_integer_arithmetic_comparisons_and_overflow_are_consistent() {
 }
 
 #[test]
+fn core_expression_semantics_are_left_to_right_and_boolean_operators_short_circuit() {
+    let source = r#"
+        fn mark(value: Int) -> Int {
+            print(value)
+            return value
+        }
+        fn divide(value: Int) -> Int { return 1 / value }
+        fn main() {
+            total = mark(2) + mark(3)
+            print(total)
+            skipped_and: Bool = false && (divide(0) == 0)
+            skipped_or: Bool = true || (divide(0) == 0)
+            assert(skipped_and == false)
+            assert(skipped_or)
+        }
+    "#;
+    assert_eq!(run(source), ["2", "3", "5"]);
+
+    let program = parse(
+        &lex("fn divide(value: Int) -> Int { return 1 / value } fn main() { result: Bool = true && (divide(0) == 0) }")
+            .unwrap(),
+    )
+    .unwrap();
+    check(&program).unwrap();
+    let error =
+        execute(&program).expect_err("the evaluated right operand must report division by zero");
+    assert!(error.message.contains("division by zero"));
+}
+
+#[test]
 fn int_minimum_literal_is_valid_but_out_of_range_values_remain_errors() {
     assert_eq!(
         run("fn main() { value: Int = -9223372036854775808 print(value) }").as_slice(),
