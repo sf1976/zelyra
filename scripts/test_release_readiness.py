@@ -71,6 +71,28 @@ class ReleaseReadinessTests(unittest.TestCase):
                 path = root / relative_path
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(f"{heading}\n\n{items}", encoding="utf-8")
+            reviewer_records = {
+                "docs/release-readiness/1.9.0-review.de.md": (
+                    "Geprüfter Code-Commit: `" + "c" * 40 + "`\n"
+                    "Unabhängige externe Sicherheitsprüfung: durchgeführt\n"
+                    "Unabhängige Prüfung der Kernsemantik: durchgeführt\n"
+                    "Externer Sicherheitsprüfer: Ada Reviewer\n"
+                    "Kernsemantikprüfer: Lin Reviewer\n"
+                    "Prüfbericht: docs/release-readiness/report.de.md\n"
+                ),
+                "docs/release-readiness/1.9.0-review.en.md": (
+                    "Reviewed code commit: `" + "c" * 40 + "`\n"
+                    "Independent external security review: conducted\n"
+                    "Independent core-semantics review: conducted\n"
+                    "External security reviewer: Ada Reviewer\n"
+                    "Core-semantics reviewer: Lin Reviewer\n"
+                    "Review report: docs/release-readiness/report.en.md\n"
+                ),
+            }
+            for relative_path, content in reviewer_records.items():
+                path = root / relative_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
             self.assertEqual(unfinished_gates(root, "1.9.0"), [])
 
             german_path, german_heading = plans[1]
@@ -86,6 +108,141 @@ class ReleaseReadinessTests(unittest.TestCase):
                     any(expected in failure and german_path in failure
                         for failure in unfinished_gates(root, "1.9.0"))
                 )
+
+    def test_190_review_waivers_require_bilingual_owner_decision_records(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            plans = RELEASE_PLAN_CHECKLISTS["1.9.0"]
+            gates = sorted(REQUIRED_RELEASE_GATE_IDS["1.9.0"])
+            items = "".join(
+                f"- [{'w' if gate in {'formal-semantics', 'external-review'} else 'x'}] `{gate}` documented disposition\n"
+                for gate in gates
+            )
+            for relative_path, heading in plans:
+                path = root / relative_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"{heading}\n\n{items}", encoding="utf-8")
+
+            records = {
+                "docs/release-readiness/1.9.0-review.de.md": (
+                    "Prüfentscheidung: ausdrückliche, vom Projektverantwortlichen genehmigte Release-Ausnahme\n"
+                    "Geprüfter Code-Commit: `" + "a" * 40 + "`\n"
+                    "Unabhängige externe Sicherheitsprüfung: nicht durchgeführt\n"
+                    "Unabhängige Prüfung der Kernsemantik: nicht durchgeführt\n"
+                    "Interne adversariale Prüfung: abgeschlossen; nicht unabhängig\n"
+                    "Entscheidungsträger: Projektverantwortlicher\n"
+                    "Entscheidung: Veröffentlichung von Zelyra 1.9.0 mit ausdrücklich erlassenen unabhängigen Prüfungen\n"
+                    "Akzeptiertes Restrisiko: keine externe Sicherheitsprüfung\n"
+                    "Verbindliche Nacharbeit: externe Prüfung vor dem nächsten Sicherheitsgrenz-Release\n"
+                ),
+                "docs/release-readiness/1.9.0-review.en.md": (
+                    "Review disposition: explicit project-owner-authorized release exception\n"
+                    "Reviewed code commit: `" + "a" * 40 + "`\n"
+                    "Independent external security review: not conducted\n"
+                    "Independent core-semantics review: not conducted\n"
+                    "Internal adversarial review: completed; not independent\n"
+                    "Decision authority: project owner\n"
+                    "Decision: publish Zelyra 1.9.0 with the independent reviews explicitly waived\n"
+                    "Accepted residual risk: no external security review\n"
+                    "Mandatory follow-up: external review before the next security-boundary release\n"
+                ),
+            }
+            for relative_path, content in records.items():
+                path = root / relative_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+
+            self.assertEqual(unfinished_gates(root, "1.9.0"), [])
+
+            passed_items = items.replace(
+                "- [w] `formal-semantics`", "- [x] `formal-semantics`"
+            ).replace("- [w] `external-review`", "- [x] `external-review`")
+            for relative_path, heading in plans:
+                (root / relative_path).write_text(
+                    f"{heading}\n\n{passed_items}", encoding="utf-8"
+                )
+            self.assertTrue(any(
+                "marked passed although the record says it was not conducted" in failure
+                for failure in unfinished_gates(root, "1.9.0")
+            ))
+
+            passed_records = {
+                "docs/release-readiness/1.9.0-review.de.md": (
+                    "Geprüfter Code-Commit: `" + "b" * 40 + "`\n"
+                    "Unabhängige externe Sicherheitsprüfung: durchgeführt\n"
+                    "Unabhängige Prüfung der Kernsemantik: durchgeführt\n"
+                    "Externer Sicherheitsprüfer: Ada Reviewer\n"
+                    "Kernsemantikprüfer: Lin Reviewer\n"
+                    "Prüfbericht: docs/release-readiness/report.de.md\n"
+                ),
+                "docs/release-readiness/1.9.0-review.en.md": (
+                    "Reviewed code commit: `" + "b" * 40 + "`\n"
+                    "Independent external security review: conducted\n"
+                    "Independent core-semantics review: conducted\n"
+                    "External security reviewer: Ada Reviewer\n"
+                    "Core-semantics reviewer: Lin Reviewer\n"
+                    "Review report: docs/release-readiness/report.en.md\n"
+                ),
+            }
+            for relative_path, content in passed_records.items():
+                (root / relative_path).write_text(content, encoding="utf-8")
+            self.assertEqual(unfinished_gates(root, "1.9.0"), [])
+            english_record = root / "docs/release-readiness/1.9.0-review.en.md"
+            english_record.write_text(
+                passed_records["docs/release-readiness/1.9.0-review.en.md"].replace(
+                    "External security reviewer: Ada Reviewer",
+                    "External security reviewer: Project owner",
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(any(
+                "not independent" in failure
+                for failure in unfinished_gates(root, "1.9.0")
+            ))
+
+            for relative_path, heading in plans:
+                (root / relative_path).write_text(
+                    f"{heading}\n\n{items}", encoding="utf-8"
+                )
+            for relative_path, content in records.items():
+                (root / relative_path).write_text(content, encoding="utf-8")
+
+            english_record = root / "docs/release-readiness/1.9.0-review.en.md"
+            english_record.write_text(
+                english_record.read_text(encoding="utf-8").replace(
+                    "Independent external security review: not conducted",
+                    "Independent external security review: conducted",
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(any(
+                "record is incomplete" in failure
+                for failure in unfinished_gates(root, "1.9.0")
+            ))
+
+            english_record.write_text(records["docs/release-readiness/1.9.0-review.en.md"], encoding="utf-8")
+            english_plan = root / plans[0][0]
+            english_plan.write_text(
+                english_plan.read_text(encoding="utf-8").replace(
+                    "- [x] `ci`", "- [w] `ci`"
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(any(
+                "waiver is not allowed" in failure
+                for failure in unfinished_gates(root, "1.9.0")
+            ))
+
+            english_plan.write_text(
+                english_plan.read_text(encoding="utf-8").replace(
+                    "- [w] `formal-semantics`", "- [x] `formal-semantics`"
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(any(
+                "review gate status differs" in failure
+                for failure in unfinished_gates(root, "1.9.0")
+            ))
 
     def test_non_030_version_has_no_final_gate(self) -> None:
         self.assertEqual(unfinished_gates(Path("."), "0.2.0"), [])
@@ -109,11 +266,12 @@ class ReleaseReadinessTests(unittest.TestCase):
                 "1.1.5",
                 "1.7.0",
                 "1.8.0",
+                "1.9.0",
             }:
                 self.assertEqual(
                     failures,
                     [],
-                    f"{version} gates are complete for publication",
+                    f"{version} release gates are ready for publication",
                 )
                 continue
             self.assertTrue(failures, f"{version} must stay blocked while its gates are open")

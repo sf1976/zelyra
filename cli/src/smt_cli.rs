@@ -380,7 +380,10 @@ mod tests {
         let start = Instant::now();
         let result = run_solver(
             Path::new("/bin/sh"),
-            &["-c".into(), "(sleep 5) &\nprintf 'sat\\n'".into()],
+            &[
+                "-c".into(),
+                "(sleep 5) &\ncat >/dev/null\nprintf 'sat\\n'".into(),
+            ],
             Duration::from_secs(1),
             "(check-sat)\n(exit)\n",
         );
