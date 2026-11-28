@@ -2,6 +2,14 @@
 
 ---
 
+> **Versionsstand:** Dieses Lehrbuch folgt der Sprachkompatibilitätslinie
+> `0.1`. Das letzte stabile Compiler-Release ist `1.8.0`; `1.9.0` wird noch
+> entwickelt. Die Versionsnummern in Lernbeispielen gehören zur
+> Beispielanwendung, sofern sie nicht ausdrücklich als Zelyra-Release
+> bezeichnet sind. Die [chronologische Release-Folge](handbuch.md#chronologische-release-folge)
+> und die [Release-Notizen](../../release-notes/) zeigen, wann Funktionen
+> tatsächlich veröffentlicht wurden.
+
 ## Kapitel 1: Willkommen bei Zelyra
 
 ### 1. Was lerne ich in diesem Kapitel?
@@ -92,10 +100,14 @@ Erstelle eine Datei `aufgaben_start.zyl`, die den Namen unseres Systems und die 
 ```zelyra
 fn main() {
     system_name = "Zelyra TaskManager"
-    app_version = "0.9.9"
+    app_version = "0.1.0"
     print(system_name + " (Version " + app_version + ") gestartet.")
 }
 ```
+
+`app_version` ist hier die Version der Beispielanwendung, nicht die Version
+des Zelyra-Compilers. Die Lernanwendung beginnt bei `0.1.0` und entwickelt
+sich in späteren Kapiteln weiter.
 
 ### 9. Zusammenfassung
 - Zelyra ist eine statisch typisierte, sichere und lesbare Sprache für Geschäftslogik, Datenbanken und das Web.
@@ -217,7 +229,7 @@ fn main() {
 ### 1. Was lerne ich in diesem Kapitel?
 - Die Systemvoraussetzungen für die Zelyra-Entwicklungsumgebung auf Linux, macOS und Windows.
 - Plattformspezifische Docker-Installation und Verifikation mit `docker compose version`.
-- Wie du Zelyra über den Quellcode (`./install.sh` / `install.ps1`) oder das Release-Archiv (`--release v1.0.7`) installierst.
+- Wie du Zelyra über den Quellcode (`./install.sh` / `install.ps1`) oder das stabile Release-Archiv (`v1.8.0`) installierst.
 - Vollständige Versionsabfrage mit `zelyra --version` und Systemdiagnose mit `zelyra doctor`.
 - Den integrierten, token-geschützten Web-Setup-Assistenten (`zelyra setup --web`).
 - Typische Berechtigungs- und Port-Konflikte (z. B. Docker-Socket-Rechte, automatische Port-Wahl).
@@ -245,14 +257,14 @@ cd zelyra
 
 Oder direkt als vorkompiliertes Release ohne Rust-Toolchain:
 ```bash
-./install.sh --release v1.0.7
+./install.sh --release v1.8.0
 ```
 
 Unter Windows (PowerShell):
 ```powershell
 git clone https://github.com/sf1976/zelyra.git
 Set-Location zelyra
-.\install.ps1 -Release v1.0.7
+.\install.ps1 -Release v1.8.0
 ```
 
 **Schritt 2: Vollständige Version und Hilfe prüfen**
@@ -261,7 +273,9 @@ zelyra --version
 zelyra --help
 ```
 
-`zelyra --version` gibt den vollständigen Compiler- und Paketversionsstand aus (z. B. `zelyra 1.0.7`). Die Sprachkompatibilitätslinie bleibt 0.1.
+`zelyra --version` gibt den vollständigen Compiler- und Paketversionsstand aus
+(für dieses Handbuch: `zelyra 1.8.0`). Die Sprachkompatibilitätslinie bleibt
+`0.1`; die Version deiner Anwendung steht separat in `zelyra.toml`.
 
 **Schritt 3: Docker Compose prüfen (für MariaDB-Projekte)**
 ```bash
@@ -302,7 +316,7 @@ Pfadkorrektur vor.
 ### 6. Merksätze
 1. Das Zelyra-CLI bündelt Compiler, Runner, Formularprüfer, Webserver und Setup-Assistenten in einem einzigen Werkzeug.
 2. Mit `docker compose version` und `zelyra doctor` überprüfst du jederzeit den Zustand deiner Toolchain.
-3. Das Release kann mit `--release v1.0.7` direkt ohne Rust-Compiler installiert werden.
+3. Das stabile Release `v1.8.0` kann ohne Rust-Compiler installiert werden.
 4. `zelyra setup --web` bietet eine intuitive, browserbasierte Ersteinrichtung mit sicherem Einmal-Token.
 
 ### 7. Übungsaufgaben
@@ -418,7 +432,11 @@ zelyra editor
 
 `zelyra verify` führt die unterstützten Vertrags- und Invariantenprüfungen aus; Kapitel 19 erklärt ihre Reichweite. `zelyra db plan` zeigt geplante Schemaänderungen. Prüfe diesen Plan, bevor du Änderungen mit `zelyra db apply` übernimmst; Kapitel 24 beschreibt den Ablauf. `zelyra editor` startet Zelyra Studio.
 
-Die aktuelle CLI-Referenz führt weder einen Unterbefehl `zelyra test` noch separate Programme `zelyrac build` oder `zelyra lsp` auf. Assertions beschreibst du mit `assert(...)` in einer ausführbaren `.zyl`-Datei und startest sie mit `zelyra run`; einen eigenen Test-Runner dokumentiert die Referenz nicht.
+Seit Version 1.4.0 gibt es den Test-Runner `zelyra test`. Er führt
+deklarative `test`-Blöcke aus und kann JSON-Berichte erzeugen. Der Sprachserver
+ist über `zelyra lsp` erreichbar. `zelyra check` und `zelyra run` bleiben die
+Befehle zum Prüfen und Ausführen eines Programms; den genauen Umfang zeigen
+`zelyra --help` und die [Release-Notizen 1.4.0](../../release-notes/1.4.0.de.md).
 
 ### 5. Typische Fehler und deren Ursachen
 - **Fehler:** Dateien ohne die Dateiendung `.zyl` anlegen.
@@ -1658,7 +1676,7 @@ fn main() {
 ### 1. Was lerne ich in diesem Kapitel?
 - Wie du eigene domänenspezifische Datentypen erstellst.
 - Was nominale Typen (`type TaskId = Id`) sind und wie sie Verwechslungen verhindern.
-- Was Aufzählungs- und Summentypen bedeuten und welche Varianten Zelyra eingebaut bereitstellt.
+- Was benutzerdefinierte Aufzählungs- und Summentypen sind und wie `Option` und `Result` dazu passen.
 - Wie Datensätze in Zelyra als `table` mit Attributen definiert werden (`id: Id primary auto`).
 - Warum starke Typisierung die Softwarequalität revolutioniert.
 
@@ -1679,7 +1697,12 @@ Eigene Datentypen erlauben es dir, der realen Welt einen Namen zu geben:
    Der Alias gibt der ID einen fachlichen Namen. Er besitzt keine eigene Runtimeidentität; verwechslungssichere Geschäftsregeln müssen im konkreten Prüfumfang abgesichert werden.
 2. **Aufzählungs- und Summentypen:**
 
-   Ein Aufzählungstyp beschreibt einen Wert, der genau eine Variante aus einer festen Menge benannter Varianten annimmt. Eine Variante kann zusätzlich einen Wert tragen; deshalb heißen solche Typen auch Summentypen. Das allgemeine Konzept lässt sich als `enum State { Draft, Active, Archived }` skizzieren. Diese Schreibweise ist jedoch **nur eine Konzeptdarstellung und keine unterstützte Zelyra-Syntax**. Benutzerdefinierte `enum`-Deklarationen gehören nicht zum derzeit dokumentierten Sprachumfang. Eingebaute Summentypen sind `Option<T>` und `Result<T, E>`; ihre Varianten werden mit `match` behandelt.
+   Ein Aufzählungstyp beschreibt einen Wert, der genau eine Variante aus einer
+   festen Menge benannter Varianten annimmt. Zelyra unterstützt benutzerdefinierte
+   `enum`-Deklarationen, auch mit Nutzdaten pro Variante. Eingebaute
+   Summentypen wie `Option<T>` und `Result<T, E>` werden ebenfalls mit `match`
+   behandelt. Die genaue Syntax und die geprüften Einschränkungen stehen in der
+   [Sprachspezifikation](../../specification.de.md).
 3. **Tabellen als strukturierte Datentypen:**
    ```zelyra
    table aufgaben {
@@ -1814,7 +1837,13 @@ filesystem = false
 database = true
 ```
 
-*Hinweis zur Sprachkompatibilität:* Zelyra unterstützt ausdrückliche projektrelative Importe wie `import "src/models.zyl" as models`. Diese Importe verbinden Quelldateien innerhalb eines Projekts; sie bieten weder eine Paketregistrierung noch dynamische Laufzeitimporte. Modulgraph und Deployment-Abschluss bleiben experimentell und können unvollständig sein. Die Sprachkompatibilitätslinie bleibt 0.1.
+*Hinweis zur Sprachkompatibilität:* Projektrelative Importe wie
+`import "src/models.zyl" as models` verbinden Quelldateien innerhalb eines
+Projekts. Veröffentlichte und lokale Abhängigkeiten werden separat als
+`pkg:`-Pakete verwaltet, zum Beispiel mit `zelyra package` und `zelyra.lock`.
+Das ist kein dynamischer Laufzeitimport. Die Sprachkompatibilitätslinie bleibt
+`0.1`; Details zu Paketauflösung und Deployment-Grenzen stehen in den
+[Release-Notizen 1.1.5](../../release-notes/1.1.5.de.md).
 
 ### 4. Kleine, aufeinander aufbauende Beispiele
 
@@ -1841,7 +1870,7 @@ In `zelyra.toml` legst du fest, welche Systemzugriffe das Projekt überhaupt anf
 
 ### 5. Typische Fehler und deren Ursachen
 - **Fehler:** Python- oder JavaScript-Importsyntax übernehmen.
-  *Ursache:* Zelyra erwartet projektrelative Importe wie `import "src/models.zyl" as models`. Verwende für unterstützte öffentliche Deklarationen den Modulnamen; eine Paketregistrierung gibt es nicht.
+  *Ursache:* Zelyra erwartet projektrelative Importe wie `import "src/models.zyl" as models`. Externe Abhängigkeiten werden separat über `pkg:`-Pakete deklariert und mit dem Paketwerkzeug aufgelöst.
 - **Fehler:** `zelyra.toml` löschen oder im falschen Verzeichnis ausführen.
   *Ursache:* `zelyra run` sucht im aktuellen Verzeichnis nach der Konfiguration.
 
@@ -2326,11 +2355,15 @@ Testen in Zelyra stützt sich auf zwei kraftvolle Säulen:
 2. **Prüffunktionen mit Erwartungsabgleich:**
    Testfunktionen übergeben Geschäftslogik-Beispielen Eingaben und vergleichen tatsächliche mit erwarteten Ergebnissen. Die eingebaute Assertion `assert(bedingung, meldung)` meldet einen Fehler, wenn die Bedingung falsch ist.
 
-Die aktuelle CLI-Referenz führt keinen Unterbefehl `zelyra test` auf.
-Lege projektbezogene Testroutinen in einer ausführbaren `.zyl`-Datei ab und
-starte sie mit `zelyra run <file.zyl>`. Prüfe den Quelltext vor der
-Ausführung mit `zelyra check`; `zelyra verify` führt die unterstützten
-formalen Vertragsprüfungen aus.
+Seit Zelyra 1.4.0 führt `zelyra test [pfad]` deklarative `test`-Blöcke aus;
+`--filter` wählt Tests nach Namen und `--format json` liefert einen
+maschinenlesbaren Bericht. Datenbanktests verwenden auf den unterstützten
+Backends eine Rollback-Transaktion. `zelyra check` prüft Quelltext,
+`zelyra verify` führt die jeweils unterstützten Vertrags- und
+Invariantenprüfungen aus. Diese Befehle decken unterschiedliche Prüfungen ab;
+keiner davon beweist pauschal die Fehlerfreiheit einer Anwendung. Siehe die
+[Release-Notizen 1.4.0](../../release-notes/1.4.0.de.md) und die
+[Release-Notizen 1.8.0](../../release-notes/1.8.0.de.md).
 
 ### 4. Kleine, aufeinander aufbauende Beispiele
 

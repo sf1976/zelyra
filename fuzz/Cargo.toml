@@ -69,3 +69,17 @@ path = "fuzz_targets/backend_differential.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "smt_preconditions"
+path = "fuzz_targets/smt_preconditions.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "typechecker_mir"
+path = "fuzz_targets/typechecker_mir.rs"
+test = false
+doc = false
+bench = false

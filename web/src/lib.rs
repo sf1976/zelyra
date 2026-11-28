@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zelyra_ast::{
@@ -65,6 +66,7 @@ pub const ZELYRA_UI_JS_PATH: &str =
 pub const PROJECT_UI_CSS_PATH: &str = "/__zelyra/ui/project.css";
 pub const PROJECT_THEME_CSS_PATH: &str = "/__zelyra/theme.css";
 pub const HEALTH_LIVENESS_PATH: &str = "/__zelyra/health/live";
+pub const METRICS_PATH: &str = "/__zelyra/metrics";
 pub const SCHEDULE_PROBE_PATH: &str = "/__zelyra/schedule/probe";
 const MAX_PUBLIC_FILE_BYTES: u64 = 32 * 1024 * 1024;
 pub const ACCOUNT_SESSIONS_PATH: &str = "/account/sessions";
@@ -1269,6 +1271,43 @@ pub struct WebApp {
     password_reset_issue_lock: Arc<Mutex<()>>,
     password_reset_mailer: Option<Arc<crate::password_reset::PasswordResetMailer>>,
     api_throttle: Arc<Mutex<HashMap<String, ApiThrottle>>>,
+    metrics: Arc<WebMetrics>,
+    local_metrics_enabled: bool,
+}
+
+#[derive(Debug, Default)]
+struct WebMetrics {
+    dispatched: AtomicU64,
+    responses_2xx: AtomicU64,
+    responses_3xx: AtomicU64,
+    responses_4xx: AtomicU64,
+    responses_5xx: AtomicU64,
+    responses_other: AtomicU64,
+}
+
+impl WebMetrics {
+    fn record_response(&self, status: u16) {
+        let counter = match status / 100 {
+            2 => &self.responses_2xx,
+            3 => &self.responses_3xx,
+            4 => &self.responses_4xx,
+            5 => &self.responses_5xx,
+            _ => &self.responses_other,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn prometheus_text(&self) -> String {
+        format!(
+            "# HELP zelyra_web_dispatched_requests_total HTTP requests dispatched by this process.\n# TYPE zelyra_web_dispatched_requests_total counter\nzelyra_web_dispatched_requests_total {}\n# HELP zelyra_web_responses_total HTTP responses grouped by status class.\n# TYPE zelyra_web_responses_total counter\nzelyra_web_responses_total{{class=\"2xx\"}} {}\nzelyra_web_responses_total{{class=\"3xx\"}} {}\nzelyra_web_responses_total{{class=\"4xx\"}} {}\nzelyra_web_responses_total{{class=\"5xx\"}} {}\nzelyra_web_responses_total{{class=\"other\"}} {}\n",
+            self.dispatched.load(Ordering::Relaxed),
+            self.responses_2xx.load(Ordering::Relaxed),
+            self.responses_3xx.load(Ordering::Relaxed),
+            self.responses_4xx.load(Ordering::Relaxed),
+            self.responses_5xx.load(Ordering::Relaxed),
+            self.responses_other.load(Ordering::Relaxed),
+        )
+    }
 }
 
 impl WebApp {
@@ -1310,6 +1349,8 @@ impl WebApp {
             password_reset_issue_lock: Arc::new(Mutex::new(())),
             password_reset_mailer: None,
             api_throttle: Arc::new(Mutex::new(HashMap::new())),
+            metrics: Arc::new(WebMetrics::default()),
+            local_metrics_enabled: false,
         }
     }
 
@@ -1417,6 +1458,8 @@ impl WebApp {
             password_reset_issue_lock: Arc::new(Mutex::new(())),
             password_reset_mailer: None,
             api_throttle: Arc::new(Mutex::new(HashMap::new())),
+            metrics: Arc::new(WebMetrics::default()),
+            local_metrics_enabled: false,
         }
     }
 
@@ -1473,6 +1516,13 @@ impl WebApp {
 
     pub fn with_apis(mut self, apis: Vec<ApiRoute>) -> Self {
         self.apis = apis;
+        self
+    }
+
+    /// Enables the local metrics endpoint. Requests are still accepted only
+    /// from loopback addresses; metrics never include paths, payloads, or IDs.
+    pub fn with_local_metrics(mut self, enabled: bool) -> Self {
+        self.local_metrics_enabled = enabled;
         self
     }
 
@@ -1749,6 +1799,7 @@ impl WebApp {
         request: &Request,
         multipart_parts: &[multipart::MultipartPart<'_>],
     ) -> Response {
+        self.metrics.dispatched.fetch_add(1, Ordering::Relaxed);
         let request_id = request_id(request);
         let mut correlated_request = request.clone();
         let request_language = self.language_for_request(&correlated_request);
@@ -1827,6 +1878,7 @@ impl WebApp {
             .headers
             .retain(|(name, _)| !name.eq_ignore_ascii_case("x-request-id"));
         response.headers.push(("X-Request-ID".into(), request_id));
+        self.metrics.record_response(response.status);
         response
     }
 
@@ -1853,6 +1905,31 @@ impl WebApp {
                 Response::empty(204).with_header("Cache-Control", "no-store")
             } else {
                 Response::empty(404).with_header("Cache-Control", "no-store")
+            };
+        }
+        if request.path == METRICS_PATH {
+            if !self.local_metrics_enabled
+                || !request
+                    .remote_addr
+                    .is_some_and(|address| address.ip().is_loopback())
+            {
+                return Response::empty(404).with_header("Cache-Control", "no-store");
+            }
+            return match request.method.as_str() {
+                "GET" => {
+                    let mut response = Response::empty(200);
+                    response.content_type = "text/plain; version=0.0.4; charset=utf-8".into();
+                    response.body = self.metrics.prometheus_text();
+                    response.with_header("Cache-Control", "no-store")
+                }
+                "HEAD" => {
+                    let mut response = Response::empty(200);
+                    response.content_type = "text/plain; version=0.0.4; charset=utf-8".into();
+                    response.with_header("Cache-Control", "no-store")
+                }
+                _ => Response::empty(405)
+                    .with_header("Allow", "GET, HEAD")
+                    .with_header("Cache-Control", "no-store"),
             };
         }
         if request.path == HEALTH_LIVENESS_PATH {

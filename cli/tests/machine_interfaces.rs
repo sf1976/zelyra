@@ -1202,6 +1202,25 @@ fn every_documented_cli_command_has_specific_nested_help() {
     }
 }
 
+#[test]
+fn verify_help_documents_smt_trust_and_fail_closed_statuses_in_both_languages() {
+    for (language, expected_fragment) in [
+        ("de", "nicht unabhängig als Beweis geprüft"),
+        ("en", "not independently proof-checked"),
+    ] {
+        let output = Command::new(binary())
+            .args(["verify", "--help"])
+            .env("ZELYRA_LANGUAGE", language)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let help = String::from_utf8_lossy(&output.stdout);
+        assert!(help.contains("SMT-LIB"));
+        assert!(help.contains("UNVERIFIED"));
+        assert!(help.contains(expected_fragment), "{language}: {help}");
+    }
+}
+
 fn example(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -1234,6 +1253,77 @@ fn temporary_project_source(name: &str, source: &str) -> (PathBuf, PathBuf) {
     let source_path = directory.join("main.zyl");
     fs::write(&source_path, source).expect("temporary project source should be written");
     (directory, source_path)
+}
+
+struct TemporaryDatabase {
+    admin_url: String,
+    name: String,
+    postgres: bool,
+}
+
+impl Drop for TemporaryDatabase {
+    fn drop(&mut self) {
+        let statement = if self.postgres {
+            format!("DROP DATABASE IF EXISTS \"{}\"", self.name)
+        } else {
+            format!("DROP DATABASE IF EXISTS `{}`", self.name)
+        };
+        if self.postgres {
+            let _ = zelyra_database::query_postgres(&self.admin_url, &statement);
+        } else {
+            let _ = zelyra_database::query_mariadb(&self.admin_url, &statement);
+        }
+    }
+}
+
+fn database_url_with_name(database_url: &str, name: &str) -> String {
+    let (scheme, rest) = database_url
+        .split_once("://")
+        .expect("test database URL must contain a scheme");
+    let (authority, path) = rest
+        .split_once('/')
+        .expect("test database URL must contain a database name");
+    let suffix = path.find('?').map(|index| &path[index..]).unwrap_or("");
+    format!("{scheme}://{authority}/{name}{suffix}")
+}
+
+#[cfg(unix)]
+fn spawn_in_process_group(command: &mut Command) -> std::io::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+
+    command.process_group(0).spawn()
+}
+
+#[cfg(not(unix))]
+fn spawn_in_process_group(command: &mut Command) -> std::io::Result<std::process::Child> {
+    command.spawn()
+}
+
+#[cfg(unix)]
+fn kill_process_group(child: &std::process::Child) -> bool {
+    Command::new("kill")
+        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_child: &std::process::Child) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn temporary_solver(directory: &Path, name: &str, script: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = directory.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{script}\n")).expect("solver script should be written");
+    let mut permissions = fs::metadata(&path)
+        .expect("solver script metadata should be available")
+        .permissions();
+    permissions.set_mode(0o700);
+    fs::set_permissions(&path, permissions).expect("solver should be executable");
+    path
 }
 
 #[test]
@@ -2060,6 +2150,11 @@ fn command_help_explains_options_without_running_the_command() {
     let database = run(&["db", "plan", "--help"]);
     assert!(database.status.success());
     assert!(String::from_utf8_lossy(&database.stdout).contains("zelyra db plan <datei.zyl>"));
+    let database_apply = run(&["db", "apply", "--help"]);
+    assert!(database_apply.status.success());
+    let database_apply_help = String::from_utf8_lossy(&database_apply.stdout);
+    assert!(database_apply_help.contains("--phase expand|backfill|contract"));
+    assert!(database_apply_help.contains("--confirm-contract"));
 
     let database_group = run(&["db", "--help"]);
     assert!(database_group.status.success());
@@ -2072,6 +2167,7 @@ fn command_help_explains_options_without_running_the_command() {
     let package_help = String::from_utf8_lossy(&package.stdout);
     assert!(package_help.contains("cache clean [--apply]"));
     assert!(package_help.contains("update --plan <datei.toml>"));
+    assert!(package_help.contains("verify --dependencies"));
     assert!(package_help.contains("Statischen Index"));
 }
 
@@ -2086,6 +2182,16 @@ fn command_help_is_available_in_english() {
     let help = String::from_utf8_lossy(&output.stdout);
     assert!(help.contains("Command: zelyra fmt <file.zyl> [--check]"));
     assert!(help.contains("do not write changes"));
+
+    let database_apply = Command::new(binary())
+        .args(["db", "apply", "--help"])
+        .env("ZELYRA_LANGUAGE", "en")
+        .output()
+        .expect("database apply help command should run");
+    assert!(database_apply.status.success());
+    let database_apply_help = String::from_utf8_lossy(&database_apply.stdout);
+    assert!(database_apply_help.contains("--phase expand|backfill|contract"));
+    assert!(database_apply_help.contains("--confirm-contract"));
 
     let database = Command::new(binary())
         .args(["db", "--help"])
@@ -2106,6 +2212,7 @@ fn command_help_is_available_in_english() {
     let package_help = String::from_utf8_lossy(&package.stdout);
     assert!(package_help.contains("cache clean [--apply]"));
     assert!(package_help.contains("update --plan <file.toml>"));
+    assert!(package_help.contains("verify --dependencies"));
     assert!(package_help.contains("Build a static index"));
 }
 
@@ -3484,6 +3591,96 @@ fn check_rejects_routes_that_shadow_the_builtin_liveness_endpoint() {
 }
 
 #[test]
+fn local_metrics_are_disabled_by_default_and_require_the_loopback_setting() {
+    let directory = temporary_directory("local-metrics");
+    fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("main.zyl");
+    fs::write(
+        &source,
+        "page \"/\" { html { <main>Metrics test</main> } }\n",
+    )
+    .unwrap();
+    fs::write(directory.join(".env"), "ZELYRA_METRICS=loopback\n").unwrap();
+    let request_metrics = |address: &str| -> Result<String, String> {
+        let socket_address: SocketAddr = address
+            .parse()
+            .map_err(|error| format!("invalid test server address: {error}"))?;
+        for _ in 0..50 {
+            if let Ok(mut stream) =
+                TcpStream::connect_timeout(&socket_address, Duration::from_millis(100))
+            {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .map_err(|error| error.to_string())?;
+                stream
+                    .write_all(
+                        b"GET /__zelyra/metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )
+                    .map_err(|error| error.to_string())?;
+                let mut response = String::new();
+                stream
+                    .read_to_string(&mut response)
+                    .map_err(|error| error.to_string())?;
+                if !response.is_empty() {
+                    return Ok(response);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        Err("Zelyra server did not answer before the test timeout".into())
+    };
+
+    let address = format!("127.0.0.1:{}", free_test_port());
+    let mut default_server = Command::new(binary())
+        .args(["serve", source.to_str().unwrap(), &address])
+        .env_remove("ZELYRA_METRICS")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("Zelyra server should start with default metrics settings");
+    let default_result = request_metrics(&address);
+    let _ = default_server.kill();
+    let _ = default_server.wait();
+
+    let mut enabled_server = Command::new(binary())
+        .args(["serve", source.to_str().unwrap(), &address])
+        .env("ZELYRA_METRICS", "loopback")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("Zelyra server should start with loopback metrics enabled");
+    let enabled_result = request_metrics(&address);
+    let _ = enabled_server.kill();
+    let _ = enabled_server.wait();
+
+    let invalid_setting = Command::new(binary())
+        .args(["serve", source.to_str().unwrap(), &address])
+        .env("ZELYRA_METRICS", "public")
+        .output()
+        .expect("Zelyra CLI should reject unsupported metrics settings");
+    fs::remove_dir_all(directory).unwrap();
+
+    let default_response = default_result.expect("default metrics request should complete");
+    assert!(
+        default_response.starts_with("HTTP/1.1 404"),
+        "{default_response}"
+    );
+    let enabled_response = enabled_result.expect("enabled metrics request should complete");
+    assert!(
+        enabled_response.starts_with("HTTP/1.1 200"),
+        "{enabled_response}"
+    );
+    assert!(enabled_response.contains("zelyra_web_dispatched_requests_total 1"));
+    assert!(!enabled_response.contains("/__zelyra/metrics\""));
+    assert!(!invalid_setting.status.success());
+    let stderr = String::from_utf8_lossy(&invalid_setting.stderr);
+    assert!(
+        stderr.contains("E-CONFIG-001"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
 fn serve_reports_invalid_project_locale_catalog_without_echoing_contents() {
     let directory = temporary_directory("serve-invalid-locale");
     fs::create_dir_all(directory.join("locales")).unwrap();
@@ -3609,6 +3806,451 @@ fn db_plan_json_emits_a_stable_versioned_fingerprint_and_approval_gate() {
     fs::remove_file(&source).unwrap();
     fs::remove_dir_all(source.parent().unwrap()).unwrap();
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn db_plan_zero_downtime_is_versioned_deterministic_and_read_only() {
+    let (directory, source) = temporary_project_source(
+        "zero-downtime-plan",
+        "table customers { id: Id primary auto name: String(30) required }\nfn main() {}\n",
+    );
+    let run_plan = || {
+        Command::new(binary())
+            .args([
+                "db",
+                "plan",
+                source.to_str().unwrap(),
+                "--zero-downtime",
+                "--format=json",
+            ])
+            .env_remove("DATABASE_URL")
+            .env_remove("ZELYRA_DATABASE_MAIN_URL")
+            .output()
+            .unwrap()
+    };
+    let first = run_plan();
+    let second = run_plan();
+    assert!(
+        first.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(first.stdout, second.stdout);
+    let plan: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(plan["format"], "zelyra.zero-downtime-plan/v1");
+    assert_eq!(plan["backend"], "mariadb");
+    assert_eq!(plan["execution"], "planning_only");
+    assert_eq!(plan["phases"][0]["name"], "expand");
+    assert_eq!(plan["phases"][0]["actions"][0]["kind"], "create_table");
+    assert!(plan["unsupported"].as_array().unwrap().is_empty());
+    assert!(plan["plan_id"].as_str().unwrap().starts_with("sha256:"));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn db_plan_zero_downtime_marks_unsupported_database_backends_without_applying() {
+    let directory = temporary_directory("zero-downtime-unsupported-backend");
+    fs::create_dir_all(&directory).unwrap();
+    let database_path = directory.join("current.sqlite");
+    let database_url = format!("sqlite://{}", database_path.display());
+    zelyra_database::apply_sqlite(
+        &database_url,
+        "CREATE TABLE customers (id INTEGER PRIMARY KEY AUTOINCREMENT);",
+    )
+    .unwrap();
+    let source = temporary_source(
+        "zero-downtime-unsupported-backend",
+        "database main { engine: sqlite database: \"zelyra_test\" }\ntable customers { id: Id primary auto name: String(30) required }\n",
+    );
+    let output = Command::new(binary())
+        .args([
+            "db",
+            "plan",
+            source.to_str().unwrap(),
+            "--zero-downtime",
+            "--format=json",
+        ])
+        .env("DATABASE_URL", &database_url)
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plan["backend"], "sqlite");
+    assert!(plan["unsupported"].as_array().unwrap().iter().any(|entry| {
+        entry["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("only for MariaDB and PostgreSQL")
+    }));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("planning_only"));
+    assert_eq!(
+        zelyra_database::inspect_sqlite(&database_url)
+            .unwrap()
+            .tables[0]
+            .columns
+            .len(),
+        1,
+        "planning must not add the declared column"
+    );
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[ignore = "requires ZELYRA_TEST_DATABASE_URL pointing to a disposable MariaDB or PostgreSQL database"]
+fn zero_downtime_migration_phases_resume_and_require_contract_confirmation() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let admin_url = std::env::var("ZELYRA_TEST_DATABASE_URL")
+        .expect("integration test requires ZELYRA_TEST_DATABASE_URL");
+    let postgres = zelyra_database::is_postgres_url(&admin_url);
+    let engine = if postgres { "postgres" } else { "mariadb" };
+    let backend = if postgres {
+        zelyra_database::Backend::Postgres
+    } else {
+        zelyra_database::Backend::MariaDb
+    };
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        % 1_000_000_000;
+    let database_name = format!("zelyra_zdt_{}_{}", std::process::id(), suffix);
+    let create_database = if postgres {
+        format!("CREATE DATABASE \"{database_name}\"")
+    } else {
+        format!("CREATE DATABASE `{database_name}`")
+    };
+    if postgres {
+        zelyra_database::query_postgres(&admin_url, &create_database).unwrap();
+    } else {
+        zelyra_database::query_mariadb(&admin_url, &create_database).unwrap();
+    }
+    let _database_guard = TemporaryDatabase {
+        admin_url: admin_url.clone(),
+        name: database_name.clone(),
+        postgres,
+    };
+    let database_url = database_url_with_name(&admin_url, &database_name);
+    let table = format!("zelyra_zdt_{}_{}", std::process::id(), suffix);
+    let quoted_table = if postgres {
+        format!("\"{table}\"")
+    } else {
+        format!("`{table}`")
+    };
+    let seeded_rows = (1..=55_000)
+        .map(|row| format!("('row-{row}')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let initialize = format!(
+        "CREATE TABLE {quoted_table} (id VARCHAR(64) NOT NULL PRIMARY KEY); INSERT INTO {quoted_table} (id) VALUES {seeded_rows};"
+    );
+    if postgres {
+        zelyra_database::apply_postgres(&database_url, &initialize).unwrap();
+    } else {
+        zelyra_database::apply_mariadb(&database_url, &initialize).unwrap();
+    }
+    let source = temporary_source(
+        "zero-downtime-live-migration",
+        &format!(
+            "database main {{ engine: {engine} database: \"{database_name}\" }}\ntable {table} {{ id: String(64) required primary status: String(20) required default \"active\" }}\n"
+        ),
+    );
+    let arguments = |phase: &str, plan_id: &str| {
+        vec![
+            "db".to_owned(),
+            "apply".to_owned(),
+            source.to_string_lossy().into_owned(),
+            "--zero-downtime".to_owned(),
+            "--phase".to_owned(),
+            phase.to_owned(),
+            "--plan-id".to_owned(),
+            plan_id.to_owned(),
+        ]
+    };
+    let run = |args: &[String]| {
+        Command::new(binary())
+            .args(args)
+            .env("DATABASE_URL", &database_url)
+            .env_remove("ZELYRA_DATABASE_MAIN_URL")
+            .output()
+            .unwrap()
+    };
+    let plan_output = Command::new(binary())
+        .args([
+            "db",
+            "plan",
+            source.to_str().unwrap(),
+            "--zero-downtime",
+            "--format=json",
+        ])
+        .env("DATABASE_URL", &database_url)
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .output()
+        .unwrap();
+    assert!(
+        plan_output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&plan_output.stdout),
+        String::from_utf8_lossy(&plan_output.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&plan_output.stdout).unwrap();
+    let plan_id = plan["plan_id"].as_str().unwrap();
+    assert!(plan["unsupported"].as_array().unwrap().is_empty());
+
+    let bad_plan_id = format!("sha256:{}", "0".repeat(64));
+    let bad_plan = arguments("expand", &bad_plan_id);
+    let refused = run(&bad_plan);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("reviewed zero-downtime plan id"),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let history_table_count_query = if postgres {
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public' AND table_name='_zelyra_zero_downtime_migrations'"
+    } else {
+        "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='_zelyra_zero_downtime_migrations'"
+    };
+    let history_table_count = if postgres {
+        zelyra_database::query_postgres(&database_url, history_table_count_query).unwrap()
+    } else {
+        zelyra_database::query_mariadb(&database_url, history_table_count_query).unwrap()
+    };
+    assert_eq!(
+        history_table_count.trim(),
+        "0",
+        "wrong plan id must not mutate the database"
+    );
+
+    let expand = arguments("expand", plan_id);
+    let expanded = run(&expand);
+    assert!(
+        expanded.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&expanded.stdout),
+        String::from_utf8_lossy(&expanded.stderr)
+    );
+    let expanded_schema = match backend {
+        zelyra_database::Backend::Postgres => {
+            zelyra_database::inspect_postgres(&database_url).unwrap()
+        }
+        zelyra_database::Backend::MariaDb => {
+            zelyra_database::inspect_mariadb(&database_url).unwrap()
+        }
+        zelyra_database::Backend::Sqlite => unreachable!(),
+    };
+    let status_column = expanded_schema
+        .tables
+        .iter()
+        .find(|candidate| candidate.name == table)
+        .unwrap()
+        .columns
+        .iter()
+        .find(|column| column.name == "status")
+        .unwrap();
+    assert!(status_column.nullable);
+
+    let delay_trigger = format!("zelyra_zdt_delay_{}_{}", std::process::id(), suffix);
+    if postgres {
+        zelyra_database::apply_postgres(
+            &database_url,
+            &format!(
+                "CREATE FUNCTION {delay_trigger}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.005); RETURN NEW; END $$; CREATE TRIGGER {delay_trigger} BEFORE UPDATE ON {quoted_table} FOR EACH ROW EXECUTE FUNCTION {delay_trigger}();"
+            ),
+        )
+        .unwrap();
+    } else {
+        zelyra_database::apply_mariadb(
+            &database_url,
+            &format!(
+                "CREATE TRIGGER `{delay_trigger}` BEFORE UPDATE ON {quoted_table} FOR EACH ROW SET @zelyra_test_delay = SLEEP(0.005);"
+            ),
+        )
+        .unwrap();
+    }
+    let backfill = arguments("backfill", plan_id);
+    let mut backfill_command = Command::new(binary());
+    backfill_command
+        .args(&backfill)
+        .env("DATABASE_URL", &database_url)
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut backfill_child = spawn_in_process_group(&mut backfill_command).unwrap();
+    let mut interrupted_after_committed_batch = false;
+    for _ in 0..300 {
+        if backfill_child.try_wait().unwrap().is_some() {
+            break;
+        }
+        let batch_query = format!(
+            "SELECT completed_batches FROM _zelyra_zero_downtime_migrations WHERE plan_id='{}'",
+            plan_id
+        );
+        let batch_output = if postgres {
+            zelyra_database::query_postgres(&database_url, &batch_query).unwrap()
+        } else {
+            zelyra_database::query_mariadb(&database_url, &batch_query).unwrap()
+        };
+        let committed_batches = batch_output
+            .lines()
+            .find_map(|line| line.trim().parse::<u64>().ok())
+            .unwrap_or_default();
+        if committed_batches > 0 && backfill_child.try_wait().unwrap().is_none() {
+            interrupted_after_committed_batch = kill_process_group(&backfill_child);
+            if interrupted_after_committed_batch {
+                let _ = backfill_child.wait();
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if backfill_child.try_wait().unwrap().is_none() {
+        interrupted_after_committed_batch = kill_process_group(&backfill_child);
+        if interrupted_after_committed_batch {
+            let _ = backfill_child.wait();
+        }
+    }
+    #[cfg(unix)]
+    if !interrupted_after_committed_batch {
+        let output = backfill_child.wait_with_output().unwrap();
+        panic!(
+            "backfill finished before the test could terminate its process group (status: {:?}); stdout: {}; stderr: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let interrupted_batches = {
+        let query = format!(
+            "SELECT completed_batches FROM _zelyra_zero_downtime_migrations WHERE plan_id='{}'",
+            plan_id
+        );
+        let output = if postgres {
+            zelyra_database::query_postgres(&database_url, &query).unwrap()
+        } else {
+            zelyra_database::query_mariadb(&database_url, &query).unwrap()
+        };
+        output
+            .lines()
+            .find_map(|line| line.trim().parse::<u64>().ok())
+            .unwrap_or_default()
+    };
+    assert!(interrupted_batches > 0);
+    if postgres {
+        zelyra_database::apply_postgres(
+            &database_url,
+            &format!(
+                "DROP TRIGGER {delay_trigger} ON {quoted_table}; DROP FUNCTION {delay_trigger}();"
+            ),
+        )
+        .unwrap();
+    } else {
+        zelyra_database::apply_mariadb(&database_url, &format!("DROP TRIGGER `{delay_trigger}`"))
+            .unwrap();
+    }
+    let mut backfill_complete = false;
+    for _ in 0..4 {
+        let output = run(&backfill);
+        assert!(
+            output.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let phase_query = format!(
+            "SELECT phase_index FROM _zelyra_zero_downtime_migrations WHERE plan_id='{}'",
+            plan_id
+        );
+        let phase_output = if postgres {
+            zelyra_database::query_postgres(&database_url, &phase_query).unwrap()
+        } else {
+            zelyra_database::query_mariadb(&database_url, &phase_query).unwrap()
+        };
+        let phase_index = phase_output
+            .lines()
+            .find_map(|line| line.trim().parse::<usize>().ok())
+            .unwrap_or_default();
+        if phase_index >= 2 {
+            backfill_complete = true;
+            break;
+        }
+    }
+    assert!(
+        backfill_complete,
+        "bounded backfill did not finish after resumption"
+    );
+    let resume_noop = run(&backfill);
+    assert!(resume_noop.status.success());
+    assert!(String::from_utf8_lossy(&resume_noop.stdout).contains("already complete"));
+    let remaining =
+        zelyra_database::count_null_values(&database_url, backend, &table, "status").unwrap();
+    assert_eq!(remaining, 0);
+
+    let contract = arguments("contract", plan_id);
+    let missing_confirmation = run(&contract);
+    assert_eq!(missing_confirmation.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing_confirmation.stderr).contains("--confirm-contract"));
+    let mut confirmed_contract = contract;
+    confirmed_contract.push("--confirm-contract".to_owned());
+    let contracted = run(&confirmed_contract);
+    assert!(
+        contracted.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&contracted.stdout),
+        String::from_utf8_lossy(&contracted.stderr)
+    );
+    let final_schema = match backend {
+        zelyra_database::Backend::Postgres => {
+            zelyra_database::inspect_postgres(&database_url).unwrap()
+        }
+        zelyra_database::Backend::MariaDb => {
+            zelyra_database::inspect_mariadb(&database_url).unwrap()
+        }
+        zelyra_database::Backend::Sqlite => unreachable!(),
+    };
+    assert!(
+        !final_schema
+            .tables
+            .iter()
+            .find(|candidate| candidate.name == table)
+            .unwrap()
+            .columns
+            .iter()
+            .find(|column| column.name == "status")
+            .unwrap()
+            .nullable
+    );
+
+    let history_args = vec![
+        "db".to_owned(),
+        "history".to_owned(),
+        source.to_string_lossy().into_owned(),
+        "--format=json".to_owned(),
+    ];
+    let history = run(&history_args);
+    assert!(history.status.success());
+    let entries: serde_json::Value = serde_json::from_slice(&history.stdout).unwrap();
+    assert!(entries.as_array().unwrap().iter().any(|entry| {
+        entry["migration_kind"] == "zero_downtime"
+            && entry["plan_id"] == plan_id
+            && entry["status"] == "applied"
+            && entry["phase_index"] == 3
+            && entry["completed_batches"].as_u64().unwrap_or_default() > 0
+    }));
+    let drop = format!("DROP TABLE {quoted_table}");
+    if postgres {
+        zelyra_database::apply_postgres(&database_url, &drop).unwrap();
+    } else {
+        zelyra_database::apply_mariadb(&database_url, &drop).unwrap();
+    }
 }
 
 #[test]
@@ -5836,6 +6478,229 @@ test "undeclared filesystem read is rejected" {
         "{}",
         String::from_utf8_lossy(&cap_fail.stderr)
     );
+
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn optional_smt_verification_is_bounded_and_never_upgrades_solver_output_to_proven() {
+    let source = r#"
+fn supported(amount: Int) requires { amount > 0 } { }
+fn unsupported(x: String) requires { x == "ok" } { }
+fn main() { }
+"#;
+    let (directory, path) = temporary_project_source("optional-smt", source);
+    let marker = directory.join("solver-was-run");
+    let _unused_solver = temporary_solver(
+        &directory,
+        "unused-solver",
+        &format!(
+            "touch {}\ncat >/dev/null\nprintf 'sat\\n'",
+            marker.display()
+        ),
+    );
+
+    let without_solver = run(&["verify", path.to_str().unwrap(), "--json"]);
+    assert!(
+        without_solver.status.success(),
+        "{}",
+        String::from_utf8_lossy(&without_solver.stderr)
+    );
+    let legacy_json: serde_json::Value = serde_json::from_slice(&without_solver.stdout).unwrap();
+    assert!(legacy_json.is_array());
+    assert!(
+        !marker.exists(),
+        "solver must not start unless explicitly selected"
+    );
+
+    let sat_solver = temporary_solver(&directory, "sat-solver", "cat >/dev/null\nprintf 'sat\\n'");
+    let sat = Command::new(binary())
+        .args([
+            "verify",
+            path.to_str().unwrap(),
+            "--smt-solver",
+            sat_solver.to_str().unwrap(),
+            "--smt-solver-version",
+            "test-1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sat.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sat.stderr)
+    );
+    let sat_json: serde_json::Value = serde_json::from_slice(&sat.stdout).unwrap();
+    assert_eq!(sat_json["schema_version"], 1);
+    let reports = sat_json["smt_preconditions"].as_array().unwrap();
+    let supported = reports
+        .iter()
+        .find(|report| report["function"] == "supported")
+        .unwrap();
+    assert_eq!(supported["status"], "SAT");
+    assert_eq!(supported["evidence_class"], "ASSUMED");
+    assert_eq!(supported["solver"]["version"], "test-1");
+    assert!(supported["trust_assumption"]
+        .as_str()
+        .unwrap()
+        .contains("not independently proof-checked"));
+    let unsupported = reports
+        .iter()
+        .find(|report| report["function"] == "unsupported")
+        .unwrap();
+    assert_eq!(unsupported["status"], "UNSUPPORTED");
+    assert_eq!(unsupported["evidence_class"], "UNVERIFIED");
+
+    let unsat_solver = temporary_solver(
+        &directory,
+        "unsat-solver",
+        "cat >/dev/null\nprintf 'unsat\\n'",
+    );
+    let unsat = Command::new(binary())
+        .args([
+            "verify",
+            path.to_str().unwrap(),
+            "--smt-solver",
+            unsat_solver.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let unsat_json: serde_json::Value = serde_json::from_slice(&unsat.stdout).unwrap();
+    assert_eq!(unsat_json["smt_preconditions"][0]["status"], "UNSAT");
+    assert_eq!(
+        unsat_json["smt_preconditions"][0]["evidence_class"],
+        "ASSUMED"
+    );
+
+    let unknown_solver = temporary_solver(
+        &directory,
+        "unknown-solver",
+        "cat >/dev/null\nprintf 'unknown\\n'",
+    );
+    let unknown = Command::new(binary())
+        .args([
+            "verify",
+            path.to_str().unwrap(),
+            "--smt-solver",
+            unknown_solver.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let unknown_json: serde_json::Value = serde_json::from_slice(&unknown.stdout).unwrap();
+    assert_eq!(unknown_json["smt_preconditions"][0]["status"], "UNKNOWN");
+    assert_eq!(
+        unknown_json["smt_preconditions"][0]["evidence_class"],
+        "UNVERIFIED"
+    );
+
+    let timeout_solver = temporary_solver(&directory, "timeout-solver", "exec sleep 1");
+    let timeout = Command::new(binary())
+        .args([
+            "verify",
+            path.to_str().unwrap(),
+            "--smt-solver",
+            timeout_solver.to_str().unwrap(),
+            "--smt-timeout-ms",
+            "25",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let timeout_json: serde_json::Value = serde_json::from_slice(&timeout.stdout).unwrap();
+    assert_eq!(timeout_json["smt_preconditions"][0]["status"], "TIMEOUT");
+    assert_eq!(
+        timeout_json["smt_preconditions"][0]["evidence_class"],
+        "UNVERIFIED"
+    );
+
+    let malformed_solver = temporary_solver(
+        &directory,
+        "malformed-solver",
+        "cat >/dev/null\nprintf 'sat\\nextra\\n'",
+    );
+    let malformed = Command::new(binary())
+        .args([
+            "verify",
+            path.to_str().unwrap(),
+            "--smt-solver",
+            malformed_solver.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let malformed_json: serde_json::Value = serde_json::from_slice(&malformed.stdout).unwrap();
+    assert_eq!(
+        malformed_json["smt_preconditions"][0]["status"],
+        "MALFORMED_RESPONSE"
+    );
+    assert_eq!(
+        malformed_json["smt_preconditions"][0]["evidence_class"],
+        "UNVERIFIED"
+    );
+
+    let oversized_solver = temporary_solver(
+        &directory,
+        "oversized-solver",
+        "cat >/dev/null\ndd if=/dev/zero bs=70000 count=1 2>/dev/null",
+    );
+    let oversized = Command::new(binary())
+        .args([
+            "verify",
+            path.to_str().unwrap(),
+            "--smt-solver",
+            oversized_solver.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let oversized_json: serde_json::Value = serde_json::from_slice(&oversized.stdout).unwrap();
+    assert_eq!(
+        oversized_json["smt_preconditions"][0]["status"],
+        "MALFORMED_RESPONSE"
+    );
+    assert_eq!(
+        oversized_json["smt_preconditions"][0]["evidence_class"],
+        "UNVERIFIED"
+    );
+    assert!(oversized_json["smt_preconditions"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("64 KiB"));
+
+    let failing_solver = temporary_solver(&directory, "failing-solver", "cat >/dev/null\nexit 2");
+    let failing = Command::new(binary())
+        .args([
+            "verify",
+            path.to_str().unwrap(),
+            "--smt-solver",
+            failing_solver.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let failing_json: serde_json::Value = serde_json::from_slice(&failing.stdout).unwrap();
+    assert_eq!(
+        failing_json["smt_preconditions"][0]["status"],
+        "SOLVER_ERROR"
+    );
+    assert_eq!(
+        failing_json["smt_preconditions"][0]["evidence_class"],
+        "UNVERIFIED"
+    );
+
+    let invalid_timeout = run(&[
+        "verify",
+        path.to_str().unwrap(),
+        "--smt-solver",
+        sat_solver.to_str().unwrap(),
+        "--smt-timeout-ms",
+        "0",
+    ]);
+    assert_eq!(invalid_timeout.status.code(), Some(2));
 
     fs::remove_dir_all(directory).unwrap();
 }

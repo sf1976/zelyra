@@ -10,6 +10,8 @@ use crate::{execute_mariadb_query, DatabaseError, MariaDbTransaction, Query, Que
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod postgres;
+
 /// Maximum encoded JSON payload accepted by the current outbox slice.
 /// The larger bound accommodates base64 encoded PDF attachments while keeping
 /// transactional mail events explicitly bounded.
@@ -155,6 +157,86 @@ pub enum OutboxWorkerResult {
     LeaseLost { event_id: String, attempts: u8 },
 }
 
+/// Backend-neutral explicit outbox setup. The database URL selects MariaDB or
+/// PostgreSQL; no table is created until this function is called.
+pub fn ensure_outbox(database_url: &str) -> Result<(), DatabaseError> {
+    ensure_mariadb_outbox(database_url)
+}
+
+/// Idempotently enqueue a validated event using the backend selected by the
+/// database URL.
+pub fn enqueue_event_once(database_url: &str, event: &OutboxEvent) -> Result<(), DatabaseError> {
+    enqueue_mariadb_event_once(database_url, event)
+}
+
+/// Claim and dispatch at most one due event using the configured backend.
+pub fn run_outbox_once(
+    database_url: &str,
+    handlers: &OutboxHandlerRegistry,
+    lease_token: &str,
+    lease_seconds: u64,
+) -> Result<OutboxWorkerResult, DatabaseError> {
+    run_mariadb_outbox_once(database_url, handlers, lease_token, lease_seconds)
+}
+
+/// Claim one event of the registered types for one project with the configured
+/// backend.
+pub fn run_outbox_once_for_project(
+    database_url: &str,
+    handlers: &OutboxHandlerRegistry,
+    lease_token: &str,
+    lease_seconds: u64,
+    project_id: &str,
+) -> Result<OutboxWorkerResult, DatabaseError> {
+    run_mariadb_outbox_once_for_project(
+        database_url,
+        handlers,
+        lease_token,
+        lease_seconds,
+        project_id,
+    )
+}
+
+/// Read bounded metadata for the configured backend without returning payloads.
+pub fn inspect_outbox(
+    database_url: &str,
+    limit: usize,
+) -> Result<Vec<OutboxEventSummary>, DatabaseError> {
+    inspect_mariadb_outbox(database_url, limit)
+}
+
+/// Read a bounded metadata page for the configured backend.
+pub fn inspect_outbox_page(
+    database_url: &str,
+    limit: usize,
+    offset: usize,
+) -> Result<OutboxInspectionPage, DatabaseError> {
+    inspect_mariadb_outbox_page(database_url, limit, offset)
+}
+
+/// Read one project's durable schedule metadata using the configured backend.
+pub fn inspect_schedule_jobs_page(
+    database_url: &str,
+    project_id: &str,
+    limit: usize,
+    offset: usize,
+) -> Result<OutboxInspectionPage, DatabaseError> {
+    inspect_mariadb_schedule_jobs_page(database_url, project_id, limit, offset)
+}
+
+/// Explicitly release an exhausted event for operator-approved recovery.
+pub fn requeue_exhausted_event(database_url: &str, event_id: &str) -> Result<bool, DatabaseError> {
+    requeue_exhausted_mariadb_event(database_url, event_id)
+}
+
+/// Cancel pending unleased schedule occurrences for one project.
+pub fn cancel_pending_schedule_jobs(
+    database_url: &str,
+    project_id: &str,
+) -> Result<(), DatabaseError> {
+    cancel_pending_mariadb_schedule_jobs(database_url, project_id)
+}
+
 /// Claim and dispatch at most one due event. This function never starts a
 /// background thread or loop; callers explicitly decide when to invoke it.
 /// `lease_token` must be unpredictable and unique for this claim attempt.
@@ -272,9 +354,12 @@ impl OutboxEvent {
     }
 }
 
-/// Explicitly create the local MariaDB outbox table if it does not exist.
+/// Explicitly create the local outbox table if it does not exist.
 /// This DDL must be run during setup or migration, not implicitly per request.
 pub fn ensure_mariadb_outbox(database_url: &str) -> Result<(), DatabaseError> {
+    if crate::is_postgres_url(database_url) {
+        return postgres::ensure(database_url);
+    }
     execute_mariadb_query(
         database_url,
         "CREATE TABLE IF NOT EXISTS `_zelyra_outbox` (\
@@ -368,6 +453,16 @@ pub fn enqueue_mariadb_event(
     Ok(())
 }
 
+/// Insert an event on a PostgreSQL [`DecisionTransaction`]. The call must be
+/// made inside the same transaction as the business mutation that caused the
+/// event; an error rolls back both operations.
+pub fn enqueue_postgres_event(
+    transaction: &mut crate::DecisionTransaction<'_>,
+    event: &OutboxEvent,
+) -> Result<(), DatabaseError> {
+    postgres::enqueue(transaction, event)
+}
+
 /// Idempotently insert an event under a deterministic event ID. Reusing an ID
 /// with a different type or payload is rejected so a collision or caller bug
 /// cannot silently change the meaning of queued work.
@@ -375,6 +470,9 @@ pub fn enqueue_mariadb_event_once(
     database_url: &str,
     event: &OutboxEvent,
 ) -> Result<(), DatabaseError> {
+    if crate::is_postgres_url(database_url) {
+        return postgres::enqueue_once(database_url, event);
+    }
     validate_event_id(&event.id)?;
     validate_event_type(&event.event_type)?;
     if event.payload_json.len() > MAX_EVENT_PAYLOAD_BYTES
@@ -438,6 +536,15 @@ fn claim_mariadb_event_for_types(
     event_types: Option<&[String]>,
     project_id: Option<&str>,
 ) -> Result<Option<ClaimedOutboxEvent>, DatabaseError> {
+    if crate::is_postgres_url(database_url) {
+        return postgres::claim(
+            database_url,
+            lease_token,
+            lease_seconds,
+            event_types,
+            project_id,
+        );
+    }
     validate_lease_token(lease_token)?;
     validate_lease_duration(lease_seconds)?;
     if event_types.is_some_and(|types| types.is_empty()) {
@@ -570,6 +677,9 @@ pub fn acknowledge_mariadb_event(
     event_id: &str,
     lease_token: &str,
 ) -> Result<bool, DatabaseError> {
+    if crate::is_postgres_url(database_url) {
+        return postgres::acknowledge(database_url, event_id, lease_token);
+    }
     validate_event_id(event_id)?;
     validate_lease_token(lease_token)?;
     crate::with_mariadb_transaction(database_url, |transaction| {
@@ -614,6 +724,9 @@ pub fn renew_mariadb_event_lease(
     lease_token: &str,
     lease_seconds: u64,
 ) -> Result<bool, DatabaseError> {
+    if crate::is_postgres_url(database_url) {
+        return postgres::renew(database_url, event_id, lease_token, lease_seconds);
+    }
     validate_event_id(event_id)?;
     validate_lease_token(lease_token)?;
     validate_lease_duration(lease_seconds)?;
@@ -661,6 +774,9 @@ pub fn fail_mariadb_event(
     event_id: &str,
     lease_token: &str,
 ) -> Result<bool, DatabaseError> {
+    if crate::is_postgres_url(database_url) {
+        return postgres::fail(database_url, event_id, lease_token);
+    }
     validate_event_id(event_id)?;
     validate_lease_token(lease_token)?;
     crate::with_mariadb_transaction(database_url, |transaction| {
@@ -721,6 +837,9 @@ pub fn cancel_mariadb_event(
     event_id: &str,
     lease_token: &str,
 ) -> Result<bool, DatabaseError> {
+    if crate::is_postgres_url(database_url) {
+        return postgres::cancel(database_url, event_id, lease_token);
+    }
     validate_event_id(event_id)?;
     validate_lease_token(lease_token)?;
     crate::with_mariadb_transaction(database_url, |transaction| {
@@ -760,6 +879,9 @@ pub fn cancel_pending_mariadb_schedule_jobs(
     database_url: &str,
     project_id: &str,
 ) -> Result<(), DatabaseError> {
+    if crate::is_postgres_url(database_url) {
+        return postgres::cancel_pending_schedule_jobs(database_url, project_id);
+    }
     validate_project_identity(project_id)?;
     let table = execute_mariadb_query(
         database_url,
@@ -806,6 +928,9 @@ pub fn requeue_exhausted_mariadb_event(
     database_url: &str,
     event_id: &str,
 ) -> Result<bool, DatabaseError> {
+    if crate::is_postgres_url(database_url) {
+        return postgres::requeue(database_url, event_id);
+    }
     validate_event_id(event_id)?;
     crate::with_mariadb_transaction(database_url, |transaction| {
         let result = transaction.execute(&Query {
@@ -870,6 +995,9 @@ fn inspect_mariadb_outbox_page_filtered(
     event_type: Option<&str>,
     project_id: Option<&str>,
 ) -> Result<OutboxInspectionPage, DatabaseError> {
+    if crate::is_postgres_url(database_url) {
+        return postgres::inspect(database_url, limit, offset, event_type, project_id);
+    }
     if !(1..=MAX_OUTBOX_INSPECTION_LIMIT).contains(&limit) {
         return Err(DatabaseError {
             message: format!(
@@ -1141,8 +1269,10 @@ fn validate_lease_duration(seconds: u64) -> Result<(), DatabaseError> {
 mod tests {
     use super::*;
     use std::env;
+    use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
     // These integration tests share the configured MariaDB outbox. Keeping
@@ -1737,5 +1867,360 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires ZELYRA_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    fn postgres_outbox_transactions_retries_and_crash_recovery() {
+        let database_url = env::var("ZELYRA_TEST_DATABASE_URL")
+            .expect("disposable PostgreSQL database URL required");
+        if let Ok(event_type) = env::var("ZELYRA_OUTBOX_CRASH_EVENT_TYPE") {
+            let mut handlers = OutboxHandlerRegistry::default();
+            handlers
+                .register(event_type, |_, _| std::process::abort())
+                .unwrap();
+            let _ = run_mariadb_outbox_once(&database_url, &handlers, "outbox-crash-child", 30);
+            panic!("crash-injection handler unexpectedly returned");
+        }
+
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let effect_table = format!("zelyra_outbox_pg_effect_{suffix}");
+        ensure_mariadb_outbox(&database_url).unwrap();
+        let inspected_schema = crate::inspect_postgres(&database_url).unwrap();
+        assert!(
+            inspected_schema
+                .tables
+                .iter()
+                .all(|table| table.name != "_zelyra_outbox"),
+            "the runtime-owned outbox must not appear in application schema inspection"
+        );
+        crate::execute_query(
+            &database_url,
+            &format!(
+                "CREATE TABLE {effect_table} (event_id VARCHAR(128) PRIMARY KEY NOT NULL, value TEXT NOT NULL)"
+            ),
+            Vec::new(),
+        )
+        .unwrap();
+        struct Cleanup<'a> {
+            database_url: &'a str,
+            effect_table: String,
+            event_ids: Vec<String>,
+        }
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                for event_id in &self.event_ids {
+                    let _ = crate::execute_query(
+                        self.database_url,
+                        "DELETE FROM \"_zelyra_outbox\" WHERE event_id = :event_id",
+                        vec![("event_id".into(), QueryValue::String(event_id.clone()))],
+                    );
+                }
+                let _ = crate::execute_query(
+                    self.database_url,
+                    &format!("DROP TABLE IF EXISTS {}", self.effect_table),
+                    Vec::new(),
+                );
+            }
+        }
+        let mut cleanup = Cleanup {
+            database_url: &database_url,
+            effect_table: effect_table.clone(),
+            event_ids: Vec::new(),
+        };
+
+        let committed = OutboxEvent::new(
+            format!("outbox-pg-commit-{suffix}"),
+            "test.postgres.commit",
+            &serde_json::json!({"value": "committed"}),
+        )
+        .unwrap();
+        cleanup.event_ids.push(committed.id.clone());
+        crate::with_decision_transaction(&database_url, |transaction| {
+            transaction.execute(&Query {
+                sql: format!(
+                    "INSERT INTO {effect_table} (event_id, value) VALUES (:event_id, 'committed')"
+                ),
+                params: vec![("event_id".into(), QueryValue::String(committed.id.clone()))],
+            })?;
+            enqueue_postgres_event(transaction, &committed)
+        })
+        .unwrap();
+        let committed_counts = crate::execute_query(
+            &database_url,
+            &format!(
+                "SELECT (SELECT COUNT(*) FROM {effect_table} WHERE event_id = :event_id), \
+                 (SELECT COUNT(*) FROM \"_zelyra_outbox\" WHERE event_id = :event_id)"
+            ),
+            vec![("event_id".into(), QueryValue::String(committed.id.clone()))],
+        )
+        .unwrap();
+        assert_eq!(committed_counts.rows[0], ["1".to_owned(), "1".to_owned()]);
+
+        let rolled_back = OutboxEvent::new(
+            format!("outbox-pg-rollback-{suffix}"),
+            "test.postgres.rollback",
+            &serde_json::json!({"value": "rolled-back"}),
+        )
+        .unwrap();
+        cleanup.event_ids.push(rolled_back.id.clone());
+        let rolled_back_result = crate::with_decision_transaction::<()>(
+            &database_url,
+            |transaction| {
+                transaction.execute(&Query {
+                    sql: format!("INSERT INTO {effect_table} (event_id, value) VALUES (:event_id, 'rolled-back')"),
+                    params: vec![("event_id".into(), QueryValue::String(rolled_back.id.clone()))],
+                })?;
+                enqueue_postgres_event(transaction, &rolled_back)?;
+                Err(DatabaseError {
+                    message: "injected PostgreSQL outbox rollback".into(),
+                })
+            },
+        );
+        assert!(rolled_back_result.is_err());
+        let rolled_back_counts = crate::execute_query(
+            &database_url,
+            &format!(
+                "SELECT (SELECT COUNT(*) FROM {effect_table} WHERE event_id = :event_id), \
+                 (SELECT COUNT(*) FROM \"_zelyra_outbox\" WHERE event_id = :event_id)"
+            ),
+            vec![(
+                "event_id".into(),
+                QueryValue::String(rolled_back.id.clone()),
+            )],
+        )
+        .unwrap();
+        assert_eq!(rolled_back_counts.rows[0], ["0".to_owned(), "0".to_owned()]);
+
+        let stable = OutboxEvent::new(
+            format!("outbox-pg-once-{suffix}"),
+            "test.postgres.once",
+            &serde_json::json!({"key": suffix.to_string()}),
+        )
+        .unwrap();
+        cleanup.event_ids.push(stable.id.clone());
+        enqueue_mariadb_event_once(&database_url, &stable).unwrap();
+        enqueue_mariadb_event_once(&database_url, &stable).unwrap();
+        let collision = OutboxEvent::new(
+            &stable.id,
+            &stable.event_type,
+            &serde_json::json!({"key": "different"}),
+        )
+        .unwrap();
+        assert!(enqueue_mariadb_event_once(&database_url, &collision).is_err());
+
+        let worker_event = OutboxEvent::new(
+            format!("outbox-pg-worker-{suffix}"),
+            "test.postgres.worker",
+            &serde_json::json!({"ready": true}),
+        )
+        .unwrap();
+        cleanup.event_ids.push(worker_event.id.clone());
+        enqueue_mariadb_event_once(&database_url, &worker_event).unwrap();
+        let worker_event_id = worker_event.id.clone();
+        let mut handlers = OutboxHandlerRegistry::default();
+        handlers
+            .register(worker_event.event_type.clone(), move |event, context| {
+                assert_eq!(event.id, worker_event_id);
+                assert!(context.renew_lease().unwrap());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            run_mariadb_outbox_once(&database_url, &handlers, "outbox-pg-worker", 30).unwrap(),
+            OutboxWorkerResult::Delivered {
+                event_id: worker_event.id.clone(),
+                attempts: 1,
+            }
+        );
+
+        let race_event = OutboxEvent::new(
+            format!("outbox-pg-race-{suffix}"),
+            "test.postgres.race",
+            &serde_json::json!({"race": true}),
+        )
+        .unwrap();
+        cleanup.event_ids.push(race_event.id.clone());
+        enqueue_event_once(&database_url, &race_event).unwrap();
+        let race_types = vec![race_event.event_type.clone()];
+        let (first, second) = std::thread::scope(|scope| {
+            let first_url = database_url.clone();
+            let second_url = database_url.clone();
+            let first_types = race_types.clone();
+            let second_types = race_types.clone();
+            let first = scope.spawn(move || {
+                claim_mariadb_event_for_types(
+                    &first_url,
+                    "outbox-pg-race-first",
+                    30,
+                    Some(&first_types),
+                    None,
+                )
+            });
+            let second = scope.spawn(move || {
+                claim_mariadb_event_for_types(
+                    &second_url,
+                    "outbox-pg-race-second",
+                    30,
+                    Some(&second_types),
+                    None,
+                )
+            });
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        let race_claims = [first.unwrap(), second.unwrap()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        assert_eq!(race_claims.len(), 1, "one PostgreSQL claim must win");
+        assert_eq!(race_claims[0].event.id, race_event.id);
+        assert!(acknowledge_mariadb_event(
+            &database_url,
+            &race_event.id,
+            &race_claims[0].lease_token,
+        )
+        .unwrap());
+
+        let retry = OutboxEvent::new(
+            format!("outbox-pg-retry-{suffix}"),
+            "test.postgres.retry",
+            &serde_json::json!({"retry": true}),
+        )
+        .unwrap();
+        cleanup.event_ids.push(retry.id.clone());
+        enqueue_mariadb_event_once(&database_url, &retry).unwrap();
+        let retry_types = vec![retry.event_type.clone()];
+        let mut claim = claim_mariadb_event_for_types(
+            &database_url,
+            "outbox-pg-retry-first",
+            30,
+            Some(&retry_types),
+            None,
+        )
+        .unwrap()
+        .expect("PostgreSQL retry event should be claimable");
+        assert!(fail_mariadb_event(&database_url, &retry.id, &claim.lease_token).unwrap());
+        for expected_attempt in 2..=MAX_DELIVERY_ATTEMPTS {
+            crate::execute_query(
+                &database_url,
+                "UPDATE \"_zelyra_outbox\" SET available_at = CURRENT_TIMESTAMP WHERE event_id = :event_id",
+                vec![("event_id".into(), QueryValue::String(retry.id.clone()))],
+            )
+            .unwrap();
+            claim = claim_mariadb_event_for_types(
+                &database_url,
+                &format!("outbox-pg-retry-{expected_attempt}"),
+                30,
+                Some(&retry_types),
+                None,
+            )
+            .unwrap()
+            .expect("PostgreSQL failed event should become claimable");
+            assert_eq!(claim.attempts, expected_attempt);
+            assert!(fail_mariadb_event(&database_url, &retry.id, &claim.lease_token).unwrap());
+        }
+        assert!(claim_mariadb_event_for_types(
+            &database_url,
+            "outbox-pg-retry-exhausted",
+            30,
+            Some(&retry_types),
+            None,
+        )
+        .unwrap()
+        .is_none());
+        assert!(requeue_exhausted_mariadb_event(&database_url, &retry.id).unwrap());
+
+        let crash = OutboxEvent::new(
+            format!("outbox-pg-crash-{suffix}"),
+            format!("test.postgres.crash{suffix}"),
+            &serde_json::json!({"crash": true}),
+        )
+        .unwrap();
+        cleanup.event_ids.push(crash.id.clone());
+        enqueue_mariadb_event_once(&database_url, &crash).unwrap();
+        let crash_status = Command::new(env::current_exe().expect("test executable path"))
+            .args([
+                "--exact",
+                "outbox::tests::postgres_outbox_transactions_retries_and_crash_recovery",
+                "--ignored",
+            ])
+            .env("ZELYRA_OUTBOX_CRASH_EVENT_TYPE", &crash.event_type)
+            .env("ZELYRA_TEST_DATABASE_URL", &database_url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("PostgreSQL outbox crash child should start");
+        assert!(
+            !crash_status.success(),
+            "crash handler must abort the child"
+        );
+        crate::execute_query(
+            &database_url,
+            "UPDATE \"_zelyra_outbox\" SET lease_until = CURRENT_TIMESTAMP - INTERVAL '1 second' WHERE event_id = :event_id",
+            vec![("event_id".into(), QueryValue::String(crash.id.clone()))],
+        )
+        .unwrap();
+        let crash_types = vec![crash.event_type.clone()];
+        let recovered = claim_mariadb_event_for_types(
+            &database_url,
+            "outbox-pg-crash-recovered",
+            30,
+            Some(&crash_types),
+            None,
+        )
+        .unwrap()
+        .expect("expired PostgreSQL lease should be reclaimed after process crash");
+        assert_eq!(recovered.event.id, crash.id);
+        assert_eq!(recovered.attempts, 2);
+        assert!(acknowledge_mariadb_event(
+            &database_url,
+            &recovered.event.id,
+            &recovered.lease_token,
+        )
+        .unwrap());
+
+        let project_id = "a".repeat(64);
+        let schedule_event = OutboxEvent::new(
+            format!("outbox-pg-schedule-{suffix}"),
+            SCHEDULE_JOB_EVENT_TYPE,
+            &serde_json::json!({
+                "project_id": project_id,
+                "schedule_name": "daily_report",
+                "scheduled_at": "2026-11-28T14:30:00Z",
+                "fingerprint": "b".repeat(64),
+            }),
+        )
+        .unwrap();
+        cleanup.event_ids.push(schedule_event.id.clone());
+        enqueue_event_once(&database_url, &schedule_event).unwrap();
+        let schedule_page = inspect_schedule_jobs_page(&database_url, &project_id, 25, 0).unwrap();
+        let scheduled = schedule_page
+            .events
+            .iter()
+            .find(|event| event.id == schedule_event.id)
+            .expect("PostgreSQL schedule metadata should be inspectable");
+        assert_eq!(scheduled.schedule_name.as_deref(), Some("daily_report"));
+        assert_eq!(
+            scheduled.scheduled_at.as_deref(),
+            Some("2026-11-28T14:30:00Z")
+        );
+        cancel_pending_schedule_jobs(&database_url, &project_id).unwrap();
+        let cancelled = inspect_outbox_page(&database_url, 200, 0)
+            .unwrap()
+            .events
+            .into_iter()
+            .find(|event| event.id == schedule_event.id)
+            .expect("cancelled PostgreSQL schedule should remain inspectable");
+        assert_eq!(cancelled.status, "cancelled");
+
+        let inspected = inspect_mariadb_outbox_page(&database_url, 200, 0).unwrap();
+        assert!(inspected
+            .events
+            .iter()
+            .any(|event| { event.id == worker_event.id && event.status == "delivered" }));
+        drop(cleanup);
     }
 }

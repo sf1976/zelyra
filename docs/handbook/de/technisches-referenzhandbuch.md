@@ -73,7 +73,7 @@ oder Cargo installiert werden. Das gewählte Archiv wird über HTTPS geladen und
 per SHA-256 geprüft:
 
 ~~~bash
-./install.sh --release v1.0.5
+./install.sh --release v1.8.0
 ~~~
 
 Unter Windows steht `install.ps1` für PowerShell und `install.cmd` für die
@@ -89,7 +89,7 @@ zelyra --version
 Das Release-Archiv unter Windows:
 
 ~~~powershell
-.\install.ps1 -Release v1.0.5
+.\install.ps1 -Release v1.8.0
 ~~~
 
 Danach:
@@ -329,18 +329,13 @@ Capabilities, bevor du ein Programm mit `zelyra run <file.zyl>` ausführst.
 Formatierung, ohne die Datei zu ändern. `zelyra verify <file.zyl>` führt die
 unterstützten Vertrags- und Invariantenprüfungen aus.
 
-Die aktuelle CLI-Referenz führt keinen Unterbefehl `zelyra test` auf.
-Projektbezogene Testroutinen kannst du in einer ausführbaren Quelldatei
-ablegen und mit `zelyra run` starten; assertionsbasierte Prüfungen beschreibt
-Kapitel 19. Ebenso dokumentiert die Referenz kein separates Programm
-`zelyrac build`: Der Compiler wird über `zelyra check` und `zelyra run`
-aufgerufen.
-
-LSP steht für Language Server Protocol und bezeichnet den Standard für die
-Kommunikation zwischen Editor und Sprachserver. Der dokumentierte Einstieg in
-den Editor ist `zelyra editor`, das Studio lokal startet. Einen separaten
-Unterbefehl `zelyra lsp` führt die aktuelle CLI-Referenz nicht auf.
-
+Seit Version 1.4.0 führt `zelyra test` deklarative Testblöcke aus und
+kann JSON-Berichte erzeugen. `zelyra lsp` startet den Sprachserver über
+Standard-Ein- und -Ausgabe. Mit `zelyra build --bundle` erzeugt Version 1.8.0
+ein prüfbares Deployment-Bundle. Diese Werkzeuge ergänzen `zelyra check`,
+`zelyra run` und `zelyra verify`; ihre unterschiedlichen Garantien und Grenzen
+stehen in den [Release-Notizen 1.4.0](../../release-notes/1.4.0.de.md) und
+[1.8.0](../../release-notes/1.8.0.de.md).
 ## 5. Variablen, Typen und Funktionen
 
 Werte sind standardmäßig unveränderlich:
@@ -2326,10 +2321,11 @@ vom eigenen Zelyra-Lexer und -Parser gelesen, in eigene AST-/HIR-Strukturen
 
 Die Ähnlichkeit bei `fn`, geschweiften Klammern, `if`, `match` oder statischer
 Typisierung ist eine Designentscheidung, aber kein Abstammungsnachweis. Entschei-
-dend sind Grammatik, Semantik und Programmiermodell. Zelyra ist derzeit noch
-ein experimenteller Prototyp; die Eigenständigkeit wächst mit der Umsetzung des
-eigenen Typsystems, der SQL-Prüfung, der Runtime und der Zelyra-spezifischen
-Konstrukte.
+dend sind Grammatik, Semantik und Programmiermodell. Zelyra 1.8.0 ist die
+aktuelle stabile Veröffentlichung einer eigenständigen Sprache; die
+Sprachkompatibilitätslinie bleibt `0.1`. Der aktuelle Umfang und offene
+Erweiterungen sind in der [Release-Chronik](handbuch.md#chronologische-release-folge)
+und der [Roadmap](../../ROADMAP.de.md) getrennt ausgewiesen.
 
 Die Aussagen in diesem Kapitel wurden gegen den aktuellen Quellcode geprüft:
 Lexer und `TokenKind` definieren die Zelyra-Tokens, der Parser erzeugt eigene
@@ -2637,8 +2633,9 @@ fn reserve(stock: Int, amount: Int) -> Int
 
 Rust besitzt hierfür kein direkt eingebautes Äquivalent. `requires` beschreibt
 Vorbedingungen, `ensures` Nachbedingungen. Runtime-Prüfung und formale
-Verifikation sind verschieden: `zelyra verify` kann `PROVEN`, `RUNTIME_CHECK`,
-`UNPROVEN` oder `FAILED` melden. Ein Zugriff auf den alten Wert über `old(...)`
+Verifikation sind verschieden: `zelyra verify` weist den Status einzelner Prüfungen aus. Seit 1.7.0 enthält
+der Bericht zusätzlich die getrennte `evidence_class` mit den sechs
+verbindlichen Klassen; `RUNTIME_CHECK` ist kein Evidenzgrad. Ein Zugriff auf den alten Wert über `old(...)`
 ist nicht implementiert.
 
 ### Capabilities
@@ -2727,9 +2724,10 @@ zusammen gedacht sind.
 4. **Sichere Defaults sind sichtbar:** HTML-Escaping, parametrisierte SQL-
    Werte, CSRF-Schutz, Null-Sicherheit und serverseitige Berechtigungen sind
    keine bloßen Empfehlungen.
-5. **Beweise werden ehrlich bezeichnet:** `PROVEN`, `RUNTIME_CHECK`,
-   `UNPROVEN` und `FAILED` unterscheiden echte statische Beweise von
-   Laufzeitprüfungen und offenen Fällen.
+5. **Evidenz wird abgestuft ausgewiesen:** `evidence_class` unterscheidet
+   `PROVEN`, `ENFORCED`, `TESTED`, `ATTESTED`, `ASSUMED` und `UNVERIFIED`.
+   Ältere Einzelprüfungen können zusätzlich einen eigenen `status` wie
+   `RUNTIME_CHECK` melden; dieser ist keine Evidenzklasse.
 6. **Kurzer Einstieg, vollständige Sprache:** Der deklarative Standardfall ist
    kurz; eigene Funktionen und native SQL bleiben für komplexe Fachlogik
    verfügbar.
@@ -2737,9 +2735,13 @@ zusammen gedacht sind.
    sollen den Lern- und Entwicklungsweg ohne Apache, PHP oder ein verpflichtendes
    Framework-Bündel ermöglichen.
 
-Der aktuelle Stand ist trotzdem ein experimenteller Prototyp. Die Roadmap und
-die einzelnen Statuszeichen sind deshalb wichtiger als eine allgemeine
-Produktbehauptung.
+Zelyra 1.8.0 ist das aktuelle veröffentlichte stabile Release. Das bedeutet
+nicht, dass jede Funktion denselben Evidenzgrad oder dieselbe Backendabdeckung
+hat: Prüfe die jeweilige Funktionsbeschreibung, die
+[Datenbankmatrix](../../database-support.de.md) und die
+[Release-Notizen 1.8.0](../../release-notes/1.8.0.de.md). Version 1.9.0 ist
+noch in Entwicklung; ihre offenen Grenzen stehen in der Roadmap und der
+[Handbuchergänzung](release-1.9.0.md).
 
 ## 22. Unterstützung und technische Nachweise
 
@@ -2747,7 +2749,7 @@ Wähle den Backendpfad anhand der [Datenbankmatrix](https://github.com/sf1976/ze
 
 Diese Nachweise gelten für die genannten Abläufe, nicht für beliebige Datenbankfunktionen. Erweiterte Authentifizierungsmerkmale, Mail-Outbox und Benachrichtigungsbeispiele verwenden vorrangig MariaDB und MySQL.
 
-Installation, Upgrade, Rollback, Migration und Wiederherstellung müssen zur eingesetzten Plattform und Serverversion passen. Prüfsummen, SBOMs und Attestierungen helfen, das Release-Artefakt zuzuordnen. Sie bestätigen nicht die fachliche Korrektheit einer Anwendung. Die [Betriebs- und Prüfziele](https://github.com/sf1976/zelyra/blob/main/docs/release-plans/0.9.9.de.md) verlangen reproduzierbare Proben; ein Ziel allein ist kein bestandener Nachweis.
+Installation, Upgrade, Rollback, Migration und Wiederherstellung müssen zur eingesetzten Plattform und Serverversion passen. Prüfsummen, SBOMs und Attestierungen helfen, das Release-Artefakt zuzuordnen. Sie bestätigen nicht die fachliche Korrektheit einer Anwendung. Die [Release-Notizen 1.8.0](../../release-notes/1.8.0.de.md) dokumentieren die geprüften Artefakte und ihre Grenzen; offene 1.9.0-Nachweise stehen als offen in der [Roadmap](../../ROADMAP.de.md).
 
 Für ein Lernprojekt empfiehlt sich: zuerst `check` und `run`, dann Schema-Vorschau und Plan, danach Seiten/Formulare/CRUD und schließlich Authentifizierung, Mail und Integrationen.
 
@@ -3161,7 +3163,9 @@ Für mehrstufige Authentifizierung unterstützt Zelyra zeitbasierte Einmalkennw�
 
 ## 27. Sprache, Laufzeit und PDF-Mail
 
-Dieses Kapitel dokumentiert die Spracherweiterungen aus Zelyra 1.0.7. Die Version erweitert
+Dieser Abschnitt dokumentiert historisch die Spracherweiterungen aus Zelyra 1.0.7.
+Der aktuelle Stand und die Versionsfolge stehen im [vollständigen Handbuch](handbuch.md#chronologische-release-folge).
+Die Version erweitert
 Sprache und Runtime für gut prüfbare Businesslogik und ergänzt eine lokale,
 serverseitige Text-PDF-Pipeline für Views und transaktionale E-Mail-Anhänge.
 

@@ -2,6 +2,14 @@
 
 ---
 
+> **Version status:** This textbook follows language compatibility line
+> `0.1`. The latest stable compiler release is `1.8.0`; `1.9.0` is still in
+> development. Version numbers in learning examples belong to the sample
+> application unless they are explicitly identified as Zelyra releases. The
+> handbook's [chronological release history](handbook.md#published-versions-in-chronological-order)
+> and the [release notes](../../release-notes/) show when features were
+> actually published.
+
 ## Chapter 1: Welcome to Zelyra
 
 ### 1. What will I learn in this chapter?
@@ -92,10 +100,14 @@ Create a file named `tasks_start.zyl` that cleanly prints the system name and ve
 ```zelyra
 fn main() {
     system_name = "Zelyra TaskManager"
-    app_version = "0.9.9"
+    app_version = "0.1.0"
     print(system_name + " (Version " + app_version + ") started.")
 }
 ```
+
+Here, `app_version` is the sample application's version, not the Zelyra
+compiler version. The learning application starts at `0.1.0` and develops
+through later chapters.
 
 ### 9. Summary
 - Zelyra is a statically typed, secure, and highly readable language designed for business logic, databases, and the web.
@@ -219,7 +231,7 @@ fn main() {
 ### 1. What will I learn in this chapter?
 - System requirements for the Zelyra development environment on Linux, macOS, and Windows.
 - Platform-specific Docker setup and verification with `docker compose version`.
-- How to install Zelyra from source (`./install.sh` / `install.ps1`) or the release archive (`--release v1.0.7`).
+- How to install Zelyra from source (`./install.sh` / `install.ps1`) or the stable `v1.8.0` release archive.
 - Complete compiler version query with `zelyra --version` and environment diagnosis with `zelyra doctor`.
 - The integrated, token-protected web setup assistant (`zelyra setup --web`).
 - Typical permission and port conflicts (such as Docker socket permissions and automatic port selection).
@@ -247,14 +259,14 @@ cd zelyra
 
 Or directly as a precompiled release archive without Rust:
 ```bash
-./install.sh --release v1.0.7
+./install.sh --release v1.8.0
 ```
 
 On Windows (PowerShell):
 ```powershell
 git clone https://github.com/sf1976/zelyra.git
 Set-Location zelyra
-.\install.ps1 -Release v1.0.7
+.\install.ps1 -Release v1.8.0
 ```
 
 **Step 2: Verify version and help**
@@ -263,7 +275,9 @@ zelyra --version
 zelyra --help
 ```
 
-`zelyra --version` outputs the full compiler and package version (for example, `zelyra 1.0.7`). The language compatibility line remains 0.1.
+`zelyra --version` prints the full compiler and package version (for this
+handbook: `zelyra 1.8.0`). The language compatibility line remains `0.1`;
+your application version is recorded separately in `zelyra.toml`.
 
 **Step 3: Verify Docker Compose (for MariaDB projects)**
 ```bash
@@ -303,7 +317,7 @@ only the relative directory exists, the CLI suggests that correction.
 ### 6. Key takeaways
 1. The Zelyra CLI bundles compiler, runner, form checker, web server, and setup assistant in a single tool.
 2. `docker compose version` and `zelyra doctor` verify the health of your environment at any time.
-3. The release can be installed without Rust using `--release v1.0.7`.
+3. The stable `v1.8.0` release can be installed without Rust.
 4. `zelyra setup --web` provides an intuitive, browser-based initial setup with a secure one-time token.
 
 ### 7. Exercises
@@ -419,7 +433,11 @@ zelyra editor
 
 `zelyra verify` runs the supported contract and invariant checks; Chapter 19 explains their scope. `zelyra db plan` shows proposed schema changes. Review the plan before applying changes with `zelyra db apply`; Chapter 24 describes the workflow. `zelyra editor` starts Zelyra Studio.
 
-The current CLI reference lists neither a `zelyra test` subcommand nor separate `zelyrac build` or `zelyra lsp` programs. Write assertions with `assert(...)` in an executable `.zyl` file and run it with `zelyra run`; the reference does not document a dedicated test runner.
+Since version 1.4.0, `zelyra test` runs declarative `test` blocks and can
+produce JSON reports. The language server is available through `zelyra lsp`.
+Use `zelyra check` and `zelyra run` to check and execute programs; see
+`zelyra --help` and the [1.4.0 release notes](../../release-notes/1.4.0.en.md)
+for their exact scope.
 
 ### 5. Typical errors and their causes
 - **Error:** Creating files without the `.zyl` extension.
@@ -1669,7 +1687,7 @@ fn main() {
 In this chapter, you will learn:
 - How to create your own domain-specific data types.
 - What nominal types (`type TaskId = Id`) are and how they prevent accidental ID confusion.
-- What enum and sum types mean, and which variants are currently built into Zelyra.
+- What user-defined enum and sum types are, and how they relate to `Option` and `Result`.
 - How records are defined in Zelyra as a `table` with attributes (`id: Id primary auto`).
 - Why strong typing fundamentally elevates software quality.
 
@@ -1690,7 +1708,12 @@ Custom data types allow you to model real-world concepts accurately:
    The alias gives the ID a domain name. It has no separate runtime identity; business rules need validation within the actual supported checking scope.
 2. **Enum and sum types:**
 
-   An enum describes a value that must be one of a fixed set of named variants. A variant may also carry a value; this is why enums are often called sum types. The general concept can be sketched as `enum State { Draft, Active, Archived }`, but this is **conceptual notation, not supported Zelyra source syntax**. User-defined enum declarations are outside the current documented language surface. Zelyra does provide the built-in sum types `Option<T>` and `Result<T, E>`; use `match` to handle their alternatives.
+   An enum describes a value that must be one of a fixed set of named
+   variants. Zelyra supports user-defined `enum` declarations, including
+   variants with payloads. Built-in sum types such as `Option<T>` and
+   `Result<T, E>` are also handled with `match`. See the
+   [language specification](../../specification.md) for the exact
+   syntax and supported limits.
 3. **Tables as Structured Data Types:**
    ```zelyra
    table tasks {
@@ -1826,7 +1849,13 @@ filesystem = false
 database = true
 ```
 
-*Language compatibility note:* Zelyra supports explicit project-relative imports such as `import "src/models.zyl" as models`. These imports connect source files inside one project; they do not provide a package registry or dynamic runtime imports. The dependency graph and deployment closure remain experimental and may be incomplete. The language compatibility line remains 0.1.
+*Language compatibility note:* Project-relative imports such as
+`import "src/models.zyl" as models` connect source files within a project.
+Published and local dependencies are managed separately as `pkg:` packages,
+for example with `zelyra package` and `zelyra.lock`. This is not a dynamic
+runtime import. The language compatibility line remains `0.1`; see the
+[1.1.5 release notes](../../release-notes/1.1.5.en.md) for package resolution
+and deployment limits.
 
 ### 4. Small, progressive examples
 
@@ -1853,7 +1882,7 @@ In `zelyra.toml`, you explicitly configure which system resources the project is
 
 ### 5. Typical errors and their causes
 - **Error:** Attempting to use an `import` syntax from other languages such as Python, JavaScript, or Rust.
-  *Cause:* Zelyra uses project-relative imports such as `import "src/models.zyl" as models`. Access supported public declarations through the module name; there is no package registry.
+  *Cause:* Zelyra uses project-relative imports such as `import "src/models.zyl" as models`. External dependencies are declared separately as `pkg:` packages and resolved with the package tool.
 - **Error:** Deleting `zelyra.toml` or executing CLI commands from outside the project root directory.
   *Cause:* Commands like `zelyra run` look for `zelyra.toml` in the current working directory to configure capabilities and compilation paths.
 
@@ -2342,10 +2371,14 @@ Quality assurance in Zelyra rests on two powerful pillars:
 2. **Automated Assertion Testing:**
    Test routines supply sample inputs to business functions and compare actual results with expected outcomes. The built-in `assert(condition, message)` check reports a failure when its condition is false.
 
-The current CLI reference does not list a `zelyra test` subcommand. Keep
-project-specific test routines in an executable `.zyl` file and run them with
-`zelyra run <file.zyl>`. Use `zelyra check` before execution and
-`zelyra verify` for the supported formal contract checks.
+Since Zelyra 1.4.0, `zelyra test [path]` runs declarative `test` blocks;
+`--filter` selects tests by name and `--format json` emits a machine-readable
+report. Database tests use rollback transactions on supported backends.
+`zelyra check` checks source code, while `zelyra verify` runs the supported
+contract and invariant checks. These commands cover different checks; none
+proves an application error-free in general. See the
+[1.4.0 release notes](../../release-notes/1.4.0.en.md) and the
+[1.8.0 release notes](../../release-notes/1.8.0.en.md).
 
 ### 4. Small, progressive examples
 

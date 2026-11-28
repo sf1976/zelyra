@@ -51,7 +51,7 @@ jobs:
         env:
           CC: clang-18
         run: |
-          for target in lexer_parser sql_binder template_renderer http_request multipart_decoder bytecode_decode backend_differential; do
+          for target in lexer_parser sql_binder template_renderer http_request multipart_decoder bytecode_decode backend_differential smt_preconditions typechecker_mir; do
             cargo +nightly fuzz run "$target" "fuzz/corpus/$target" -- \
               -max_total_time=15 -max_len=16384 -timeout=5
           done
@@ -74,6 +74,17 @@ jobs:
         run: cargo install --locked --version 0.20.2 cargo-deny
       - name: Audit advisories, licenses, dependency versions, and sources
         run: cargo deny check
+
+  no-telemetry:
+    name: No telemetry dependency or exporter gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Check known telemetry SDKs and exporter wiring
+        run: python3 scripts/check_no_telemetry.py
+      - name: Test no-telemetry gate positives and negatives
+        run: python3 scripts/test_no_telemetry.py
 
   windows-updater:
     runs-on: windows-latest
@@ -194,6 +205,12 @@ jobs:
             cargo test --locked -p zelyra-cli --test machine_interfaces scoped_sql_reads_and_writes_preserve_tenant_boundaries_on_live_databases -- --ignored --exact
           ZELYRA_TEST_DATABASE_URL=postgresql://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_tenant_sql_ci \
             cargo test --locked -p zelyra-cli --test machine_interfaces scoped_sql_reads_and_writes_preserve_tenant_boundaries_on_live_databases -- --ignored --exact
+      - name: Verify idempotent Inbox processing on MariaDB and PostgreSQL
+        run: |
+          ZELYRA_TEST_DATABASE_URL=mariadb://root:root@127.0.0.1:3306/zelyra_ci \
+            cargo test --locked -p zelyra-database inbox::tests::inbox_receipt_and_local_mutation_are_atomic_and_idempotent -- --ignored --exact
+          ZELYRA_TEST_DATABASE_URL=postgresql://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_ci \
+            cargo test --locked -p zelyra-database inbox::tests::inbox_receipt_and_local_mutation_are_atomic_and_idempotent -- --ignored --exact
       - name: Verify computed API PATCH merges omitted fields safely
         run: |
           ZELYRA_TEST_DATABASE_URL=mariadb://root:root@127.0.0.1:3306/zelyra_ci \
@@ -425,6 +442,10 @@ jobs:
           python3 ./tests/temporal-sql-e2e.py
           python3 ./tests/typed-sql-results-e2e.py
           python3 ./tests/null-edit-snapshots-e2e.py
+      - name: Verify reviewed zero-downtime migration phases on MariaDB
+        env:
+          ZELYRA_TEST_DATABASE_URL: mariadb://root:root@127.0.0.1:3306/zelyra_ci
+        run: cargo test --locked -p zelyra-cli --test machine_interfaces zero_downtime_migration_phases_resume_and_require_contract_confirmation -- --ignored --nocapture
       - name: Verify exact decimal forms, filters, APIs, and legacy schemas on PostgreSQL
         env:
           DATABASE_URL: postgres://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_ci
@@ -435,6 +456,14 @@ jobs:
           DATABASE_URL: postgres://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_ci
           ZELYRA_DB_POOL_MAX_SIZE: '1'
         run: cargo test --locked -p zelyra-database --lib decision_transactions_commit_rollback_unwind_and_deadline_on_native_backend -- --ignored --nocapture
+      - name: Verify PostgreSQL outbox transaction, retry, and crash recovery parity
+        env:
+          ZELYRA_TEST_DATABASE_URL: postgres://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_ci
+        run: cargo test --locked -p zelyra-database --lib postgres_outbox_transactions_retries_and_crash_recovery -- --ignored --nocapture
+      - name: Verify reviewed zero-downtime migration phases on PostgreSQL
+        env:
+          ZELYRA_TEST_DATABASE_URL: postgres://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_ci
+        run: cargo test --locked -p zelyra-cli --test machine_interfaces zero_downtime_migration_phases_resume_and_require_contract_confirmation -- --ignored --nocapture
       - name: Verify native dates, times, UTC milliseconds, and legacy schemas on PostgreSQL
         env:
           DATABASE_URL: postgres://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_ci
@@ -790,6 +819,10 @@ jobs:
           ZELYRA_SCHEMA_SAFETY_MARIADB_URL: mariadb://root:root@127.0.0.1:3306/zelyra_ci
           ZELYRA_BIN: target/debug/zelyra
         run: bash ./tests/schema-safety-e2e.sh
+      - name: Verify reviewed zero-downtime migration phases on this MariaDB version
+        env:
+          ZELYRA_TEST_DATABASE_URL: mariadb://root:root@127.0.0.1:3306/zelyra_ci
+        run: cargo test --locked -p zelyra-cli --test machine_interfaces zero_downtime_migration_phases_resume_and_require_contract_confirmation -- --ignored --nocapture
       - name: Run MariaDB backup and restore rehearsal
         env:
           ZELYRA_BACKUP_RESTORE_MARIADB_URL: mariadb://root:root@127.0.0.1:3306/zelyra_ci

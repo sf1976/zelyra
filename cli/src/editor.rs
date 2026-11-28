@@ -13,6 +13,8 @@ mod editor_events;
 use editor_events::EventHub;
 #[path = "editor_ai.rs"]
 mod editor_ai;
+#[path = "editor_business_model.rs"]
+mod editor_business_model;
 #[path = "editor_canvas.rs"]
 mod editor_canvas;
 #[path = "editor_capabilities.rs"]
@@ -537,6 +539,10 @@ fn editor_response(
         }
         ("GET", "project-map") => editor_project_map(state, &json!({})),
         ("POST", "project-map") => editor_project_map(state, &parse_json_body(&request.body)?),
+        ("GET", "business-model") => editor_business_model::inspect(state, &json!({})),
+        ("POST", "business-model") => {
+            editor_business_model::inspect(state, &parse_json_body(&request.body)?)
+        }
         ("GET", "pdf-views") => editor_pdf::views(state),
         ("POST", "pdf-render") => editor_pdf::render(state, &parse_json_body(&request.body)?),
         ("GET", "outbox") => editor_outbox::list(state, request),
@@ -5647,6 +5653,69 @@ fn main() {}
     }
 
     #[test]
+    fn studio_business_model_is_deterministic_read_only_and_redacts_sensitive_text() {
+        let state = project();
+        fs::write(
+            state.root.join("main.zyl"),
+            r#"
+table purchase_orders {
+    id: Id primary auto
+    created_by: Id required
+    contact: String(120) required @pii @redact
+    access_token: String(128) required @secret default "secret-canary-value"
+    status: String(24) default "draft"
+    states status {
+        draft -> submitted
+        submitted -> approved requires role("approver"), four_eyes(created_by) when contact != "" : "private guard message"
+        approved -> final
+    }
+}
+
+fn notify_approved() { print("private hook body") }
+workflow PurchaseApproval on purchase_orders.status {
+    after 72h in submitted -> notify_approved
+    on enter approved { notify_approved() }
+}
+fn main() {}
+"#,
+        )
+        .unwrap();
+
+        let (_, _, first_body) = editor_business_model::inspect(&state, &json!({})).unwrap();
+        let (_, _, second_body) = editor_business_model::inspect(&state, &json!({})).unwrap();
+        assert_eq!(first_body, second_body);
+        let model: Value = serde_json::from_str(&first_body).unwrap();
+        assert_eq!(model["schema_version"], 1);
+        assert_eq!(model["status"], "valid");
+        assert_eq!(model["summary"]["tables"], 1);
+        assert_eq!(model["summary"]["classified_fields"], 2);
+        assert_eq!(model["tables"][0]["name"], "purchase_orders");
+        assert_eq!(model["tables"][0]["state_machines"][0]["initial"], "draft");
+        let guarded_transition = model["tables"][0]["state_machines"][0]["transitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|transition| transition["from"] == "submitted")
+            .unwrap();
+        assert_eq!(guarded_transition["required_roles"][0], "approver");
+        assert_eq!(guarded_transition["four_eyes"], true);
+        assert_eq!(model["workflows"][0]["timers"][0]["after_seconds"], 259_200);
+        assert_eq!(model["source_data_included"], false);
+        for private_text in [
+            "secret-canary-value",
+            "private guard message",
+            "private hook body",
+        ] {
+            assert!(!first_body.contains(private_text));
+        }
+
+        fs::write(state.root.join("main.zyl"), "fn main( {\n").unwrap();
+        let error = editor_business_model::inspect(&state, &json!({})).unwrap_err();
+        assert_eq!(error.0, 422);
+        fs::remove_dir_all(state.root.clone()).unwrap();
+    }
+
+    #[test]
     fn pdf_preview_renders_real_bytes_from_unsaved_view_without_running_main() {
         let state = project();
         let disk =
@@ -5713,6 +5782,44 @@ fn main() {}
             ],
         );
         assert_eq!(editor_response(&render, &state).unwrap_err().0, 403);
+    }
+
+    #[test]
+    fn studio_business_model_api_requires_session_and_omits_private_values() {
+        let state = project();
+        fs::write(
+            state.root.join("main.zyl"),
+            "table customers { id: Id primary auto email: Email required @pii token: String(80) required @secret default \"private-value-canary\" }\nfn main() {}\n",
+        )
+        .unwrap();
+        let path = "/__zelyra/editor/api/business-model";
+        assert_eq!(
+            editor_response(&request("GET", path, &[]), &state)
+                .unwrap_err()
+                .0,
+            403
+        );
+
+        let authorized = request(
+            "GET",
+            path,
+            &[("x-zelyra-editor-token", state.token.as_str())],
+        );
+        let (_, content_type, body) = editor_response(&authorized, &state).unwrap();
+        assert!(content_type.starts_with("application/json"));
+        let model: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(model["status"], "valid");
+        assert_eq!(model["tables"][0]["privacy_fields"][1]["privacy"], "secret");
+        assert!(!body.contains("private-value-canary"));
+
+        fs::write(state.root.join("main.zyl"), "fn main( {\n").unwrap();
+        let invalid = request(
+            "GET",
+            path,
+            &[("x-zelyra-editor-token", state.token.as_str())],
+        );
+        assert_eq!(editor_response(&invalid, &state).unwrap_err().0, 422);
+        fs::remove_dir_all(state.root.clone()).unwrap();
     }
 
     #[test]

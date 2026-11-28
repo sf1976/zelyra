@@ -54,7 +54,7 @@ pub(super) fn list(
             json!({"configured":false,"reason":"Configure the project MariaDB URL in .env or DATABASE_URL."}).to_string(),
         ));
     };
-    let page = zelyra_database::outbox::inspect_mariadb_outbox_page(
+    let page = zelyra_database::outbox::inspect_outbox_page(
         &database_url,
         PAGE_SIZE,
         offset,
@@ -108,7 +108,7 @@ pub(super) fn requeue(
         422,
         "Configure the project MariaDB URL before requeueing an event.".into(),
     ))?;
-    match zelyra_database::outbox::requeue_exhausted_mariadb_event(&database_url, id) {
+    match zelyra_database::outbox::requeue_exhausted_event(&database_url, id) {
         Ok(true) => Ok((
             200,
             "application/json; charset=utf-8",

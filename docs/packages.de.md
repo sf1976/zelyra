@@ -203,6 +203,7 @@ Projekts geladen werden:
 ```sh
 zelyra package add https://pakete.example.test/index.json rechnung 1.0.0 --as billing
 zelyra package lock --check
+zelyra package verify --dependencies
 zelyra check main.zyl
 ```
 
@@ -214,9 +215,21 @@ dem Ursprung des Index. Er schreibt ohne Überschreiben nach
 `.zelyra/packages/<name>/<version>`, aktualisiert Manifest und Lockfile mit
 Rollback und vermerkt Registry, Signierer, öffentlichen Schlüssel und
 Artefakt-Hash für jedes Paket im `zelyra.lock` sowie in
-`[package_provenance."name@version"]` des Anwendungsmanifests. Ein signiertes
-Paket darf separat veröffentlichte, exakt versionierte Registry-Abhängigkeiten
-deklarieren:
+`[package_provenance."name@version"]` des Anwendungsmanifests.
+`package lock --check` erstellt das deterministische Lockfile aus
+dem installierten Quellbaum neu. `package verify --dependencies` prüft darüber
+hinaus jede gespeicherte Ed25519-Signatur gegen Quellprüfsumme und ausdrücklich
+freigegebenes Herausgebervertrauen, ohne eine Registry aufzurufen. Neue
+Signaturen stehen im Manifest und im Lockfile der Version 3; ältere Herkunft
+ohne gespeicherte Signatur bleibt lesbar, schlägt bei diesem Befehl aber
+geschlossen fehl. Das ursprüngliche `.zpkg`-Artefakt wird nicht behalten,
+deshalb kann sein gespeicherter Container-Hash offline nicht neu berechnet
+werden. Die Signaturprüfung bestätigt Herausgeber, Paketidentität, Version und
+Quellprüfsumme; sie behauptet nicht, einen fehlenden Download-Container erneut
+zu hashen.
+
+Ein signiertes Paket darf separat veröffentlichte, exakt versionierte
+Registry-Abhängigkeiten deklarieren:
 
 ```toml
 [dependencies.text]

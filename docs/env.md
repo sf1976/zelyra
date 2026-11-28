@@ -696,6 +696,19 @@ Betroffene Prüfungen und Befehle: `zelyra check`, `zelyra build` und
 `zelyra run`; Compiler- und CLI-Integrationstests decken Typ, Capability,
 Prompt, Zeilenende und EOF ab. Die Einstellung ist kein Secret.
 
+## Lokale Observability
+
+| Variable | Standard | Vorrang | Einstufung und Wirkung | Betroffene Befehle und Tests |
+|---|---|---|---|---|
+| `ZELYRA_METRICS` | nicht gesetzt; Metriken aus | Ausschließlich Prozessumgebung; Projekt-`.env` und `zelyra.toml` werden hierfür nicht gelesen | Kein Secret, aber sicherheitsrelevant. Nur der exakte Wert `loopback` aktiviert `GET`/`HEAD` auf `/__zelyra/metrics`; jeder andere gesetzte Wert beendet `zelyra serve` mit `E-CONFIG-001`. Der Endpunkt liefert feste Summenzähler und prüft die TCP-Peer-Adresse. | `zelyra serve`; `cli/tests/machine_interfaces.rs::local_metrics_are_disabled_by_default_and_require_the_loopback_setting`; Details in [`observability.de.md`](observability.de.md) |
+
+Der Loopback-Test bezieht sich auf die TCP-Verbindung, die Zelyra tatsächlich
+sieht. Ein lokaler Reverse-Proxy kann öffentliche Anfragen über eine
+Loopback-Verbindung weiterleiten. Wenn der Proxy `/__zelyra/metrics` nicht
+authentifiziert und blockiert, kann er den Endpunkt deshalb öffentlich
+erreichbar machen. Betreiber müssen diesen Pfad an jedem Proxy ausdrücklich
+sperren oder lokal halten.
+
 ## Pflegepflicht für neue Einstellungen
 
 Jede neue Umgebungsvariable oder jeder neue Projekt-Schalter muss vor dem

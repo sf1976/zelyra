@@ -1,5 +1,10 @@
 ## Unreleased
 
+- Continue development of formal verification, resilience, zero-downtime
+  migrations, Studio, and operations for 1.9.0. Release gates remain open. /
+  Formale Verifikation, Resilienz, unterbrechungsarme Migrationen, Studio und
+  Betrieb für 1.9.0 weiterentwickeln. Release-Gates bleiben offen.
+
 ## 1.8.0 — Independent Proof Verification, Proof-Carrying Deployment & Explainable Decisions
 
 - Add deterministic source-bound evidence documents and the standalone

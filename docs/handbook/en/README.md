@@ -19,7 +19,7 @@ program and ending with a database-backed web application.
 Create a new local learning project for customers, items, and invoices with
 [`zelyra --tutorial invoice`](../../tutorials/invoice.en.md).
 
-> **Project status:** Zelyra 1.2.55 is the current stable release; the language compatibility line remains `0.1`. Database tutorials require Compose v2 or newer. See the [roadmap](../../ROADMAP.md), [release notes](../../release-notes/1.2.55.en.md), and the [handbook editing guide](../EDITING.md).
+> **Project status:** Zelyra 1.8.0 is the current stable release; the language compatibility line remains `0.1`. Version 1.9.0 is in development. Database tutorials require Compose v2 or newer. See the [roadmap](../../ROADMAP.md), [release notes](../../release-notes/1.8.0.en.md), the [1.9 handbook supplement](release-1.9.0.md), and the [editing guide](../EDITING.md).
 
 Zelyra combines static type checking and clear diagnostics with
 compiler-checked database and web declarations. The platform includes
@@ -64,7 +64,7 @@ correctness claims are described in the [Zelyra manifesto](../../MANIFESTO.md).
 18. [Testing and contributing](#18-testing-and-contributing)
 19. [What comes next](#19-what-comes-next)
 20. [AI-native development with Zelyra](#20-ai-native-development-with-zelyra)
-21. [Language, runtime, and PDF mail in 1.0.7](#21-language-runtime-and-pdf-mail-in-107)
+21. [Historical supplement: language, runtime, and PDF mail](#historical-supplement-language-runtime-and-pdf-mail)
 
 ## 1. What makes Zelyra different
 
@@ -2174,9 +2174,12 @@ experiments; this handbook contains no invented comparison.
 
 ---
 
-## 21. Language, runtime, and PDF mail in 1.0.7
+## Historical supplement: language, runtime, and PDF mail
 
-This chapter documents Zelyra 1.0.7. It includes typed if expressions, record
+This historical supplement documents features introduced in Zelyra 1.0.7; it
+is not a list of the current feature set. The current release sequence is in
+the [complete handbook](handbook.md#published-versions-in-chronological-order).
+The release includes typed if expressions, record
 updates, lambdas, match
 guards, tuples, bounded execution, and local text-PDF attachments. PDF output
 does not reproduce graphical stylesheets; see the [1.0.7 release notes](../../release-notes/1.0.7.en.md)

@@ -226,6 +226,10 @@ RELEASE_PLAN_CHECKLISTS = {
         ("docs/release-notes/1.8.0.en.md", "## Release gates"),
         ("docs/release-notes/1.8.0.de.md", "## Release-Gates"),
     ),
+    "1.9.0": (
+        ("docs/release-notes/1.9.0.en.md", "## Release gates"),
+        ("docs/release-notes/1.9.0.de.md", "## Release-Gates"),
+    ),
 }
 
 
@@ -234,6 +238,13 @@ REQUIRED_RELEASE_GATE_IDS = {
         "ci", "security", "non-regression", "database-parity", "artifacts",
         "benchmarks", "documentation", "compatibility", "proof-boundaries",
         "fail-closed", "exit-criteria", "external-effects", "legal-scope",
+    }),
+    "1.9.0": frozenset({
+        "ci", "security", "non-regression", "database-parity", "artifacts",
+        "benchmarks", "documentation", "compatibility", "proof-boundaries",
+        "fail-closed", "exit-criteria", "external-effects", "legal-scope",
+        "formal-semantics", "fuzzing", "resilience", "zero-downtime",
+        "enterprise-dx", "external-review",
     }),
 }
 
@@ -246,7 +257,11 @@ def _checkbox_is_checked(text: str, marker: str) -> bool:
 
 
 def _unfinished_release_plan_checklist(
-    root: Path, relative_path: str, heading: str, required_ids: frozenset[str] = frozenset(),
+    root: Path,
+    relative_path: str,
+    heading: str,
+    required_ids: frozenset[str] = frozenset(),
+    waivable_ids: frozenset[str] = frozenset(),
 ) -> list[str]:
     path = root / relative_path
     try:
@@ -272,19 +287,21 @@ def _unfinished_release_plan_checklist(
     failures = []
     seen_ids = set()
     for line_number, item in section:
-        match = re.match(r"^- \[([ xX~])\] .+", item)
+        match = re.match(r"^- \[([ xX~wW])\] .+", item)
         if match is None:
             failures.append(f"release gate is not a checklist item ({relative_path}:{line_number})")
-        elif match.group(1).casefold() != "x":
+        elif match.group(1).casefold() not in {"x", "w"}:
             failures.append(f"release gate is incomplete ({relative_path}:{line_number})")
         if required_ids:
-            marker = re.match(r"^- \[[ xX~]\] `([a-z-]+)` \S", item)
+            marker = re.match(r"^- \[[ xX~wW]\] `([a-z-]+)` \S", item)
             if marker is None or marker.group(1) not in required_ids:
                 failures.append(f"unknown release gate id ({relative_path}:{line_number})")
             elif marker.group(1) in seen_ids:
                 failures.append(f"duplicate release gate id ({relative_path}:{line_number})")
             else:
                 seen_ids.add(marker.group(1))
+                if match is not None and match.group(1).casefold() == "w" and marker.group(1) not in waivable_ids:
+                    failures.append(f"release gate waiver is not allowed ({relative_path}:{line_number})")
     for missing in sorted(required_ids - seen_ids):
         failures.append(f"release gate {missing} missing ({relative_path})")
     return failures
@@ -295,10 +312,21 @@ def unfinished_gates(
 ) -> list[str]:
     if version in RELEASE_PLAN_CHECKLISTS:
         failures = []
+        waivable_ids = (
+            frozenset({"formal-semantics", "external-review"})
+            if version == "1.9.0"
+            else frozenset()
+        )
         for relative_path, heading in RELEASE_PLAN_CHECKLISTS[version]:
             failures.extend(_unfinished_release_plan_checklist(
-                root, relative_path, heading, REQUIRED_RELEASE_GATE_IDS.get(version, frozenset()),
+                root,
+                relative_path,
+                heading,
+                REQUIRED_RELEASE_GATE_IDS.get(version, frozenset()),
+                waivable_ids,
             ))
+        if version == "1.9.0":
+            failures.extend(_validate_190_review_waiver(root, RELEASE_PLAN_CHECKLISTS[version]))
         return failures
 
     if version not in {"0.3.0", "0.4.0", "0.5.0", "1.0.0"}:
@@ -417,6 +445,139 @@ def unfinished_gates(
                         f"human acceptance record is for a different candidate commit ({relative_path})"
                     )
     return failures
+
+
+def _validate_190_review_waiver(
+    root: Path, plans: tuple[tuple[str, str], ...]
+) -> list[str]:
+    waiver_ids = frozenset({"formal-semantics", "external-review"})
+    observed: list[dict[str, str]] = []
+    for relative_path, _heading in plans:
+        path = root / relative_path
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            return []  # The checklist validator already reports an unreadable plan.
+        review_statuses = {}
+        for line in lines:
+            match = re.match(r"^\s*- \[([xw])\] `([a-z-]+)`", line, re.IGNORECASE)
+            if match is not None and match.group(2) in waiver_ids:
+                review_statuses[match.group(2)] = match.group(1).casefold()
+        observed.append(review_statuses)
+    if not observed or any(statuses != observed[0] for statuses in observed[1:]):
+        return ["review gate status differs between English and German release notes"]
+    if set(observed[0]) != waiver_ids:
+        return ["independent-review gates are missing from the release notes"]
+
+    waived_ids = frozenset(
+        gate_id for gate_id, status in observed[0].items() if status == "w"
+    )
+    if waived_ids and waived_ids != waiver_ids:
+        return ["both 1.9.0 independent-review gates must share the documented waiver"]
+
+    if not waived_ids:
+        review_evidence = {
+            "docs/release-readiness/1.9.0-review.de.md": (
+                "unabhängige externe sicherheitsprüfung: durchgeführt",
+                "unabhängige prüfung der kernsemantik: durchgeführt",
+                "externer sicherheitsprüfer:",
+                "kernsemantikprüfer:",
+                "prüfbericht:",
+                "geprüfter code-commit:",
+            ),
+            "docs/release-readiness/1.9.0-review.en.md": (
+                "independent external security review: conducted",
+                "independent core-semantics review: conducted",
+                "external security reviewer:",
+                "core-semantics reviewer:",
+                "review report:",
+                "reviewed code commit:",
+            ),
+        }
+        reviewer_labels = {
+            "docs/release-readiness/1.9.0-review.de.md": (
+                "externer sicherheitsprüfer:", "kernsemantikprüfer:",
+            ),
+            "docs/release-readiness/1.9.0-review.en.md": (
+                "external security reviewer:", "core-semantics reviewer:",
+            ),
+        }
+        reviewed_commits = []
+        for relative_path, required_markers in review_evidence.items():
+            try:
+                raw_text = (root / relative_path).read_text(encoding="utf-8")
+                text = re.sub(r"[*_`]", "", " ".join(raw_text.casefold().split()))
+            except (OSError, UnicodeError):
+                return [f"independent review evidence missing or unreadable ({relative_path})"]
+            if any(marker in text for marker in (
+                "not conducted", "nicht durchgeführt", "not independent",
+                "nicht unabhängig", "waived", "erlassen",
+            )):
+                return ["independent review gate is marked passed although the record says it was not conducted"]
+            if any(marker not in text for marker in required_markers):
+                return [f"independent review evidence is incomplete ({relative_path})"]
+            for label in reviewer_labels[relative_path]:
+                reviewer = _record_value(raw_text, label).casefold()
+                if (
+                    not reviewer
+                    or any(name in reviewer for name in (
+                        "project owner", "projektverantwortlich", "unknown", "n/a", "tbd",
+                    ))
+                ):
+                    return [f"independent reviewer identity is missing or not independent ({relative_path})"]
+            label = "geprüfter code-commit:" if relative_path.endswith(".de.md") else "reviewed code commit:"
+            commit = _record_value(raw_text, label).strip("` ").casefold()
+            if not re.fullmatch(r"[0-9a-f]{40}", commit):
+                return [f"reviewed code commit is invalid ({relative_path})"]
+            reviewed_commits.append(commit)
+        if reviewed_commits[0] != reviewed_commits[1]:
+            return ["reviewed code commit differs between English and German review records"]
+        return []
+
+    records = {
+        "docs/release-readiness/1.9.0-review.de.md": (
+            "prüfentscheidung: ausdrückliche, vom projektverantwortlichen genehmigte release-ausnahme",
+            "geprüfter code-commit:",
+            "unabhängige externe sicherheitsprüfung: nicht durchgeführt",
+            "unabhängige prüfung der kernsemantik: nicht durchgeführt",
+            "interne adversariale prüfung: abgeschlossen; nicht unabhängig",
+            "entscheidungsträger: projektverantwortlicher",
+            "entscheidung: veröffentlichung von zelyra 1.9.0 mit ausdrücklich erlassenen unabhängigen prüfungen",
+            "akzeptiertes restrisiko:",
+            "verbindliche nacharbeit:",
+        ),
+        "docs/release-readiness/1.9.0-review.en.md": (
+            "review disposition: explicit project-owner-authorized release exception",
+            "reviewed code commit:",
+            "independent external security review: not conducted",
+            "independent core-semantics review: not conducted",
+            "internal adversarial review: completed; not independent",
+            "decision authority: project owner",
+            "decision: publish zelyra 1.9.0 with the independent reviews explicitly waived",
+            "accepted residual risk:",
+            "mandatory follow-up:",
+        ),
+    }
+    reviewed_commits = []
+    for relative_path, required_markers in records.items():
+        try:
+            raw_text = (root / relative_path).read_text(encoding="utf-8")
+            text = re.sub(r"[*_`]", "", " ".join(raw_text.casefold().split()))
+        except (OSError, UnicodeError):
+            return [f"owner-authorized review waiver record missing or unreadable ({relative_path})"]
+        missing = [marker for marker in required_markers if marker not in text]
+        if missing:
+            return [f"owner-authorized review waiver record is incomplete ({relative_path})"]
+        if any(marker in text for marker in ("pending", "ausstehend", "[todo]", "tbd")):
+            return [f"owner-authorized review waiver record contains placeholders ({relative_path})"]
+        label = "geprüfter code-commit:" if relative_path.endswith(".de.md") else "reviewed code commit:"
+        commit = _record_value(raw_text, label).strip("` ").casefold()
+        if not re.fullmatch(r"[0-9a-f]{40}", commit):
+            return [f"reviewed code commit is invalid ({relative_path})"]
+        reviewed_commits.append(commit)
+    if reviewed_commits[0] != reviewed_commits[1]:
+        return ["reviewed code commit differs between English and German review records"]
+    return []
 
 
 def _record_value(raw_text: str, label: str) -> str:

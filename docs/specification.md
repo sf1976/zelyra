@@ -26,6 +26,7 @@ zelyra impact <file.zyl> --format=json
 zelyra impact <file.zyl> --symbol <kind:name> --format=json
 zelyra edit --format=json change.json
 zelyra fmt <file.zyl> --check
+zelyra verify <file.zyl> --smt-solver <path> --json
 ```
 
 The JSON interfaces use machine schema version `1`. JSON is stdout-only; logs are stderr-only.
@@ -43,6 +44,10 @@ queries, and versioned semantic rename previews are implemented slices;
 declaration-context holes, complete
 runtime/schema impact, richer edit operations, granular effects, and
 benchmarks remain roadmap work.
+
+The executable runtime core contract, optional SMT precondition fragment, and
+their trust boundaries are specified in [Zelyra 0.1 Core Operational
+Semantics and SMT Fragment v1](formal-core-semantics.en.md).
 
 String and character literals preserve valid Unicode characters as written.
 Source spans continue to use UTF-8 byte offsets.

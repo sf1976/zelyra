@@ -19,7 +19,7 @@ ersten Programm bis zur datenbankgestützten Webanwendung.
 Ein neues lokales Lernprojekt für Kunden, Artikel und Rechnungen erzeugst du
 mit [`zelyra --tutorial invoice`](../../tutorials/invoice.de.md).
 
-> **Projektstatus:** Das aktuelle stabile Release ist Zelyra 1.2.55; die Sprachkompatibilitätslinie bleibt `0.1`. Compose v2 oder neuer wird für Datenbanktutorials benötigt. Siehe [Roadmap](../../ROADMAP.de.md), [Release-Notizen](../../release-notes/1.2.55.de.md) und die [Redaktionshinweise zum Handbuch](../EDITING.md).
+> **Projektstatus:** Das aktuelle stabile Release ist Zelyra 1.8.0; die Sprachkompatibilitätslinie bleibt `0.1`. Version 1.9.0 befindet sich in Entwicklung. Compose v2 oder neuer wird für Datenbanktutorials benötigt. Siehe [Roadmap](../../ROADMAP.de.md), [Release-Notizen](../../release-notes/1.8.0.de.md), die [1.9-Handbuchergänzung](release-1.9.0.md) und die [Redaktionshinweise](../EDITING.md).
 
 Zelyra verbindet statische Typprüfung und verständliche Diagnosen mit
 compilergeprüften Datenbank- und Webdeklarationen. Zur Plattform gehören
@@ -69,7 +69,7 @@ Die verbindliche Reihenfolge der Sprachquellen und der Prüfablauf stehen in der
 18. [Testen und Mitentwickeln](#18-testen-und-mitentwickeln)
 19. [Was als Nächstes kommt](#19-was-als-nächstes-kommt)
 20. [KI-native Entwicklung mit Zelyra](#20-ki-native-entwicklung-mit-zelyra)
-21. [Sprache, Laufzeit und PDF-Mail in 1.0.7](#21-sprache-laufzeit-und-pdf-mail-in-107)
+21. [Historischer Einschub: Sprache, Laufzeit und PDF-Mail](#historischer-einschub-sprache-laufzeit-und-pdf-mail)
 
 ## 1. Was Zelyra anders macht
 
@@ -2335,9 +2335,11 @@ erfundenen Vergleich.
 
 ---
 
-## 21. Sprache, Laufzeit und PDF-Mail in 1.0.7
+## Historischer Einschub: Sprache, Laufzeit und PDF-Mail
 
-Dieses Kapitel dokumentiert Funktionen aus Zelyra 1.0.7.
+Dieser historische Einschub dokumentiert Funktionen, die Zelyra 1.0.7
+eingeführt hat; er ist keine Liste des aktuellen Funktionsumfangs.
+Die aktuelle Versionsfolge steht im [vollständigen Handbuch](handbuch.md#chronologische-release-folge).
 Die Version enthält typisierte If-Ausdrücke, Record-Updates, Lambdas,
 Match-Guards, Tupel, begrenzte Ausführung und lokale Text-PDF-Anhänge. Die
 PDF-Ausgabe reproduziert keine grafischen Stylesheets; Einzelheiten und

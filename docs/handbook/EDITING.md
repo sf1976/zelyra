@@ -16,6 +16,9 @@ each edition.
   chapters, including the Studio chapter.
 - `technisches-referenzhandbuch.md` / `technical-reference.md` is the technical
   reference.
+- `release-1.9.0.md` in each language is the bilingual operational supplement
+  for the 1.9.0 work branch; it must retain an unreleased status until the tag
+  is published.
 - `anhaenge.md` / `appendices.md` contains the appendices.
 
 Edit the relevant component rather than copying its content into another

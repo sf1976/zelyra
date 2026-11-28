@@ -57,7 +57,7 @@ Use `--no-rustup` to disable automatic Rust installation; `--no-path` disables P
 Published releases for Linux x86_64 and Windows x86_64 can be installed without Rust or Cargo. The archive is downloaded over HTTPS and verified with SHA-256:
 
 ~~~bash
-./install.sh --release v1.0.5
+./install.sh --release v1.8.0
 ~~~
 
 On Windows, `install.ps1` is available for PowerShell and `install.cmd` for the Command Prompt:
@@ -72,7 +72,7 @@ zelyra --version
 Release archive installation on Windows:
 
 ~~~powershell
-.\install.ps1 -Release v1.0.5
+.\install.ps1 -Release v1.8.0
 ~~~
 
 Then:
@@ -283,17 +283,13 @@ check syntax, types, contracts, and capabilities before running a program with
 `--check` to check formatting without writing changes. Use
 `zelyra verify <file.zyl>` for the supported contract and invariant checks.
 
-The current CLI reference does not list a `zelyra test` subcommand. Put
-project-specific test routines in an executable source file and run that file
-with `zelyra run`; Chapter 19 explains assertion-based checks. Likewise, the
-reference does not list a separate `zelyrac build` executable: the compiler is
-invoked through `zelyra check` and `zelyra run`.
-
-LSP means Language Server Protocol, the standard for editor-to-language-server
-communication. The documented editor entry point is `zelyra editor`, which
-starts local Studio; the CLI reference does not list a separate `zelyra lsp`
-subcommand.
-
+Since version 1.4.0, `zelyra test` runs declarative test blocks and can
+produce JSON reports. `zelyra lsp` starts the language server over standard
+input and output. Version 1.8.0 adds `zelyra build --bundle` for creating a
+verifiable deployment bundle. These tools complement `zelyra check`,
+`zelyra run`, and `zelyra verify`; their distinct guarantees and limits are
+documented in the [1.4.0](../../release-notes/1.4.0.en.md) and
+[1.8.0 release notes](../../release-notes/1.8.0.en.md).
 ## 5. Variables, types, and functions
 
 Values are immutable by default:
@@ -2165,9 +2161,10 @@ AST/HIR structures, type-checked, and then processed by the Zelyra runtime.
 
 Similar spelling in `fn`, braces, `if`, `match`, or static typing is a design
 choice, not proof of identity. Grammar, semantics, and the programming model
-are what matter. Zelyra is still an experimental prototype; its independence
-grows as its own type system, SQL checking, runtime, and language constructs
-are implemented.
+are what matter. Zelyra 1.8.0 is the latest stable release of an independent
+language; the language compatibility line remains `0.1`. The current scope and
+open extensions are listed separately in the [release history](handbook.md#published-versions-in-chronological-order)
+and [roadmap](../../ROADMAP.md).
 
 The statements in this chapter were checked against the current source:
 the lexer and `TokenKind` define Zelyra tokens, the parser produces its own
@@ -2467,7 +2464,9 @@ fn reserve(stock: Int, amount: Int) -> Int
 
 Rust has no direct built-in equivalent. `requires` describes preconditions and
 `ensures` postconditions. Runtime checks and formal verification differ:
-`zelyra verify` can report `PROVEN`, `RUNTIME_CHECK`, `UNPROVEN`, or `FAILED`.
+`zelyra verify` reports the status of individual checks. Since 1.7.0, its
+report also carries a separate `evidence_class` with the six binding classes;
+`RUNTIME_CHECK` is not an evidence grade.
 Accessing an old value with `old(...)` is not implemented.
 
 ### Capabilities
@@ -2549,15 +2548,21 @@ it explains how the implemented pieces are intended to fit together.
    authentication, permissions, and contracts belong to one model.
 4. **Secure defaults are visible:** HTML escaping, parameterized SQL, CSRF
    protection, null safety, and server-side permissions are more than advice.
-5. **Proof claims are honest:** `PROVEN`, `RUNTIME_CHECK`, `UNPROVEN`, and
-   `FAILED` distinguish static proofs from runtime checks and open cases.
+5. **Evidence is graded explicitly:** `evidence_class` distinguishes
+   `PROVEN`, `ENFORCED`, `TESTED`, `ATTESTED`, `ASSUMED`, and `UNVERIFIED`.
+   Older individual checks can also report a `status` such as `RUNTIME_CHECK`;
+   that status is not an evidence class.
 6. **A short path and a full language:** the declarative standard case is short,
    while custom functions and native SQL remain available for domain logic.
 7. **A small starting stack:** the built-in server and CLI aim to support local
    learning and development without Apache, PHP, or a mandatory framework set.
 
-The project is nevertheless an experimental prototype. The status marks and
-the roadmap therefore matter more than a broad product claim.
+Zelyra 1.8.0 is the latest published stable release. This does not mean every
+feature has the same evidence level or backend coverage: check each feature's
+description, the [database matrix](../../database-support.en.md), and the
+[1.8.0 release notes](../../release-notes/1.8.0.en.md). Version 1.9.0 is
+still under development; open limits are listed in the roadmap and the
+[handbook supplement](release-1.9.0.md).
 
 ## 22. Support and technical evidence
 
@@ -2565,7 +2570,7 @@ Choose a backend using the [database matrix](https://github.com/sf1976/zelyra/bl
 
 This evidence applies to the listed workflows, not arbitrary database features. Advanced authentication, mail outbox, and notification examples primarily utilize MariaDB and MySQL.
 
-Installation, upgrade, rollback, migration, and restore must match the platform and server version in use. Checksums, SBOMs, and attestations identify release artifacts; they do not establish application correctness. The [operational verification goals](https://github.com/sf1976/zelyra/blob/main/docs/release-plans/0.9.9.en.md) require reproducible rehearsals; a goal alone is not a passing result.
+Installation, upgrade, rollback, migration, and restore must match the platform and server version in use. Checksums, SBOMs, and attestations identify release artifacts; they do not establish application correctness. The [1.8.0 release notes](../../release-notes/1.8.0.en.md) document verified artifacts and their limits; open 1.9.0 evidence remains marked open in the [roadmap](../../ROADMAP.md).
 
 For a learning project, begin with `check` and `run`, then schema preview and planning, then pages/forms/CRUD, and finally authentication, mail, and integrations.
 
@@ -2969,7 +2974,9 @@ For multi-factor authentication, Zelyra supports time-based one-time passwords (
 
 ## 27. Language, Runtime, and PDF Mail
 
-This section documents features introduced in Zelyra 1.0.7. The release extends
+This section is a historical record of features introduced in Zelyra 1.0.7.
+The current scope and release sequence are in the [complete handbook](handbook.md#published-versions-in-chronological-order).
+The release extends
 the language and runtime for testable business logic and adds a local server-side
 text-PDF pipeline for views and transactional email attachments.
 

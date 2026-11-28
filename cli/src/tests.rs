@@ -1464,7 +1464,7 @@ fn project_routes_cannot_shadow_the_builtin_module_settings_page() {
 }
 
 #[test]
-fn project_routes_cannot_shadow_the_builtin_liveness_endpoint() {
+fn project_routes_cannot_shadow_builtin_health_or_metrics_endpoints() {
     let direct = parse(
         &lex(r#"page "/__zelyra/health/live" { html { <main>Project page</main> } }"#).unwrap(),
     )
@@ -1474,9 +1474,14 @@ fn project_routes_cannot_shadow_the_builtin_liveness_endpoint() {
             .unwrap();
     let unrelated =
         parse(&lex(r#"page "/health" { html { <main>Health</main> } }"#).unwrap()).unwrap();
+    let metrics = parse(
+        &lex(r#"page "/__zelyra/metrics" { html { <main>Project metrics</main> } }"#).unwrap(),
+    )
+    .unwrap();
 
     assert!(project_uses_reserved_health_route(&direct));
     assert!(project_uses_reserved_health_route(&wildcard));
+    assert!(project_uses_reserved_health_route(&metrics));
     assert!(!project_uses_reserved_health_route(&unrelated));
 }
 

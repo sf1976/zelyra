@@ -492,6 +492,7 @@ fn package_add_downloads_exact_trusted_release_and_updates_offline_lock() {
     assert_eq!(source["publisher"].as_str(), Some("example-publisher"));
     assert_eq!(source["registry"].as_str(), Some(registry_url.as_str()));
     assert_eq!(source["artifact_sha256"].as_str().unwrap().len(), 71);
+    assert_eq!(source["signature"].as_str().unwrap().len(), 128);
     assert_eq!(lock["package"].as_array().unwrap().len(), 3);
     assert!(app
         .join(".zelyra/packages/sample/1.2.3/src/lib.zyl")
@@ -505,6 +506,83 @@ fn package_add_downloads_exact_trusted_release_and_updates_offline_lock() {
         "{}",
         String::from_utf8_lossy(&checked.stderr)
     );
+
+    let verified = zelyra(&app, &["package", "verify", "--dependencies"]);
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    assert!(stdout(&verified).contains("offline"));
+
+    let removed_trust = zelyra(
+        &app,
+        &[
+            "package",
+            "trust",
+            "remove",
+            "example-publisher",
+            public_key,
+        ],
+    );
+    assert!(removed_trust.status.success());
+    let untrusted = zelyra(&app, &["package", "verify", "--dependencies"]);
+    assert!(!untrusted.status.success());
+    assert!(String::from_utf8_lossy(&untrusted.stderr).contains("is not trusted"));
+    let restored_trust = zelyra(
+        &app,
+        &["package", "trust", "add", "example-publisher", public_key],
+    );
+    assert!(restored_trust.status.success());
+
+    let installed_source = app.join(".zelyra/packages/sample/1.2.3/src/lib.zyl");
+    let original_source = fs::read(&installed_source).unwrap();
+    fs::write(
+        &installed_source,
+        b"pub fn greeting() -> String { return \"tampered\" }\n",
+    )
+    .unwrap();
+    let refreshed_tampered_lock = zelyra(&app, &["package", "lock", "--update"]);
+    assert!(
+        refreshed_tampered_lock.status.success(),
+        "{}",
+        String::from_utf8_lossy(&refreshed_tampered_lock.stderr)
+    );
+    let tampered = zelyra(&app, &["package", "verify", "--dependencies"]);
+    assert!(!tampered.status.success());
+    assert!(String::from_utf8_lossy(&tampered.stderr).contains("signature does not match"));
+    fs::write(&installed_source, original_source).unwrap();
+    let restored_lock = zelyra(&app, &["package", "lock", "--update"]);
+    assert!(restored_lock.status.success());
+
+    let manifest_path = app.join("zelyra.toml");
+    let original_manifest = fs::read_to_string(&manifest_path).unwrap();
+    let mut legacy_manifest: toml::Value = toml::from_str(&original_manifest).unwrap();
+    legacy_manifest["package_sources"]["billing"]
+        .as_table_mut()
+        .unwrap()
+        .remove("signature");
+    for (_, source) in legacy_manifest["package_provenance"]
+        .as_table_mut()
+        .unwrap()
+        .iter_mut()
+    {
+        source.as_table_mut().unwrap().remove("signature");
+    }
+    fs::write(
+        &manifest_path,
+        toml::to_string_pretty(&legacy_manifest).unwrap(),
+    )
+    .unwrap();
+    let legacy_lock = zelyra(&app, &["package", "lock", "--update"]);
+    assert!(legacy_lock.status.success());
+    let legacy_verify = zelyra(&app, &["package", "verify", "--dependencies"]);
+    assert!(!legacy_verify.status.success());
+    assert!(String::from_utf8_lossy(&legacy_verify.stderr).contains("no persisted signature"));
+    fs::write(&manifest_path, original_manifest).unwrap();
+    let restored_signed_lock = zelyra(&app, &["package", "lock", "--update"]);
+    assert!(restored_signed_lock.status.success());
+
     let compiled = zelyra(&app, &["check", "main.zyl"]);
     assert!(
         compiled.status.success(),

@@ -1,0 +1,9 @@
+enum Outcome { Value(Int) Empty }
+fn main() -> Int {
+    outcome = Outcome::Value(4)
+    return match outcome {
+        Outcome::Value(item) if item > 0 => item + 1
+        Outcome::Value(item) => item - 1
+        Outcome::Empty => 0
+    }
+}

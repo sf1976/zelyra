@@ -1,0 +1,6 @@
+struct Box<T> { value: T }
+fn main() -> Int {
+    old = Box<Int> { value: 5 }
+    updated = Box<Int> { ..old, value: 8 }
+    return updated.value
+}

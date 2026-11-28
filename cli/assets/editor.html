@@ -28,6 +28,7 @@
         <button class="toolbar-button" id="open-search" title="Suchen (Strg+F)" data-i18n-title="search">⌕ <span data-i18n="search">Suchen</span></button>
         <button class="toolbar-button" id="project-search-button" title="Projekt durchsuchen (Strg+Umschalt+F)" data-i18n-title="projectSearch">⌕ <span data-i18n="projectSearch">Projekt</span></button>
         <button class="toolbar-button" id="project-map-button" title="Projektbeziehungen anzeigen" data-i18n-title="projectMap">◇ <span data-i18n="projectMap">Projektkarte</span></button>
+        <button class="toolbar-button" id="business-model-button" title="Fachmodell anzeigen" data-i18n-title="businessModelButton">◈ <span data-i18n="businessModelButton">Fachmodell</span></button>
         <button class="toolbar-button" id="pdf-preview-button" type="button" title="PDF-Vorschau mit Beispieldaten" data-i18n-title="pdfPreview">▣ <span data-i18n="pdfPreview">PDF</span></button>
         <button class="toolbar-button" id="outbox-button" type="button" title="Mail-Outbox ansehen" data-i18n-title="outboxTitle">✉ <span data-i18n="outboxButton">Outbox</span></button>
         <button class="toolbar-button" id="task-finder-button" title="Aktion suchen (Strg+Umschalt+P)" data-i18n-title="taskFinder">⌘ <span data-i18n="taskFinder">Aktionen</span></button>
@@ -37,7 +38,7 @@
         <button class="icon-button language-button" id="language-button" aria-label="Sprache wechseln" title="Sprache wechseln" data-i18n-title="switchLanguage" data-i18n-aria="switchLanguage">DE</button>
         <button class="icon-button font-size-button" id="font-size-button" aria-label="Schriftgröße anpassen" title="Schriftgröße anpassen" data-i18n-title="switchFontSize" data-i18n-aria="switchFontSize">aA</button>
         <button class="icon-button" id="theme-button" aria-label="Farbschema wechseln" title="Farbschema wechseln">◐</button>
-        <a class="icon-button help-link" href="https://siedelmann.com/handbuch" target="_blank" rel="noreferrer" aria-label="Handbuch" data-i18n-aria="handbook">?</a>
+        <a class="icon-button help-link" href="https://zelyra.eu/handbuch" target="_blank" rel="noreferrer" aria-label="Handbuch" data-i18n-aria="handbook">?</a>
       </div>
     </header>
     <nav class="studio-menubar" aria-label="Studio-Anwendungsmenü" data-lang-aria-de="Studio-Anwendungsmenü" data-lang-aria-en="Studio application menu">
@@ -61,7 +62,7 @@
           <button role="menuitem" data-menu-target="database-button"><span data-lang-de="Datenbank-Studio öffnen" data-lang-en="Open Database Studio">Datenbank-Studio öffnen</span></button><button role="menuitem" data-menu-target="outbox-button"><span data-lang-de="Mail-Outbox ansehen" data-lang-en="Inspect Mail Outbox">Mail-Outbox ansehen</span></button>
         </div></div>
         <div class="studio-menu"><button type="button" role="menuitem" aria-haspopup="true" aria-expanded="false" data-studio-menu="help"><span data-lang-de="Hilfe" data-lang-en="Help">Hilfe</span></button><div class="studio-menu-popover" role="menu" hidden>
-          <button role="menuitem" data-menu-target="assistant-toggle"><span data-lang-de="Kontexthilfe und Eigenschaften" data-lang-en="Context Help and Properties">Kontexthilfe und Eigenschaften</span><kbd>F1</kbd></button><button role="menuitem" data-menu-target="ai-assistant-button"><span data-lang-de="KI-Vorschlag für Auswahl" data-lang-en="AI suggestion for selection">KI-Vorschlag für Auswahl</span></button><a role="menuitem" href="https://siedelmann.com/handbuch" target="_blank" rel="noreferrer"><span data-lang-de="Zelyra-Handbuch öffnen" data-lang-en="Open Zelyra Handbook">Zelyra-Handbuch öffnen</span><span aria-hidden="true">↗</span></a><button role="menuitem" data-menu-target="task-finder-button"><span data-lang-de="Alle Studio-Aktionen suchen" data-lang-en="Search All Studio Actions">Alle Studio-Aktionen suchen</span><kbd>Ctrl+Shift+P</kbd></button>
+          <button role="menuitem" data-menu-target="assistant-toggle"><span data-lang-de="Kontexthilfe und Eigenschaften" data-lang-en="Context Help and Properties">Kontexthilfe und Eigenschaften</span><kbd>F1</kbd></button><button role="menuitem" data-menu-target="ai-assistant-button"><span data-lang-de="KI-Vorschlag für Auswahl" data-lang-en="AI suggestion for selection">KI-Vorschlag für Auswahl</span></button><button role="menuitem" data-menu-target="business-model-button"><span data-lang-de="Fachmodell-Explorer" data-lang-en="Business model explorer">Fachmodell-Explorer</span></button><a role="menuitem" href="https://zelyra.eu/handbuch" target="_blank" rel="noreferrer"><span data-lang-de="Zelyra-Handbuch öffnen" data-lang-en="Open Zelyra Handbook">Zelyra-Handbuch öffnen</span><span aria-hidden="true">↗</span></a><button role="menuitem" data-menu-target="task-finder-button"><span data-lang-de="Alle Studio-Aktionen suchen" data-lang-en="Search All Studio Actions">Alle Studio-Aktionen suchen</span><kbd>Ctrl+Shift+P</kbd></button>
         </div></div>
       </div>
       <div class="menubar-quick-actions"><span class="menubar-project-context" data-lang-de="Lokales Projekt · Compiler, SQL und Vorschau" data-lang-en="Local Project · Compiler, SQL and Preview">Lokales Projekt · Compiler, SQL und Vorschau</span><button type="button" class="menubar-action" data-menu-target="run-button">▶ <span data-lang-de="Starten" data-lang-en="Run">Starten</span></button><button type="button" class="menubar-action primary" data-menu-target="check-button">✓ <span data-lang-de="Prüfen" data-lang-en="Check">Prüfen</span></button></div>
@@ -341,6 +342,18 @@
     <section id="project-map-nullability" class="project-map-nullability" hidden><h3 data-i18n="projectMapNullability">NULL-Radar</h3><div id="project-map-nullability-list"></div></section>
     <div class="project-map-legend"><span data-i18n="projectMapModules">Module</span><span data-i18n="projectMapData">Daten und Ansichten</span><span data-i18n="projectMapWeb">Routen und APIs</span><span data-i18n="projectMapLogic">Funktionen</span></div>
     <div class="project-map-scroller"><svg id="project-map-graph" class="project-map-graph" role="group" aria-label="Interaktive Projektbeziehungen" data-i18n-aria="projectMapTitle"></svg></div>
+  </dialog>
+  <dialog id="business-model-dialog" class="project-map-dialog business-model-dialog" aria-labelledby="business-model-title">
+    <header class="project-map-header"><div><span class="database-eyebrow" data-i18n="businessModelButton">FACHMODELL</span><h2 id="business-model-title" data-i18n="businessModelTitle">Fachmodell-Explorer</h2></div><button id="business-model-close" type="button" aria-label="Schließen" data-i18n-aria="close">×</button></header>
+    <p id="business-model-status" class="project-map-status" role="status" aria-live="polite"></p>
+    <p class="business-model-scope" data-i18n="businessModelScope">Schreibgeschützte Quellansicht; es werden keine Datenbankzeilen geladen.</p>
+    <nav class="business-model-tabs" role="tablist" aria-label="Fachmodellbereiche" data-i18n-aria="businessModelTitle">
+      <button id="business-model-tab-schema" type="button" role="tab" aria-selected="true" aria-controls="business-model-content" data-model-tab="schema" data-i18n="businessModelSchema">Schema</button>
+      <button id="business-model-tab-states" type="button" role="tab" aria-selected="false" aria-controls="business-model-content" data-model-tab="states" data-i18n="businessModelStates">Zustandsmodelle</button>
+      <button id="business-model-tab-workflows" type="button" role="tab" aria-selected="false" aria-controls="business-model-content" data-model-tab="workflows" data-i18n="businessModelWorkflows">Workflows</button>
+      <button id="business-model-tab-privacy" type="button" role="tab" aria-selected="false" aria-controls="business-model-content" data-model-tab="privacy" data-i18n="businessModelPrivacy">Datenschutz</button>
+    </nav>
+    <section id="business-model-content" class="business-model-content" role="tabpanel" aria-live="polite" aria-labelledby="business-model-tab-schema"></section>
   </dialog>
   <dialog id="pdf-preview-dialog" class="project-map-dialog pdf-preview-dialog" aria-labelledby="pdf-preview-title">
     <header class="project-map-header"><div><span class="database-eyebrow" data-i18n="pdfPreview">PDF</span><h2 id="pdf-preview-title" data-i18n="pdfPreviewTitle">PDF-Vorschau</h2></div><button id="pdf-preview-close" type="button" aria-label="Schließen" data-i18n-aria="close">×</button></header>

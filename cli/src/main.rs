@@ -83,6 +83,7 @@ mod reflect;
 mod route_cli;
 mod semantic_index;
 mod service_cli;
+mod smt_cli;
 mod task_cli;
 mod tenant_boundary;
 mod terminal;
@@ -251,7 +252,7 @@ fn usage() {
     eprintln!("  setup supports `--database`, `--schema`, `--all`, `--host-port`, `--db-host-port`, and `--web [--port <port>]`");
     eprintln!("  outbox: `setup [file.zyl]`, `list [file.zyl] [--limit <1..200>] [--format text|json]`, `requeue <event-id> [file.zyl]`, or `run [file.zyl] --handler <event.type=function_name> [--once] [--lease-seconds <5..3600>]");
     eprintln!("  Detailhilfe / detailed help: `zelyra fmt --help`, `zelyra init --help`, or `zelyra db plan --help` shows options and examples");
-    eprintln!("{}", terminal::help(&format!("Zelyra {}\n\nUsage:\n  zelyra --help\n  zelyra --version\n  zelyra version\n  zelyra update [--check]\n  zelyra uninstall [--yes] [--dry-run]\n  zelyra --tutorial invoice [directory] [--no-start]\n  zelyra new <directory> [--layout standard [--strict]] [--mariadb] [--template minimal|mariadb-crud|mariadb-auth|mariadb-business] [--web-port <port>] [--host-port <port>] [--db-host-port <port>]\n  zelyra init [directory] [--mariadb] [--template minimal|mariadb-crud|mariadb-auth|mariadb-business] [--web-port <port>] [--host-port <port>] [--db-host-port <port>]\n  zelyra setup [directory] [--database|--schema|--all] [--host-port <port>] [--db-host-port <port>]\n  zelyra setup [directory] --web [--port <port>]\n  zelyra check <file.zyl> [--format human|json]\n  zelyra fmt <file.zyl> [--check]\n  zelyra impact <file.zyl> [--format human|json]\n  zelyra edit --format=json [--apply] <change.json>\n  zelyra context <file.zyl> [--format human|json]\n  zelyra config <file.zyl> [--format human|json]\n  zelyra build <file.zyl>\n  zelyra run <file.zyl> [--entry <function> [--entry-args <JSON-array>]] [--backend ast|mir|bytecode] [--optimize-mir] [--max-steps <n>]\n  zelyra test [path] [--filter <substring>] [--format human|json]\n  zelyra serve <file.zyl> [address]\n  zelyra routes <entry.zyl> [--format human|json]\n  zelyra reflect <entry.zyl> [--format=json|human]\n  zelyra editor [directory] [--port <port>] [--no-open]\n  zelyra import laravel analyze <project> --report <file> [--inspect-database]\n  zelyra import laravel generate <project> --output <new-directory> (--table <name>... | --all-supported)\n  zelyra module init <directory> --name <package-name> [--version <semver>]\n  zelyra module plan <entry.zyl> <module.zyl|resource-id>\n  zelyra module bundle <entry.zyl> <module.zyl|resource-id> --output <dir> [--docker --compiler-ref <40-character-commit>]\n  zelyra package lock [entry.zyl] [--check|--update]\n  zelyra doctor [file.zyl] [--port <port>] [--json]\n  zelyra verify <file.zyl> [--json]\n  zelyra privacy <map|export-plan|erase-plan> <file.zyl> [--format human|json|md]\n  zelyra doc <file.zyl> [--openapi|--typescript|--states|--workflows]\n  zelyra auth hash-password [--stdin]\n  zelyra auth role <grant|revoke> <file.zyl> <user-id> <role>\n  zelyra auth role-permission <grant|revoke> <file.zyl> <role> <permission>\n  zelyra audit inspect <file.zyl> [--limit <n>]\n  zelyra audit export <file.zyl> [--limit <n>] [--format json|csv]\n  zelyra audit verify <file.zyl>\n  zelyra audit prune <file.zyl> --before <timestamp> [--confirm]\n  zelyra form validate <file.zyl> <FormName> [field=value ...]\n  zelyra outbox <setup|list|requeue|run> [file.zyl] [options]\n  zelyra task <list|run> <main.zyl> [command] [options]\n  zelyra schedule <list|export> <main.zyl> [options]\n  zelyra service <install|change|status|restart|remove> [--port <port>]\n  zelyra db <create|setup|bootstrap|inspect|map|plan|apply|history> <file.zyl>\n  zelyra files cleanup|backup|restore [main.zyl] [options]\n\nSchnelleinstieg\n  Geführtes Rechnungstutorial:\n    zelyra --tutorial invoice                 Erstellt Projekt, Datenbank und Schema, startet die Anwendung und öffnet den Browser.\n    Die ausgegebene Anwendungsadresse manuell öffnen, falls kein Browser startet.\n    zelyra editor invoice-tutorial            Öffnet Studio für das Tutorialprojekt.\n  Kleines eigenes Projekt:\n    zelyra init ./mein-projekt                Erstellt ein minimales Projekt ohne Datenbank.\n    cd mein-projekt && zelyra run main.zyl    Startet das Programm direkt.\n    zelyra editor                              Startet Studio im aktuellen Ordner und öffnet den Standardbrowser.\n\nWichtige Befehle\n  init/new  Projektgerüst erstellen; init ist der kurze Einstieg, new bietet Vorlagen und Optionen.\n  check     Datei oder Projekt auf Syntax- und Compilerfehler prüfen.\n  run       Ein Zelyra-Programm direkt ausführen.\n  serve     Eine Webanwendung lokal starten.\n  setup     MariaDB-Projekt vorbereiten; `--all` startet Stack und Schema sichtbar. `.` bedeutet aktuelles Verzeichnis, `./test_a` einen Unterordner.\n  db plan   Schemaänderungen zuerst nur anzeigen; db apply setzt einen geprüften Plan um.\n  db create Gibt CREATE-SQL aus; `db setup` richtet das MariaDB-Schema ein.\n  files     Alte, nicht referenzierte Uploads standardmäßig nur vorschauen; Löschen erfordert Wartungsfenster-Bestätigung.\n  outbox    Transaktionale Ereignisse einrichten, prüfen und mit Handlern verarbeiten.\n  task      Native Command-Definitionen anzeigen und compilergeprüft ausführen.\n  schedule  Native Zeitpläne anzeigen oder als Cron-Vorschau ausgeben.\n  service   Linux-systemd-Benutzerdienst mit festem Port installieren und verwalten.\n  routes    `zelyra routes main.zyl` listet deklarierte Seiten, APIs und erzeugte Ressourcenrouten; `--format json` liefert maschinenlesbare Ausgabe.\n  reflect   Prüft das Projekt und exportiert Symbole, Schema, Routen, APIs, Forms und Contracts als versioniertes JSON.\n  editor    Startet den lokalen Studio-Server und öffnet den Standardbrowser; ohne Argument gilt der aktuelle Ordner. `--no-open` überspringt den Browserstart.\n  module init Erstellt ein lokales, offline nutzbares Paketgerüst.\n  uninstall Entfernt nach Bestätigung die aktive Binärdatei; paketverwaltete Installationen werden mit dem Paketmanager entfernt.\n\nGetting started\n  Guided invoice tutorial:\n    zelyra --tutorial invoice                 Creates the project, database, and schema, starts the app, and opens the browser.\n    Open the printed application URL manually if no browser starts.\n    zelyra editor invoice-tutorial            Opens Studio for the tutorial project.\n  Small project of your own:\n    zelyra init ./my-project                  Creates a minimal project without a database.\n    cd my-project && zelyra run main.zyl      Runs the program directly.\n    zelyra editor                              Starts Studio in the current folder and opens the default browser.\n\nKey commands\n  init/new  Create a project; init is the short path, new offers templates and options.\n  check     Check a file or project for syntax and compiler errors.\n  run       Execute a Zelyra program directly.\n  console   Evaluate Zelyra expressions interactively; database writes roll back by default.\n  serve     Start a web application locally.\n  setup     Prepare a MariaDB project; `--all` visibly starts the stack and applies the schema. `.` is the current folder, `./test_a` a subfolder.\n  db plan   Preview schema changes; db apply applies a reviewed plan.\n  db create Emit CREATE SQL; `db setup` initializes the MariaDB database and schema.\n  files     Preview old unreferenced uploads by default; deletion requires maintenance-window acknowledgement.\n  outbox    Set up, inspect, and process transactional events with explicit handlers.\n  task      List and run native, compiler-checked command declarations.\n  schedule  List native schedules or print a cron preview.\n  service   Install and manage a Linux systemd user service with a fixed port.\n  routes    `zelyra routes main.zyl` lists declared pages, APIs, and generated resource routes; use `--format json` for machine-readable output.\n  editor    Start the local Studio server and open the default browser; defaults to the current folder. Use `--no-open` to skip browser launch.\n  module init Create a local package starter without network or build scripts.\n  uninstall Remove the active executable after confirmation; use its package manager for managed installs.\n\nColor: set ZELYRA_COLOR=always|never|auto; NO_COLOR disables automatic ANSI output. Key help headings and commands use a terminal-safe palette.", env!("CARGO_PKG_VERSION"))));
+    eprintln!("{}", terminal::help(&format!("Zelyra {}\n\nUsage:\n  zelyra --help\n  zelyra --version\n  zelyra version\n  zelyra update [--check]\n  zelyra uninstall [--yes] [--dry-run]\n  zelyra --tutorial invoice [directory] [--no-start]\n  zelyra new <directory> [--layout standard [--strict]] [--mariadb] [--template minimal|mariadb-crud|mariadb-auth|mariadb-business] [--web-port <port>] [--host-port <port>] [--db-host-port <port>]\n  zelyra init [directory] [--mariadb] [--template minimal|mariadb-crud|mariadb-auth|mariadb-business] [--web-port <port>] [--host-port <port>] [--db-host-port <port>]\n  zelyra setup [directory] [--database|--schema|--all] [--host-port <port>] [--db-host-port <port>]\n  zelyra setup [directory] --web [--port <port>]\n  zelyra check <file.zyl> [--format human|json]\n  zelyra fmt <file.zyl> [--check]\n  zelyra impact <file.zyl> [--format human|json]\n  zelyra edit --format=json [--apply] <change.json>\n  zelyra context <file.zyl> [--format human|json]\n  zelyra config <file.zyl> [--format human|json]\n  zelyra build <file.zyl>\n  zelyra run <file.zyl> [--entry <function> [--entry-args <JSON-array>]] [--backend ast|mir|bytecode] [--optimize-mir] [--max-steps <n>]\n  zelyra test [path] [--filter <substring>] [--format human|json]\n  zelyra serve <file.zyl> [address]\n  zelyra routes <entry.zyl> [--format human|json]\n  zelyra reflect <entry.zyl> [--format=json|human]\n  zelyra editor [directory] [--port <port>] [--no-open]\n  zelyra import laravel analyze <project> --report <file> [--inspect-database]\n  zelyra import laravel generate <project> --output <new-directory> (--table <name>... | --all-supported)\n  zelyra module init <directory> --name <package-name> [--version <semver>]\n  zelyra module plan <entry.zyl> <module.zyl|resource-id>\n  zelyra module bundle <entry.zyl> <module.zyl|resource-id> --output <dir> [--docker --compiler-ref <40-character-commit>]\n  zelyra package lock [entry.zyl] [--check|--update]\n  zelyra doctor [file.zyl] [--port <port>] [--json]\n  zelyra verify <file.zyl> [--json] [--smt-solver <path> [--smt-solver-arg <arg>...]] [--smt-solver-version <version>] [--smt-timeout-ms <1..60000>]\n  zelyra privacy <map|export-plan|erase-plan> <file.zyl> [--format human|json|md]\n  zelyra doc <file.zyl> [--openapi|--typescript|--states|--workflows]\n  zelyra auth hash-password [--stdin]\n  zelyra auth role <grant|revoke> <file.zyl> <user-id> <role>\n  zelyra auth role-permission <grant|revoke> <file.zyl> <role> <permission>\n  zelyra audit inspect <file.zyl> [--limit <n>]\n  zelyra audit export <file.zyl> [--limit <n>] [--format json|csv]\n  zelyra audit verify <file.zyl>\n  zelyra audit prune <file.zyl> --before <timestamp> [--confirm]\n  zelyra form validate <file.zyl> <FormName> [field=value ...]\n  zelyra outbox <setup|list|requeue|run> [file.zyl] [options]\n  zelyra task <list|run> <main.zyl> [command] [options]\n  zelyra schedule <list|export> <main.zyl> [options]\n  zelyra service <install|change|status|restart|remove> [--port <port>]\n  zelyra db <create|setup|bootstrap|inspect|map|plan|apply|history> <file.zyl>\n  zelyra files cleanup|backup|restore [main.zyl] [options]\n\nSchnelleinstieg\n  Geführtes Rechnungstutorial:\n    zelyra --tutorial invoice                 Erstellt Projekt, Datenbank und Schema, startet die Anwendung und öffnet den Browser.\n    Die ausgegebene Anwendungsadresse manuell öffnen, falls kein Browser startet.\n    zelyra editor invoice-tutorial            Öffnet Studio für das Tutorialprojekt.\n  Kleines eigenes Projekt:\n    zelyra init ./mein-projekt                Erstellt ein minimales Projekt ohne Datenbank.\n    cd mein-projekt && zelyra run main.zyl    Startet das Programm direkt.\n    zelyra editor                              Startet Studio im aktuellen Ordner und öffnet den Standardbrowser.\n\nWichtige Befehle\n  init/new  Projektgerüst erstellen; init ist der kurze Einstieg, new bietet Vorlagen und Optionen.\n  check     Datei oder Projekt auf Syntax- und Compilerfehler prüfen.\n  run       Ein Zelyra-Programm direkt ausführen.\n  serve     Eine Webanwendung lokal starten.\n  setup     MariaDB-Projekt vorbereiten; `--all` startet Stack und Schema sichtbar. `.` bedeutet aktuelles Verzeichnis, `./test_a` einen Unterordner.\n  db plan   Schemaänderungen zuerst nur anzeigen; db apply setzt einen geprüften Plan um.\n  db create Gibt CREATE-SQL aus; `db setup` richtet das MariaDB-Schema ein.\n  files     Alte, nicht referenzierte Uploads standardmäßig nur vorschauen; Löschen erfordert Wartungsfenster-Bestätigung.\n  outbox    Transaktionale Ereignisse einrichten, prüfen und mit Handlern verarbeiten.\n  task      Native Command-Definitionen anzeigen und compilergeprüft ausführen.\n  schedule  Native Zeitpläne anzeigen oder als Cron-Vorschau ausgeben.\n  service   Linux-systemd-Benutzerdienst mit festem Port installieren und verwalten.\n  routes    `zelyra routes main.zyl` listet deklarierte Seiten, APIs und erzeugte Ressourcenrouten; `--format json` liefert maschinenlesbare Ausgabe.\n  reflect   Prüft das Projekt und exportiert Symbole, Schema, Routen, APIs, Forms und Contracts als versioniertes JSON.\n  editor    Startet den lokalen Studio-Server und öffnet den Standardbrowser; ohne Argument gilt der aktuelle Ordner. `--no-open` überspringt den Browserstart.\n  module init Erstellt ein lokales, offline nutzbares Paketgerüst.\n  uninstall Entfernt nach Bestätigung die aktive Binärdatei; paketverwaltete Installationen werden mit dem Paketmanager entfernt.\n\nGetting started\n  Guided invoice tutorial:\n    zelyra --tutorial invoice                 Creates the project, database, and schema, starts the app, and opens the browser.\n    Open the printed application URL manually if no browser starts.\n    zelyra editor invoice-tutorial            Opens Studio for the tutorial project.\n  Small project of your own:\n    zelyra init ./my-project                  Creates a minimal project without a database.\n    cd my-project && zelyra run main.zyl      Runs the program directly.\n    zelyra editor                              Starts Studio in the current folder and opens the default browser.\n\nKey commands\n  init/new  Create a project; init is the short path, new offers templates and options.\n  check     Check a file or project for syntax and compiler errors.\n  run       Execute a Zelyra program directly.\n  console   Evaluate Zelyra expressions interactively; database writes roll back by default.\n  serve     Start a web application locally.\n  setup     Prepare a MariaDB project; `--all` visibly starts the stack and applies the schema. `.` is the current folder, `./test_a` a subfolder.\n  db plan   Preview schema changes; db apply applies a reviewed plan.\n  db create Emit CREATE SQL; `db setup` initializes the MariaDB database and schema.\n  files     Preview old unreferenced uploads by default; deletion requires maintenance-window acknowledgement.\n  outbox    Set up, inspect, and process transactional events with explicit handlers.\n  task      List and run native, compiler-checked command declarations.\n  schedule  List native schedules or print a cron preview.\n  service   Install and manage a Linux systemd user service with a fixed port.\n  routes    `zelyra routes main.zyl` lists declared pages, APIs, and generated resource routes; use `--format json` for machine-readable output.\n  editor    Start the local Studio server and open the default browser; defaults to the current folder. Use `--no-open` to skip browser launch.\n  module init Create a local package starter without network or build scripts.\n  uninstall Remove the active executable after confirmation; use its package manager for managed installs.\n\nColor: set ZELYRA_COLOR=always|never|auto; NO_COLOR disables automatic ANSI output. Key help headings and commands use a terminal-safe palette.", env!("CARGO_PKG_VERSION"))));
 }
 
 fn version_command() -> ExitCode {
@@ -278,7 +279,7 @@ thread_local! {
 
 fn database_usage() {
     eprintln!(
-        "Usage:\n  zelyra db create <file.zyl>\n  zelyra db setup <file.zyl>\n  zelyra db bootstrap <file.zyl>\n  zelyra db inspect <file.zyl>\n  zelyra db map <file.zyl> [--format=text|json]\n  zelyra db plan <file.zyl> [--format=text|json]\n  zelyra db apply <file.zyl> [--plan-id <sha256:...>] [--allow-risky]\n  zelyra db history <file.zyl> [--format=text|json]\n  zelyra db console [file.zyl]\n  zelyra db query <file.zyl> <SQL> [--format table|json|csv] [--tenant <id>] [--limit <n>] [--allow-mutation]\n\n`db create` prints checked CREATE SQL and does not connect to or create a database. `db setup` supports MariaDB, MySQL, and SQLite; for PostgreSQL use `db apply`.\nFor a generated local MariaDB project, `zelyra setup <directory> --all` starts its Docker stack and applies the schema.\nUse a plan id from `db plan --format=json` to refuse applying a plan if the database schema changed after review.\nThe read-only database map groups declared tables by source module and reports live tables without a declaration; module ownership is advisory.\nMariaDB and MySQL schema migrations are journaled; use `db history` to inspect progress and interrupted runs.\n`db console` starts the host database client with project credentials supplied through environment variables, never command-line password arguments. `db query` uses a database-enforced read-only transaction by default; `--allow-mutation` permits transactional INSERT, UPDATE, DELETE, and REPLACE. DDL and administrative SQL are rejected because some engines commit DDL implicitly. `--tenant` binds an explicit `:tenant_id` parameter and does not add row filters.\n--allow-destructive remains available for DESTRUCTIVE plans only.\nA project database uses ZELYRA_DATABASE_<NAME>_URL (for example ZELYRA_DATABASE_MAIN_URL); DATABASE_URL remains a compatibility fallback."
+        "Usage:\n  zelyra db create <file.zyl>\n  zelyra db setup <file.zyl>\n  zelyra db bootstrap <file.zyl>\n  zelyra db inspect <file.zyl>\n  zelyra db map <file.zyl> [--format=text|json]\n  zelyra db plan <file.zyl> [--format=text|json] [--zero-downtime]\n  zelyra db apply <file.zyl> [--plan-id <sha256:...>] [--allow-risky]\n  zelyra db apply <file.zyl> --zero-downtime --phase <expand|backfill|contract> --plan-id <sha256:...> [--confirm-contract]\n  zelyra db history <file.zyl> [--format=text|json]\n  zelyra db console [file.zyl]\n  zelyra db query <file.zyl> <SQL> [--format table|json|csv] [--tenant <id>] [--limit <n>] [--allow-mutation]\n\n`db create` prints checked CREATE SQL and does not connect to or create a database. `db setup` supports MariaDB, MySQL, and SQLite; for PostgreSQL use `db apply`.\nFor a generated local MariaDB project, `zelyra setup <directory> --all` starts its Docker stack and applies the schema.\nUse a plan id from `db plan --format=json` to refuse applying a plan if the database schema changed after review.\n`db plan --zero-downtime` emits a versioned, read-only expand/backfill/contract plan. Apply one phase at a time with the reviewed plan id; backfill runs at most 100 batches of 500 rows per invocation and can be resumed. Contract requires `--confirm-contract`. Unsupported schema changes fail closed. Row counts and lock duration are not estimated.\nThe read-only database map groups declared tables by source module and reports live tables without a declaration; module ownership is advisory.\nMariaDB and MySQL schema migrations are journaled; use `db history` to inspect progress and interrupted runs.\n`db console` starts the host database client with project credentials supplied through environment variables, never command-line password arguments. `db query` uses a database-enforced read-only transaction by default; `--allow-mutation` permits transactional INSERT, UPDATE, DELETE, and REPLACE. DDL and administrative SQL are rejected because some engines commit DDL implicitly. `--tenant` binds an explicit `:tenant_id` parameter and does not add row filters.\n--allow-destructive remains available for DESTRUCTIVE plans only.\nA project database uses ZELYRA_DATABASE_<NAME>_URL (for example ZELYRA_DATABASE_MAIN_URL); DATABASE_URL remains a compatibility fallback."
     );
 }
 
@@ -5229,7 +5230,16 @@ fn page_template_bindings(
     bindings
 }
 
-fn verify_command(path: &str, json: bool) -> ExitCode {
+#[derive(Default)]
+struct VerifyOptions {
+    json: bool,
+    solver: Option<PathBuf>,
+    solver_arguments: Vec<String>,
+    solver_version: Option<String>,
+    timeout_ms: Option<u64>,
+}
+
+fn verify_command(path: &str, options: VerifyOptions) -> ExitCode {
     let program = match validate(path) {
         Ok(program) => program,
         Err(()) => return ExitCode::from(1),
@@ -5245,11 +5255,89 @@ fn verify_command(path: &str, json: bool) -> ExitCode {
     let failed = results
         .iter()
         .any(|result| result.status == VerificationStatus::Failed);
-    if json {
-        println!("{}", format_verification_json(path, &source, &results));
+    let smt_reports = options.solver.as_ref().map(|solver| {
+        let solver_name = solver
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("configured-solver");
+        let solver_version = options
+            .solver_version
+            .as_deref()
+            .unwrap_or("not supplied");
+        let timeout_ms = options.timeout_ms.unwrap_or(1_000);
+        program
+            .functions
+            .iter()
+            .filter(|function| !function.requires.is_empty())
+            .filter_map(|function| {
+                let (status, evidence_class, detail) = match
+                    zelyra_runtime::translate_smt_preconditions(function)
+                {
+                    zelyra_runtime::SmtTranslation::NoContracts => return None,
+                    zelyra_runtime::SmtTranslation::Unsupported(reason) => (
+                        "UNSUPPORTED",
+                        "UNVERIFIED",
+                        format!("unsupported SMT input: {reason}"),
+                    ),
+                    zelyra_runtime::SmtTranslation::Query(query) => {
+                        let run = smt_cli::run_solver(
+                            solver,
+                            &options.solver_arguments,
+                            std::time::Duration::from_millis(timeout_ms),
+                            &query,
+                        );
+                        (
+                            run.status.as_str(),
+                            run.status.evidence_class(),
+                            run.detail.to_owned(),
+                        )
+                    }
+                };
+                Some(json!({
+                    "function": function.name,
+                    "status": status,
+                    "evidence_class": evidence_class,
+                    "message": detail,
+                    "solver": {
+                        "name": solver_name,
+                        "version": solver_version,
+                        "timeout_ms": timeout_ms
+                    },
+                    "trust_assumption": "The configured solver and its execution environment are trusted; solver answers are not independently proof-checked."
+                }))
+            })
+            .collect::<Vec<_>>()
+    });
+    if options.json {
+        let verification =
+            serde_json::from_str::<Value>(&format_verification_json(path, &source, &results))
+                .expect("verification JSON formatter must emit valid JSON");
+        if let Some(smt_reports) = smt_reports {
+            println!(
+                "{}",
+                json!({
+                    "schema_version": 1,
+                    "verification": verification,
+                    "smt_preconditions": smt_reports
+                })
+            );
+        } else {
+            println!("{}", verification);
+        }
     } else {
         for result in &results {
             println!("{}", format_verification_result(path, &source, result));
+        }
+        if let Some(smt_reports) = smt_reports {
+            for report in smt_reports {
+                println!(
+                    "SMT preconditions [{}] {}: {} ({})",
+                    report["evidence_class"].as_str().unwrap_or("UNVERIFIED"),
+                    report["function"].as_str().unwrap_or("<unknown>"),
+                    report["status"].as_str().unwrap_or("UNVERIFIED"),
+                    report["message"].as_str().unwrap_or("no solver result")
+                );
+            }
         }
     }
     if failed {
@@ -5622,7 +5710,11 @@ fn project_uses_reserved_module_settings_route(program: &zelyra_ast::Program) ->
 }
 
 fn project_uses_reserved_health_route(program: &zelyra_ast::Program) -> bool {
-    let reserved_path = zelyra_web::HEALTH_LIVENESS_PATH;
+    project_uses_reserved_route(program, zelyra_web::HEALTH_LIVENESS_PATH)
+        || project_uses_reserved_route(program, zelyra_web::METRICS_PATH)
+}
+
+fn project_uses_reserved_route(program: &zelyra_ast::Program, reserved_path: &str) -> bool {
     program
         .pages
         .iter()
@@ -7777,10 +7869,7 @@ fn validate_project_features(path: &str, program: &zelyra_ast::Program) -> Resul
         diagnostic(
             path,
             "E-WEB-005",
-            &format!(
-                "route `{}` is reserved for Zelyra liveness checks",
-                zelyra_web::HEALTH_LIVENESS_PATH
-            ),
+            "route conflicts with reserved Zelyra system endpoints `/__zelyra/health/live` or `/__zelyra/metrics`",
             1,
             1,
         );
@@ -11189,8 +11278,7 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        if let Err(error) = zelyra_database::outbox::ensure_mariadb_outbox(&scheduler_database_url)
-        {
+        if let Err(error) = zelyra_database::outbox::ensure_outbox(&scheduler_database_url) {
             diagnostic(
                 &path,
                 "E-TASK-004",
@@ -11269,6 +11357,20 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let local_metrics_enabled = match env::var("ZELYRA_METRICS") {
+        Err(env::VarError::NotPresent) => false,
+        Ok(value) if value == "loopback" => true,
+        _ => {
+            diagnostic(
+                &path,
+                "E-CONFIG-001",
+                "ZELYRA_METRICS accepts only `loopback`; unset it to keep metrics disabled",
+                1,
+                1,
+            );
+            return ExitCode::from(1);
+        }
+    };
     println!("Zelyra server listening on http://{actual_address}");
     let page_content_types = program
         .pages
@@ -11295,6 +11397,7 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
     .with_project_theme_css(theme_css)
     .with_project_ui_catalogs(ui_catalogs)
     .with_schedule_probe_token(schedule_probe_token)
+    .with_local_metrics(local_metrics_enabled)
     .with_database_capability(database_capability_granted)
     .with_public_dir(schedule_project_root.as_deref().unwrap_or_else(|| {
         std::path::Path::new(&path)

@@ -1078,6 +1078,9 @@ fn remove_command(args: &mut impl Iterator<Item = String>) -> Result<String, Str
             item["publisher"] = value(source.publisher);
             item["public_key"] = value(source.public_key);
             item["artifact_sha256"] = value(source.artifact_sha256);
+            if let Some(signature) = source.signature {
+                item["signature"] = value(signature);
+            }
             table.insert(&identity, Item::Table(item));
         }
     }
@@ -1410,6 +1413,7 @@ fn add_command(args: &mut impl Iterator<Item = String>, updating: bool) -> Resul
     source["publisher"] = value(artifact.publisher.clone());
     source["public_key"] = value(hex_encode(&artifact.public_key));
     source["artifact_sha256"] = value(entry.artifact_sha256.clone());
+    source["signature"] = value(artifact.signature.clone());
     source_table.insert(&alias, Item::Table(source));
     let provenance = document
         .entry("package_provenance")
@@ -1429,6 +1433,9 @@ fn add_command(args: &mut impl Iterator<Item = String>, updating: bool) -> Resul
         table["publisher"] = value(source.publisher);
         table["public_key"] = value(source.public_key);
         table["artifact_sha256"] = value(source.artifact_sha256);
+        if let Some(signature) = source.signature {
+            table["signature"] = value(signature);
+        }
         provenance.insert(&identity, Item::Table(table));
     }
     for package in &closure.packages {
@@ -1438,6 +1445,7 @@ fn add_command(args: &mut impl Iterator<Item = String>, updating: bool) -> Resul
         source["publisher"] = value(package.artifact.publisher.clone());
         source["public_key"] = value(hex_encode(&package.artifact.public_key));
         source["artifact_sha256"] = value(package.entry.artifact_sha256.clone());
+        source["signature"] = value(package.artifact.signature.clone());
         provenance.insert(&identity, Item::Table(source));
     }
     let new_manifest = document.to_string();
@@ -1600,6 +1608,9 @@ fn update_plan_command(args: &mut impl Iterator<Item = String>) -> Result<String
             item["publisher"] = value(source.publisher.clone());
             item["public_key"] = value(source.public_key.clone());
             item["artifact_sha256"] = value(source.artifact_sha256.clone());
+            if let Some(signature) = &source.signature {
+                item["signature"] = value(signature.clone());
+            }
             provenance.insert(identity, Item::Table(item));
         }
     }
@@ -1888,6 +1899,9 @@ fn update_plan_command(args: &mut impl Iterator<Item = String>) -> Result<String
                 .expect("package source was validated above");
             source["registry"] = value(registry.as_str());
             source["artifact_sha256"] = value(artifact_sha256.clone());
+            source["publisher"] = value(artifact.publisher.clone());
+            source["public_key"] = value(hex_encode(&artifact.public_key));
+            source["signature"] = value(artifact.signature.clone());
             for dependency_package in &closure.packages {
                 let identity = format!(
                     "{}@{}",
@@ -1913,6 +1927,7 @@ fn update_plan_command(args: &mut impl Iterator<Item = String>) -> Result<String
                 item["publisher"] = value(dependency_package.artifact.publisher.clone());
                 item["public_key"] = value(hex_encode(&dependency_package.artifact.public_key));
                 item["artifact_sha256"] = value(dependency_package.entry.artifact_sha256.clone());
+                item["signature"] = value(dependency_package.artifact.signature.clone());
                 provenance.insert(&identity, Item::Table(item));
             }
             for dependency_package in &closure.packages {
@@ -2756,9 +2771,13 @@ fn sign_command(args: &mut impl Iterator<Item = String>) -> Result<String, Strin
 }
 
 fn verify_command(args: &mut impl Iterator<Item = String>) -> Result<String, String> {
-    let artifact = args.next().map(PathBuf::from).ok_or_else(|| {
-        "usage: zelyra package verify <artifact.zpkg> [--trust <trust-file>]".to_owned()
+    let first = args.next().ok_or_else(|| {
+        "usage: zelyra package verify <artifact.zpkg> [--trust <trust-file>] | --dependencies [--trust <trust-file>]".to_owned()
     })?;
+    if first == "--dependencies" {
+        return verify_dependencies_command(args);
+    }
+    let artifact = PathBuf::from(first);
     let mut trust_path = None;
     while let Some(argument) = args.next() {
         match argument.as_str() {
@@ -2785,6 +2804,97 @@ fn verify_command(args: &mut impl Iterator<Item = String>) -> Result<String, Str
     ))
 }
 
+fn verify_dependencies_command(args: &mut impl Iterator<Item = String>) -> Result<String, String> {
+    let mut trust_path = None;
+    while let Some(argument) = args.next() {
+        match argument.as_str() {
+            "--trust" if trust_path.is_none() => {
+                trust_path = Some(PathBuf::from(required_value(args, "--trust")?));
+            }
+            _ => return Err("unexpected or repeated package verify option".into()),
+        }
+    }
+    let workspace = fs::canonicalize(
+        std::env::current_dir()
+            .map_err(|error| format!("cannot read current directory: {error}"))?,
+    )
+    .map_err(|error| format!("cannot resolve project directory: {error}"))?;
+    let graph = PackageGraph::load(&workspace)
+        .map_err(|error| error.message)?
+        .ok_or_else(|| {
+            "package dependency verification requires a project [package] manifest".to_owned()
+        })?;
+    graph.check_lockfile().map_err(|error| error.message)?;
+    let trust_path = trust_path.unwrap_or_else(|| workspace.join(DEFAULT_TRUST_FILE));
+    if let Some(root) = graph.packages.get("") {
+        for (alias, relative_root) in &root.dependencies {
+            let Some(package) = graph.packages.get(relative_root) else {
+                return Err(format!(
+                    "dependency `{alias}` is missing from the installed package graph"
+                ));
+            };
+            let identity = super::registry_package_identity(&package.name, &package.version);
+            let Some(provenance) = graph.registry_provenance.get(&identity) else {
+                continue;
+            };
+            let source = root.sources.get(alias).ok_or_else(|| {
+                format!("registry dependency `{alias}` has no direct package source record")
+            })?;
+            if source.registry != provenance.registry
+                || source.publisher != provenance.publisher
+                || source.public_key != provenance.public_key
+                || source.artifact_sha256 != provenance.artifact_sha256
+                || source.signature != provenance.signature
+            {
+                return Err(format!("registry dependency `{alias}` source record conflicts with the signed provenance for {identity}"));
+            }
+        }
+    }
+    let mut verified = 0usize;
+    for (identity, source) in &graph.registry_provenance {
+        let package = graph
+            .packages
+            .values()
+            .find(|package| {
+                super::registry_package_identity(&package.name, &package.version) == *identity
+            })
+            .ok_or_else(|| {
+                format!("registry provenance for {identity} has no installed package")
+            })?;
+        let signature_hex = source.signature.as_deref().ok_or_else(|| {
+            format!("registry package {identity} has no persisted signature; reinstall it with a signed registry release before offline verification")
+        })?;
+        let public_key = hex_decode(&source.public_key)?;
+        if public_key.len() != 32 {
+            return Err(format!(
+                "registry package {identity} has an invalid Ed25519 public key"
+            ));
+        }
+        let signature = hex_decode(signature_hex)?;
+        if signature.len() != 64 {
+            return Err(format!(
+                "registry package {identity} has an invalid Ed25519 signature"
+            ));
+        }
+        if !trusted_key(&trust_path, &source.publisher, &public_key)? {
+            return Err(format!("registry package {identity} signature key for publisher `{}` is not trusted in {}; review the key and add it explicitly with `zelyra package trust add`", source.publisher, trust_path.display()));
+        }
+        let payload = signature_payload(
+            &source.publisher,
+            &package.name,
+            &package.version.to_string(),
+            &package.checksum,
+        );
+        UnparsedPublicKey::new(&ED25519, &public_key)
+            .verify(payload.as_bytes(), &signature)
+            .map_err(|_| format!("registry package {identity} source checksum or signature does not match its trusted publisher"))?;
+        verified += 1;
+    }
+    Ok(format!(
+        "verified {verified} trusted registry package signature(s) and the package lock/checksums offline"
+    ))
+}
+
 #[derive(Clone, Debug)]
 struct VerifiedArtifact {
     publisher: String,
@@ -2792,6 +2902,7 @@ struct VerifiedArtifact {
     version: String,
     checksum: String,
     public_key: Vec<u8>,
+    signature: String,
     files: Vec<(String, String)>,
 }
 
@@ -2845,7 +2956,8 @@ fn verify_artifact(bytes: &[u8]) -> Result<VerifiedArtifact, String> {
     if public_key.len() != 32 {
         return Err("Ed25519 public key must contain 32 bytes".into());
     }
-    let signature = hex_decode(required_string(object, "signature")?)?;
+    let signature_hex = required_string(object, "signature")?.to_owned();
+    let signature = hex_decode(&signature_hex)?;
     if signature.len() != 64 {
         return Err("Ed25519 signature must contain 64 bytes".into());
     }
@@ -2912,6 +3024,7 @@ fn verify_artifact(bytes: &[u8]) -> Result<VerifiedArtifact, String> {
         version,
         checksum,
         public_key,
+        signature: signature_hex,
         files,
     })
 }

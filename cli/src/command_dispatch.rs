@@ -640,19 +640,57 @@ pub(super) fn run() -> ExitCode {
             usage();
             return ExitCode::from(2);
         };
-        let json = match args.next() {
-            None => false,
-            Some(flag) if flag == "--json" => true,
-            Some(_) => {
-                usage();
-                return ExitCode::from(2);
+        let mut options = VerifyOptions::default();
+        while let Some(argument) = args.next() {
+            match argument.as_str() {
+                "--json" if !options.json => options.json = true,
+                "--smt-solver" if options.solver.is_none() => {
+                    let Some(value) = args.next() else {
+                        usage();
+                        return ExitCode::from(2);
+                    };
+                    options.solver = Some(value.into());
+                }
+                "--smt-solver-arg" if options.solver.is_some() => {
+                    let Some(value) = args.next() else {
+                        usage();
+                        return ExitCode::from(2);
+                    };
+                    options.solver_arguments.push(value);
+                }
+                "--smt-solver-version"
+                    if options.solver.is_some() && options.solver_version.is_none() =>
+                {
+                    let Some(value) = args.next() else {
+                        usage();
+                        return ExitCode::from(2);
+                    };
+                    if value.trim().is_empty() || value.len() > 128 {
+                        usage();
+                        return ExitCode::from(2);
+                    }
+                    options.solver_version = Some(value);
+                }
+                "--smt-timeout-ms" if options.solver.is_some() && options.timeout_ms.is_none() => {
+                    let Some(value) = args.next() else {
+                        usage();
+                        return ExitCode::from(2);
+                    };
+                    options.timeout_ms = match value.parse::<u64>() {
+                        Ok(timeout) if (1..=60_000).contains(&timeout) => Some(timeout),
+                        _ => {
+                            usage();
+                            return ExitCode::from(2);
+                        }
+                    };
+                }
+                _ => {
+                    usage();
+                    return ExitCode::from(2);
+                }
             }
-        };
-        if args.next().is_some() {
-            usage();
-            return ExitCode::from(2);
         }
-        return verify_command(&path, json);
+        return verify_command(&path, options);
     }
     let Some(path) = args.next() else {
         usage();
