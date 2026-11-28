@@ -63,6 +63,10 @@ baseline.
 
 ## Proposed rules for published formats
 
+The binding security-update policy planned for 1.9.0 is documented in the
+[security update policy](security-update-policy.en.md). It takes effect only
+with final `v1.9.0`; private vulnerability reporting remains a release gate.
+
 1. **Release boundary:** compatibility is checked against an exact published
    tag. Prerelease and branch builds may change project or manifest formats
    and must label them experimental.

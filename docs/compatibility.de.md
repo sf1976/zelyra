@@ -66,6 +66,11 @@ zum veröffentlichten Stand 1.8.0.
 
 ## Vorgeschlagene Regeln für veröffentlichte Formate
 
+Die für 1.9.0 vorgesehene verbindliche Sicherheitsupdate-Richtlinie steht in
+der [Richtlinie für Sicherheitsupdates](security-update-policy.de.md). Sie gilt
+erst ab dem finalen `v1.9.0`; die private Meldemöglichkeit bleibt ein
+Release-Gate.
+
 1. **Releasegrenze:** Kompatibilität wird gegen einen exakten veröffentlichten
    Tag geprüft. Vorab- und Branch-Builds dürfen Projekt- oder Manifestformate
    ändern und müssen diese als experimentell kennzeichnen.
