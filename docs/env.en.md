@@ -626,6 +626,18 @@ used for passwords or other secrets. Affected checks and commands are
 tests cover typing, capabilities, prompt output, line endings, and EOF. This
 setting is not a secret.
 
+## Local observability
+
+| Variable | Default | Precedence | Classification and effect | Affected commands and tests |
+|---|---|---|---|---|
+| `ZELYRA_METRICS` | unset; metrics off | Process environment only; the project `.env` and `zelyra.toml` are not read for this setting | Not a secret, but security-sensitive. Only the exact value `loopback` enables `GET`/`HEAD` on `/__zelyra/metrics`; every other set value stops `zelyra serve` with `E-CONFIG-001`. The endpoint exposes fixed aggregate counters and checks the TCP peer address. | `zelyra serve`; `cli/tests/machine_interfaces.rs::local_metrics_are_disabled_by_default_and_require_the_loopback_setting`; see [`observability.en.md`](observability.en.md) |
+
+The loopback check applies to the TCP connection Zelyra actually sees. A local
+reverse proxy can forward public requests over a loopback connection. If the
+proxy does not authenticate and block `/__zelyra/metrics`, it can therefore
+make the endpoint publicly reachable. Operators must explicitly block this
+path at every proxy or keep it local.
+
 ## Maintenance rule for new settings
 
 Every new environment variable or project switch must be added here before its

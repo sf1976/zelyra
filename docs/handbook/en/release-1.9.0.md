@@ -62,7 +62,7 @@ The second command checks installed source checksums, stored Ed25519 signatures,
 
 ## Local metrics without telemetry
 
-The local Prometheus endpoint `/__zelyra/metrics` is disabled by default. It is enabled explicitly with `ZELYRA_METRICS=loopback`; any other set value stops startup. When enabled, it accepts only loopback connections and emits fixed aggregate counters without URLs, request bodies, identities, or business records. It sends no data to a provider. The static CI check blocks known telemetry SDKs and exporter markers, but cannot semantically assess arbitrary application networking. See the [observability contract](../../observability.en.md).
+The local Prometheus endpoint `/__zelyra/metrics` is disabled by default. Only the process variable `ZELYRA_METRICS=loopback` enables it; a project `.env` is not loaded for this setting and any other set value stops startup. The endpoint checks the TCP peer address and emits fixed aggregate counters without URLs, request bodies, identities, or business records. A local reverse proxy can forward public requests as loopback and must explicitly block this path or keep it local. The endpoint sends no data to a provider. The static CI check blocks known telemetry SDKs and exporter markers, but cannot semantically assess arbitrary application networking. See the [observability contract](../../observability.en.md).
 
 ## Zelyra Studio: business-model explorer
 

@@ -15,6 +15,12 @@ Labels für Pfad, Methode, Host, Anfrage-ID oder Benutzer. Anfrageinhalte,
 Geschäftsdaten und Datenbankverbindungen werden nicht gelesen. Antworten
 verwenden `Cache-Control: no-store`.
 
+Die Prüfung wertet die tatsächliche TCP-Peer-Adresse aus; weitergereichte
+`X-Forwarded-For`-Header ändern sie nicht. Ein lokaler Reverse-Proxy kann
+öffentliche Anfragen dennoch als Loopback an Zelyra weiterleiten. Betreiber
+müssen `/__zelyra/metrics` deshalb am Proxy ausdrücklich authentifizieren und
+sperren oder nur lokal bereitstellen.
+
 Der CI-Gate `scripts/check_no_telemetry.py` blockiert bekannte
 Telemetrie-SDKs in Cargo- und npm-Manifests/Lockdateien sowie explizite
 Vendor-/Exporter-Konfigurationsmarker in Rust-, JavaScript-, TypeScript-, Python-

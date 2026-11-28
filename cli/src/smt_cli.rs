@@ -1,7 +1,7 @@
 use std::{
     io::{Read, Write},
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -9,6 +9,147 @@ use std::{
 use zelyra_runtime::{parse_smt_solver_response, SmtSolverResponse};
 
 const MAX_SOLVER_OUTPUT_BYTES: usize = 64 * 1024;
+
+#[cfg(unix)]
+struct SolverProcessTree;
+
+#[cfg(unix)]
+impl SolverProcessTree {
+    fn prepare(command: &mut Command) -> std::io::Result<Self> {
+        use std::os::unix::process::CommandExt;
+
+        command.process_group(0);
+        Ok(Self)
+    }
+
+    fn attach(&self, _child: &Child) -> bool {
+        true
+    }
+
+    fn try_wait(&self, child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
+        use std::mem::MaybeUninit;
+
+        let mut information = MaybeUninit::<libc::siginfo_t>::zeroed();
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                information.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let information = unsafe { information.assume_init() };
+        if unsafe { information.si_pid() } == 0 {
+            return Ok(None);
+        }
+
+        // WNOWAIT keeps the child PID reserved until the group is killed,
+        // avoiding a PID-reuse race between observing exit and signaling the
+        // process group.
+        self.terminate(child);
+        child.wait().map(Some)
+    }
+
+    fn terminate(&self, child: &mut Child) {
+        let process_group = child.id() as libc::pid_t;
+        // The solver and its descendants share this group unless they
+        // deliberately escape it. Kill the group so inherited pipes cannot
+        // keep the output reader threads blocked after a timeout or exit.
+        let _ = unsafe { libc::kill(-process_group, libc::SIGKILL) };
+        let _ = child.kill();
+    }
+}
+
+#[cfg(windows)]
+struct SolverProcessTree(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl SolverProcessTree {
+    fn prepare(_command: &mut Command) -> std::io::Result<Self> {
+        use windows_sys::Win32::{
+            Foundation::HANDLE,
+            System::JobObjects::{
+                CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            },
+        };
+
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut information = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        information.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let configured = unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&information as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if configured == 0 {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(job) };
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(job as HANDLE))
+    }
+
+    fn attach(&self, child: &Child) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        unsafe {
+            windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(
+                self.0,
+                child.as_raw_handle().cast(),
+            ) != 0
+        }
+    }
+
+    fn try_wait(&self, child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
+        let status = child.try_wait()?;
+        if status.is_some() {
+            self.terminate(child);
+        }
+        Ok(status)
+    }
+
+    fn terminate(&self, child: &mut Child) {
+        let _ = unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1) };
+        let _ = child.kill();
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SolverProcessTree {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+struct SolverProcessTree;
+
+#[cfg(not(any(unix, windows)))]
+impl SolverProcessTree {
+    fn prepare(_command: &mut Command) -> std::io::Result<Self> {
+        Ok(Self)
+    }
+
+    fn attach(&self, _child: &Child) -> bool {
+        true
+    }
+
+    fn try_wait(&self, child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
+        child.try_wait()
+    }
+
+    fn terminate(&self, child: &mut Child) {
+        let _ = child.kill();
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SolverStatus {
@@ -52,13 +193,22 @@ pub(super) fn run_solver(
     timeout: Duration,
     query: &str,
 ) -> SolverRun {
-    let mut child = match Command::new(executable)
+    let mut command = Command::new(executable);
+    command
         .args(arguments)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
+        .stderr(Stdio::piped());
+    let process_tree = match SolverProcessTree::prepare(&mut command) {
+        Ok(process_tree) => process_tree,
+        Err(_) => {
+            return SolverRun {
+                status: SolverStatus::Error,
+                detail: "could not prepare process isolation for the configured solver",
+            }
+        }
+    };
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(_) => {
             return SolverRun {
@@ -67,9 +217,17 @@ pub(super) fn run_solver(
             }
         }
     };
+    if !process_tree.attach(&child) {
+        process_tree.terminate(&mut child);
+        let _ = child.wait();
+        return SolverRun {
+            status: SolverStatus::Error,
+            detail: "could not attach the configured solver to process isolation",
+        };
+    }
 
     let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
+        process_tree.terminate(&mut child);
         let _ = child.wait();
         return SolverRun {
             status: SolverStatus::Error,
@@ -77,7 +235,7 @@ pub(super) fn run_solver(
         };
     };
     let Some(stderr) = child.stderr.take() else {
-        let _ = child.kill();
+        process_tree.terminate(&mut child);
         let _ = child.wait();
         return SolverRun {
             status: SolverStatus::Error,
@@ -87,7 +245,7 @@ pub(super) fn run_solver(
     let stdout_reader = thread::spawn(move || read_capped(stdout));
     let stderr_reader = thread::spawn(move || read_capped(stderr));
     let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.kill();
+        process_tree.terminate(&mut child);
         let _ = child.wait();
         return SolverRun {
             status: SolverStatus::Error,
@@ -104,23 +262,22 @@ pub(super) fn run_solver(
     let start = Instant::now();
     let mut wait_error = false;
     let exit_status = loop {
-        match child.try_wait() {
+        match process_tree.try_wait(&mut child) {
             Ok(Some(status)) => break Some(status),
             Ok(None) if start.elapsed() < timeout => thread::sleep(Duration::from_millis(5)),
             Ok(None) => {
-                let _ = child.kill();
+                process_tree.terminate(&mut child);
                 let _ = child.wait();
                 break None;
             }
             Err(_) => {
-                let _ = child.kill();
+                process_tree.terminate(&mut child);
                 let _ = child.wait();
                 wait_error = true;
                 break None;
             }
         }
     };
-
     if wait_error {
         let _ = writer.join();
         let _ = stdout_reader.join();
@@ -193,6 +350,47 @@ pub(super) fn run_solver(
             status: SolverStatus::Malformed,
             detail: "solver output was not exactly sat, unsat, or unknown",
         },
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_kills_solver_descendants_holding_output_pipes() {
+        let start = Instant::now();
+        let result = run_solver(
+            Path::new("/bin/sh"),
+            &["-c".into(), "(sleep 5) &\nsleep 5".into()],
+            Duration::from_millis(50),
+            "(check-sat)\n(exit)\n",
+        );
+
+        assert_eq!(result.status, SolverStatus::Timeout);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "process-group timeout took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn successful_solver_exit_does_not_wait_for_background_descendants() {
+        let start = Instant::now();
+        let result = run_solver(
+            Path::new("/bin/sh"),
+            &["-c".into(), "(sleep 5) &\nprintf 'sat\\n'".into()],
+            Duration::from_secs(1),
+            "(check-sat)\n(exit)\n",
+        );
+
+        assert_eq!(result.status, SolverStatus::Sat);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "descendant pipe cleanup took {:?}",
+            start.elapsed()
+        );
     }
 }
 

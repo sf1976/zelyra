@@ -3592,10 +3592,15 @@ fn check_rejects_routes_that_shadow_the_builtin_liveness_endpoint() {
 
 #[test]
 fn local_metrics_are_disabled_by_default_and_require_the_loopback_setting() {
-    let source = temporary_source(
-        "local-metrics",
+    let directory = temporary_directory("local-metrics");
+    fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("main.zyl");
+    fs::write(
+        &source,
         "page \"/\" { html { <main>Metrics test</main> } }\n",
-    );
+    )
+    .unwrap();
+    fs::write(directory.join(".env"), "ZELYRA_METRICS=loopback\n").unwrap();
     let request_metrics = |address: &str| -> Result<String, String> {
         let socket_address: SocketAddr = address
             .parse()
@@ -3653,8 +3658,7 @@ fn local_metrics_are_disabled_by_default_and_require_the_loopback_setting() {
         .env("ZELYRA_METRICS", "public")
         .output()
         .expect("Zelyra CLI should reject unsupported metrics settings");
-    let _ = fs::remove_file(&source);
-    let _ = fs::remove_dir(source.parent().unwrap());
+    fs::remove_dir_all(directory).unwrap();
 
     let default_response = default_result.expect("default metrics request should complete");
     assert!(

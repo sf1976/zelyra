@@ -1,0 +1,8 @@
+fn main() -> Int {
+    values = [2, -1, 4] |> filter(|item| item > 0) |> map(|item| item * 2)
+    mutable total = 0
+    for item in values {
+        total = total + item
+    }
+    return total
+}

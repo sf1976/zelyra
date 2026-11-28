@@ -1,0 +1,6 @@
+fn main() -> Int {
+    left = 7
+    right = 3
+    selected = if left > right { left } else { right }
+    return selected + left * right
+}

@@ -62,7 +62,7 @@ Der zweite Befehl prüft installierte Quellprüfsummen, gespeicherte Ed25519-Sig
 
 ## Lokale Metriken ohne Telemetrie
 
-Der lokale Prometheus-Endpunkt `/__zelyra/metrics` ist standardmäßig deaktiviert. Aktivierung erfolgt ausdrücklich mit `ZELYRA_METRICS=loopback`; gesetzte, unbekannte Werte beenden den Start. Aktiviert akzeptiert der Endpunkt nur Loopback-Verbindungen und liefert fest begrenzte Summenzähler ohne URLs, Anfragekörper, Identitäten oder Geschäftsdatensätze. Er sendet keine Daten an einen Anbieter. Der statische CI-Check blockiert bekannte Telemetrie-SDKs und Exporter-Marker, kann aber beliebige Anwendungsnetzwerklogik nicht semantisch beurteilen. Siehe [Observability-Vertrag](../../observability.de.md).
+Der lokale Prometheus-Endpunkt `/__zelyra/metrics` ist standardmäßig deaktiviert. Nur die Prozessvariable `ZELYRA_METRICS=loopback` aktiviert ihn; eine Projekt-`.env` wird dafür nicht geladen und andere gesetzte Werte beenden den Start. Der Endpunkt prüft die TCP-Peer-Adresse und liefert fest begrenzte Summenzähler ohne URLs, Anfragekörper, Identitäten oder Geschäftsdatensätze. Ein lokaler Reverse-Proxy kann öffentliche Anfragen als Loopback weiterleiten und muss diesen Pfad ausdrücklich sperren oder lokal halten. Der Endpunkt sendet keine Daten an einen Anbieter. Der statische CI-Check blockiert bekannte Telemetrie-SDKs und Exporter-Marker, kann aber beliebige Anwendungsnetzwerklogik nicht semantisch beurteilen. Siehe [Observability-Vertrag](../../observability.de.md).
 
 ## Zelyra Studio: Fachmodell-Explorer
 
