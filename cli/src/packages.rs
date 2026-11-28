@@ -31,6 +31,7 @@ pub(crate) struct PackageSource {
     publisher: String,
     public_key: String,
     artifact_sha256: String,
+    signature: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -983,6 +984,9 @@ impl PackageGraph {
                     "artifact_sha256".into(),
                     toml::Value::String(source.artifact_sha256.clone()),
                 );
+                if let Some(signature) = &source.signature {
+                    source_value.insert("signature".into(), toml::Value::String(signature.clone()));
+                }
                 package_sources.insert(alias.clone(), toml::Value::Table(source_value));
             }
         }
@@ -1024,6 +1028,9 @@ impl PackageGraph {
                     "artifact_sha256".into(),
                     toml::Value::String(source.artifact_sha256.clone()),
                 );
+                if let Some(signature) = &source.signature {
+                    source_value.insert("signature".into(), toml::Value::String(signature.clone()));
+                }
                 package_provenance.insert(identity, toml::Value::Table(source_value));
             }
         }
@@ -1934,11 +1941,11 @@ fn parse_package_sources(
         let fields = value.as_table().ok_or_else(|| PackageError {
             message: format!("package source `{alias}` must be a table"),
         })?;
-        if fields.len() != 4
+        if !(fields.len() == 4 || fields.len() == 5)
             || fields.keys().any(|key| {
                 !matches!(
                     key.as_str(),
-                    "registry" | "publisher" | "public_key" | "artifact_sha256"
+                    "registry" | "publisher" | "public_key" | "artifact_sha256" | "signature"
                 )
             })
         {
@@ -1960,6 +1967,19 @@ fn parse_package_sources(
             publisher: get("publisher")?,
             public_key: get("public_key")?,
             artifact_sha256: get("artifact_sha256")?,
+            signature: fields
+                .get("signature")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| PackageError {
+                            message: format!(
+                                "package source `{alias}` field `signature` must be a string"
+                            ),
+                        })
+                })
+                .transpose()?,
         };
         let url = url::Url::parse(&source.registry).map_err(|error| PackageError {
             message: format!("package source `{alias}` has invalid registry URL: {error}"),
@@ -2003,6 +2023,9 @@ fn parse_package_sources(
             || !source.artifact_sha256[7..]
                 .bytes()
                 .all(|byte| byte.is_ascii_hexdigit())
+            || source.signature.as_ref().is_some_and(|signature| {
+                signature.len() != 128 || !signature.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
         {
             return Err(PackageError {
                 message: format!(
@@ -2046,11 +2069,11 @@ fn parse_registry_provenance(
         let fields = value.as_table().ok_or_else(|| PackageError {
             message: format!("package provenance `{identity}` must be a table"),
         })?;
-        if fields.len() != 4
+        if !(fields.len() == 4 || fields.len() == 5)
             || fields.keys().any(|key| {
                 !matches!(
                     key.as_str(),
-                    "registry" | "publisher" | "public_key" | "artifact_sha256"
+                    "registry" | "publisher" | "public_key" | "artifact_sha256" | "signature"
                 )
             })
         {
@@ -2074,6 +2097,14 @@ fn parse_registry_provenance(
             publisher: get("publisher")?,
             public_key: get("public_key")?,
             artifact_sha256: get("artifact_sha256")?,
+            signature: fields
+                .get("signature")
+                .map(|value| {
+                    value.as_str().map(str::to_owned).ok_or_else(|| PackageError {
+                        message: format!("package provenance `{identity}` field `signature` must be a string"),
+                    })
+                })
+                .transpose()?,
         };
         validate_dependency_registry(&source.registry, identity)?;
         if source.publisher.is_empty()
@@ -2098,6 +2129,9 @@ fn parse_registry_provenance(
             || !source.artifact_sha256[7..]
                 .bytes()
                 .all(|byte| byte.is_ascii_hexdigit())
+            || source.signature.as_ref().is_some_and(|signature| {
+                signature.len() != 128 || !signature.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
         {
             return Err(PackageError {
                 message: format!(
@@ -2253,7 +2287,20 @@ fn render_lock(
     packages: &BTreeMap<String, Package>,
     registry_provenance: &BTreeMap<String, PackageSource>,
 ) -> String {
-    let lock_version = if registry_provenance.is_empty() { 1 } else { 2 };
+    let has_signed_provenance = registry_provenance
+        .values()
+        .any(|source| source.signature.is_some())
+        || packages
+            .values()
+            .flat_map(|package| package.sources.values())
+            .any(|source| source.signature.is_some());
+    let lock_version = if has_signed_provenance {
+        3
+    } else if registry_provenance.is_empty() {
+        1
+    } else {
+        2
+    };
     let mut output = format!("lock_version = {lock_version}\n\n");
     for (index, package) in packages.values().enumerate() {
         if index > 0 {
@@ -2276,6 +2323,9 @@ fn render_lock(
             output.push_str(&format!("publisher = {:?}\n", source.publisher));
             output.push_str(&format!("public_key = {:?}\n", source.public_key));
             output.push_str(&format!("artifact_sha256 = {:?}\n", source.artifact_sha256));
+            if let Some(signature) = &source.signature {
+                output.push_str(&format!("signature = {:?}\n", signature));
+            }
         }
     }
     if !registry_provenance.is_empty() {
@@ -2286,6 +2336,9 @@ fn render_lock(
             output.push_str(&format!("publisher = {:?}\n", source.publisher));
             output.push_str(&format!("public_key = {:?}\n", source.public_key));
             output.push_str(&format!("artifact_sha256 = {:?}\n", source.artifact_sha256));
+            if let Some(signature) = &source.signature {
+                output.push_str(&format!("signature = {:?}\n", signature));
+            }
         }
     }
     output

@@ -187,6 +187,7 @@ An exact, trusted release can be fetched into the local project package store:
 ```sh
 zelyra package add https://packages.example.test/index.json billing 1.0.0 --as billing
 zelyra package lock --check
+zelyra package verify --dependencies
 zelyra check main.zyl
 ```
 
@@ -198,8 +199,17 @@ under `.zelyra/packages/<name>/<version>` without overwriting an existing
 version, updates the dependency manifest and lock transactionally, and records
 registry, signer, public key, and artifact digest for every package in
 `zelyra.lock` and `[package_provenance."name@version"]` in the application
-manifest. A signed package may declare separately published, exact-version
-registry dependencies:
+manifest. `package lock --check` rebuilds the deterministic lock from the
+installed source tree. `package verify --dependencies` additionally verifies
+each persisted Ed25519 signature against the installed source checksum and
+explicit publisher trust without contacting a registry. New signatures are
+recorded in the manifest and version 3 lockfile; older unsigned provenance
+remains readable but fails closed in this command. The original `.zpkg`
+container is not retained, so its recorded artifact digest cannot be recomputed
+offline. The signature check authenticates publisher, package identity, version,
+and source checksum; it does not claim to rehash a missing download container.
+A signed package may declare separately published, exact-version registry
+dependencies:
 
 ```toml
 [dependencies.text]
