@@ -19,9 +19,9 @@ support or availability SLA.
 ## Handling reported security issues
 
 - Reports are handled confidentially and are not first published as public
-  issues. Before final `v1.9.0`, private vulnerability reporting must be
-  enabled and verified in the GitHub repository. Until then, this reporting
-  path remains an open release gate.
+  issues. Private vulnerability reporting is enabled in the GitHub repository;
+  the repository endpoint confirms `enabled: true`. Reports can be submitted
+  through “Report a vulnerability” in the repository Security section.
 - Maintainers acknowledge a report within five business days and provide an
   initial assessment within a further five business days.
 - The target for a critical fix is publication within 14 calendar days; for a

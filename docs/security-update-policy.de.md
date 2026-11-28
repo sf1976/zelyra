@@ -21,9 +21,10 @@ individuelles Support- oder Verfügbarkeits-SLA.
 ## Bearbeitung gemeldeter Sicherheitsprobleme
 
 - Meldungen werden vertraulich behandelt und nicht zuerst als öffentliches
-  Issue veröffentlicht. Vor dem finalen `v1.9.0` muss die private
-  Meldemöglichkeit im GitHub-Repository aktiviert und überprüft sein. Bis dahin
-  ist dieser Meldeweg ein offenes Release-Gate.
+  Issue veröffentlicht. Private Vulnerability Reporting ist im GitHub-
+  Repository aktiviert; der Repository-Endpunkt bestätigt den Status
+  `enabled: true`. Meldungen können über „Report a vulnerability“ im
+  Security-Bereich des Repositories eingereicht werden.
 - Maintainer bestätigen den Eingang innerhalb von fünf Arbeitstagen und
   veröffentlichen eine erste Einschätzung innerhalb weiterer fünf
   Arbeitstage.
