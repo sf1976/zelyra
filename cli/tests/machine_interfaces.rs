@@ -8169,6 +8169,101 @@ fn redact_builtin_preserves_existing_function_names_across_backends() {
 }
 
 #[test]
+fn user_functions_and_function_values_shadow_builtin_names_on_all_backends() {
+    let directory = temporary_directory("builtin-name-shadowing");
+    fs::create_dir_all(&directory).unwrap();
+
+    for name in ["map", "find", "reduce", "unwrap_or", "push_mut", "pop_mut"] {
+        let entry = directory.join(format!("{name}.zyl"));
+        fs::write(
+            &entry,
+            format!(
+                "fn {name}(value: Int) -> Int {{ return value + 1 }}\nfn main() {{ print({name}(41)) }}\n"
+            ),
+        )
+        .unwrap();
+        for backend in ["ast", "mir", "bytecode"] {
+            let output = run(&["run", entry.to_str().unwrap(), "--backend", backend]);
+            assert!(
+                output.status.success(),
+                "{name} on {backend}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                "42",
+                "{name} on {backend}"
+            );
+        }
+    }
+
+    let function_value = directory.join("function_value.zyl");
+    fs::write(
+        &function_value,
+        "fn increment(value: Int) -> Int { return value + 1 }\nfn main() { map: Function<(Int) -> Int> = &increment print(map(41)) }\n",
+    )
+    .unwrap();
+    for backend in ["ast", "mir", "bytecode"] {
+        let output = run(&[
+            "run",
+            function_value.to_str().unwrap(),
+            "--backend",
+            backend,
+        ]);
+        assert!(
+            output.status.success(),
+            "function value on {backend}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "42");
+    }
+
+    let ordinary_builtin = directory.join("ordinary_builtin.zyl");
+    fs::write(
+        &ordinary_builtin,
+        "fn main() { values: Map<String, Int> = Map { \"one\": 1 } print(values(values)) }\n",
+    )
+    .unwrap();
+    for backend in ["ast", "mir", "bytecode"] {
+        let output = run(&[
+            "run",
+            ordinary_builtin.to_str().unwrap(),
+            "--backend",
+            backend,
+        ]);
+        assert!(
+            output.status.success(),
+            "unshadowed values builtin on {backend}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "[1]",
+            "unshadowed values builtin on {backend}"
+        );
+    }
+
+    let invalid = directory.join("invalid_argument.zyl");
+    fs::write(
+        &invalid,
+        "fn map(value: Int) -> Int { return value }\nfn main() { print(map(\"wrong\")) }\n",
+    )
+    .unwrap();
+    for backend in ["ast", "mir", "bytecode"] {
+        let output = run(&["run", invalid.to_str().unwrap(), "--backend", backend]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "wrong typed call on {backend}");
+        assert!(stderr.contains("E-TYPE-001"), "{backend}: {stderr}");
+        assert!(
+            stderr.contains("expected `Int`, found `String`"),
+            "{backend}: {stderr}"
+        );
+    }
+
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 #[ignore = "requires ZELYRA_TEST_DATABASE_URL pointing to a disposable MariaDB or PostgreSQL database"]
 fn scoped_sql_reads_and_writes_preserve_tenant_boundaries_on_live_databases() {
     use zelyra_runtime::{execute_api_function_with_capabilities_and_policies, Value};

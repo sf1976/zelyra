@@ -3,6 +3,141 @@
 use super::*;
 
 impl Checker<'_> {
+    fn check_function_value_call(
+        &mut self,
+        name: &str,
+        type_args: &[Type],
+        args: &[Expr],
+        span: Span,
+        scopes: &[HashMap<String, Variable>],
+        variable: Variable,
+    ) -> Type {
+        let Type::Function {
+            params,
+            return_type,
+            ..
+        } = variable.ty
+        else {
+            self.error(span, format!("value `{name}` is not callable"));
+            return Type::Unknown;
+        };
+        if !type_args.is_empty() {
+            self.error_with_code(
+                "E-TYPE-FUNCTION-001",
+                span,
+                "indirect function calls do not accept explicit type arguments",
+            );
+        }
+        if args.len() != params.len() {
+            self.error(
+                span,
+                format!(
+                    "function value `{name}` expects {} argument(s), found {}",
+                    params.len(),
+                    args.len()
+                ),
+            );
+        }
+        for (index, argument) in args.iter().enumerate() {
+            let actual = self.check_expr(argument, scopes);
+            if let Some(expected) = params.get(index) {
+                self.expect_type(expected, &actual, argument.span);
+            }
+        }
+        *return_type
+    }
+
+    fn check_declared_function_call(
+        &mut self,
+        name: &str,
+        type_args: &[Type],
+        args: &[Expr],
+        span: Span,
+        scopes: &[HashMap<String, Variable>],
+        signature: FunctionSignature,
+    ) -> Type {
+        if args.len() != signature.params.len() {
+            self.error(
+                span,
+                format!(
+                    "function `{name}` expects {} argument(s), found {}",
+                    signature.params.len(),
+                    args.len()
+                ),
+            );
+        }
+        let actual_types = args
+            .iter()
+            .map(|argument| self.check_expr(argument, scopes))
+            .collect::<Vec<_>>();
+        if signature.type_params.is_empty() {
+            if !type_args.is_empty() {
+                self.error(
+                    span,
+                    format!("function `{name}` does not accept type arguments"),
+                );
+            }
+            for (index, actual) in actual_types.iter().enumerate() {
+                if let Some(expected) = signature.params.get(index) {
+                    self.expect_type(expected, actual, args[index].span);
+                }
+            }
+            signature.return_type
+        } else {
+            let parameters = signature
+                .type_params
+                .iter()
+                .cloned()
+                .collect::<HashSet<_>>();
+            let mut substitutions = HashMap::new();
+            if !type_args.is_empty() {
+                if type_args.len() != signature.type_params.len() {
+                    self.error_with_code(
+                        "E-TYPE-GENERIC-001",
+                        span,
+                        format!(
+                            "generic function `{name}` expects {} type argument(s), found {}",
+                            signature.type_params.len(),
+                            type_args.len()
+                        ),
+                    );
+                }
+                for argument in type_args {
+                    self.check_type(argument, span);
+                }
+                for (parameter, argument) in signature.type_params.iter().zip(type_args) {
+                    substitutions.insert(parameter.clone(), argument.clone());
+                }
+            }
+            for (index, actual) in actual_types.iter().enumerate() {
+                if let Some(expected) = signature.params.get(index) {
+                    if type_args.is_empty() {
+                        infer_generic_types(expected, actual, &parameters, &mut substitutions);
+                    }
+                }
+            }
+            for parameter in &signature.type_params {
+                if !substitutions.contains_key(parameter) {
+                    self.error_with_code(
+                        "E-TYPE-GENERIC-001",
+                        span,
+                        format!(
+                            "cannot infer type parameter `{parameter}` for `{name}`; provide explicit type arguments"
+                        ),
+                    );
+                    substitutions.insert(parameter.clone(), Type::Unknown);
+                }
+            }
+            for (index, actual) in actual_types.iter().enumerate() {
+                if let Some(expected) = signature.params.get(index) {
+                    let expected = substitute_generic_type(expected, &substitutions);
+                    self.expect_type(&expected, actual, args[index].span);
+                }
+            }
+            substitute_generic_type(&signature.return_type, &substitutions)
+        }
+    }
+
     pub(super) fn check_call_expr(
         &mut self,
         name: &str,
@@ -11,6 +146,16 @@ impl Checker<'_> {
         span: Span,
         scopes: &[HashMap<String, Variable>],
     ) -> Type {
+        if let Some(variable) = self.lookup(scopes, name).cloned() {
+            if matches!(variable.ty, Type::Function { .. }) {
+                return self
+                    .check_function_value_call(name, type_args, args, span, scopes, variable);
+            }
+        }
+        if let Some(signature) = self.functions.get(name).cloned() {
+            return self
+                .check_declared_function_call(name, type_args, args, span, scopes, signature);
+        }
         if matches!(name, "map" | "filter" | "find" | "reduce") {
             return self.check_higher_order_call(name, type_args, args, span, scopes);
         }
@@ -2467,121 +2612,6 @@ impl Checker<'_> {
             let path = self.check_expr(&args[0], scopes);
             self.expect_type(&Type::String, &path, args[0].span);
             Type::Array(Box::new(Type::String))
-        } else if let Some(variable) = self.lookup(scopes, name).cloned() {
-            let Type::Function {
-                params,
-                return_type,
-                ..
-            } = variable.ty
-            else {
-                self.error(span, format!("value `{name}` is not callable"));
-                return Type::Unknown;
-            };
-            if !type_args.is_empty() {
-                self.error_with_code(
-                    "E-TYPE-FUNCTION-001",
-                    span,
-                    "indirect function calls do not accept explicit type arguments",
-                );
-            }
-            if args.len() != params.len() {
-                self.error(
-                    span,
-                    format!(
-                        "function value `{name}` expects {} argument(s), found {}",
-                        params.len(),
-                        args.len()
-                    ),
-                );
-            }
-            for (index, argument) in args.iter().enumerate() {
-                let actual = self.check_expr(argument, scopes);
-                if let Some(expected) = params.get(index) {
-                    self.expect_type(expected, &actual, argument.span);
-                }
-            }
-            *return_type
-        } else if let Some(signature) = self.functions.get(name).cloned() {
-            if args.len() != signature.params.len() {
-                self.error(
-                    span,
-                    format!(
-                        "function `{name}` expects {} argument(s), found {}",
-                        signature.params.len(),
-                        args.len()
-                    ),
-                );
-            }
-            let actual_types = args
-                .iter()
-                .map(|argument| self.check_expr(argument, scopes))
-                .collect::<Vec<_>>();
-            if signature.type_params.is_empty() {
-                if !type_args.is_empty() {
-                    self.error(
-                        span,
-                        format!("function `{name}` does not accept type arguments"),
-                    );
-                }
-                for (index, actual) in actual_types.iter().enumerate() {
-                    if let Some(expected) = signature.params.get(index) {
-                        self.expect_type(expected, actual, args[index].span);
-                    }
-                }
-                signature.return_type
-            } else {
-                let parameters = signature
-                    .type_params
-                    .iter()
-                    .cloned()
-                    .collect::<HashSet<_>>();
-                let mut substitutions = HashMap::new();
-                if !type_args.is_empty() {
-                    if type_args.len() != signature.type_params.len() {
-                        self.error_with_code(
-                            "E-TYPE-GENERIC-001",
-                            span,
-                            format!(
-                                "generic function `{name}` expects {} type argument(s), found {}",
-                                signature.type_params.len(),
-                                type_args.len()
-                            ),
-                        );
-                    }
-                    for argument in type_args {
-                        self.check_type(argument, span);
-                    }
-                    for (parameter, argument) in signature.type_params.iter().zip(type_args) {
-                        substitutions.insert(parameter.clone(), argument.clone());
-                    }
-                }
-                for (index, actual) in actual_types.iter().enumerate() {
-                    if let Some(expected) = signature.params.get(index) {
-                        if type_args.is_empty() {
-                            infer_generic_types(expected, actual, &parameters, &mut substitutions);
-                        }
-                    }
-                }
-                for parameter in &signature.type_params {
-                    if !substitutions.contains_key(parameter) {
-                        self.error_with_code(
-                                    "E-TYPE-GENERIC-001",
-                                    span,
-                                    format!(
-                                        "cannot infer type parameter `{parameter}` for `{name}`; provide explicit type arguments"
-                                    ),
-                                );
-                        substitutions.insert(parameter.clone(), Type::Unknown);
-                    }
-                }
-                for (index, actual) in actual_types.iter().enumerate() {
-                    if let Some(expected) = signature.params.get(index) {
-                        let expected = substitute_generic_type(expected, &substitutions);
-                        self.expect_type(&expected, actual, args[index].span);
-                    }
-                }
-                substitute_generic_type(&signature.return_type, &substitutions)
-            }
         } else {
             self.error(span, format!("unknown function `{name}`"));
             Type::Unknown

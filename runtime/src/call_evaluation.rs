@@ -296,7 +296,11 @@ impl<'program, 'services> Interpreter<'program, 'services> {
         env: &mut Environment,
         span: Span,
     ) -> Result<Value, RuntimeError> {
-        if name == "push_mut" {
+        let shadows_mutation_builtin = self.program_context.functions.contains_key(name)
+            || env
+                .get(name)
+                .is_some_and(|value| matches!(value, Value::Function(_)));
+        if name == "push_mut" && !shadows_mutation_builtin {
             if args.len() != 2 || !type_args.is_empty() {
                 return Err(self.runtime_error(
                     span,
@@ -314,7 +318,7 @@ impl<'program, 'services> Interpreter<'program, 'services> {
                 .map_err(|reason| self.runtime_error(args[0].span, reason))?;
             return Ok(Value::Unit);
         }
-        if name == "pop_mut" {
+        if name == "pop_mut" && !shadows_mutation_builtin {
             if args.len() != 1 || !type_args.is_empty() {
                 return Err(self.runtime_error(span, "`pop_mut` expects one mutable array binding"));
             }
@@ -476,7 +480,7 @@ impl<'program, 'services> Interpreter<'program, 'services> {
                 });
             }
         }
-        if !is_runtime_builtin(name) && self.program_context.functions.contains_key(name) {
+        if self.program_context.functions.contains_key(name) {
             let values = args
                 .iter()
                 .map(|arg| self.eval(arg, env))

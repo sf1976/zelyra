@@ -11,7 +11,7 @@ for database-backed business and web applications. It brings schema-aware SQL,
 forms, CRUD, views, and application logic together while keeping ordinary code
 and native SQL available.
 
-> **Zelyra 1.9.1 · language compatibility line: 0.1** · [GitHub release](https://github.com/sf1976/zelyra/releases/tag/v1.9.1)
+> **Zelyra 1.9.2 · language compatibility line: 0.1** · [GitHub release](https://github.com/sf1976/zelyra/releases/tag/v1.9.2)
 >
 > Compiler checks and the verifier cover defined scopes. They do not prove arbitrary applications correct or establish legal compliance (`ASSUMED`). Review the documented support and limits for each workflow before deployment.
 
@@ -20,10 +20,10 @@ semantic security diffs, signed deployment bundles, and value-free decision
 traces. AST remains the default. Bytecode and pure integer WebAssembly
 extensions are opt-in. [1.8.0 release notes and examples](docs/release-notes/1.8.0.en.md).
 
-Zelyra 1.9.1 fixes interactive console output and adds project initialization
-with native `.env` support and read-only database diagnostics. See the
-[1.9.1 release notes](docs/release-notes/1.9.1.en.md) for tests, limits, and
-benchmarks.
+Zelyra 1.9.2 fixes user-function and function-value calls whose names match
+standard-library built-ins. See the [1.9.2 release notes](docs/release-notes/1.9.2.en.md).
+The [1.9.1 release notes](docs/release-notes/1.9.1.en.md) describe the console
+and project-initialization changes.
 
 The 1.7.0 release adds static information flow control (`@pii`,
 `@secret`, `@redact`, `redact(...)` with `E-PRIVACY-001`), the compiler-derived GDPR catalog
