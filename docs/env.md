@@ -531,11 +531,10 @@ Variablennamen und Dateipfad an. Starte laufende Server nach Änderungen neu.
 
 ## MariaDB-Zeitlimits, Connection-Pool und TLS
 
-Diese Einstellungen sind im aktuellen Release 1.0.4 verfügbar. Sie werden ausschließlich aus
-der Prozessumgebung gelesen. Zelyra lädt dafür keine `.env`-Datei und kennt
-keinen entsprechenden `zelyra.toml`-Schalter. Ein Docker-Compose-Dienst kann
-die Werte aus der Compose-`.env` übernehmen; bei einem laufenden Server ist ein
-Neustart nötig, damit er neue Prozesswerte erhält.
+Seit 1.9.1 nutzen CLI-Befehle, die die Projekt-`.env` laden, sie auch für
+diese Datenbankeinstellungen. Die Prozessumgebung hat Vorrang. Die Tabelle
+nennt die Standardwerte, die ohne Konfiguration aus beiden Quellen gelten.
+Ein laufender Server braucht einen Neustart, um Änderungen zu übernehmen.
 
 | Variable | Standard | Zulässig | Vorrang / Quelle | Secret | Betroffene Pfade und Tests |
 |---|---:|---:|---|---|---|

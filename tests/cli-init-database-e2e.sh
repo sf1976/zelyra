@@ -3,6 +3,9 @@ set -euo pipefail
 
 repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 zelyra_bin="${ZELYRA_BIN:-${repo_dir}/target/debug/zelyra}"
+if [[ "${zelyra_bin}" != /* ]]; then
+  zelyra_bin="${PWD}/${zelyra_bin}"
+fi
 engine="${1:-}"
 db_user="${ZELYRA_DB_USER:-}"
 db_password="${ZELYRA_DB_PASSWORD:-}"

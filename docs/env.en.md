@@ -495,11 +495,10 @@ the connection value hidden. Restart running servers to pick up changes.
 
 ## MariaDB timeouts, connection pool, and TLS
 
-These settings are available in the current 1.0.4 release. They are read only from the process
-environment. Zelyra does not load a `.env` file for these settings and has no
-matching `zelyra.toml` option. A Docker Compose service can receive them from
-Compose's `.env`; a running server must be restarted to inherit changed process
-values.
+Since 1.9.1, CLI commands that load the project `.env` also use it for these
+database settings. The process environment has higher priority. The table
+lists the defaults used when neither source supplies a value. A running server
+must be restarted to apply changed settings.
 
 | Variable | Default | Allowed | Precedence / source | Secret | Affected paths and tests |
 |---|---:|---:|---|---|---|

@@ -1,5 +1,7 @@
 ## Unreleased
 
+## 1.9.1 — Interactive Console Output & Project Initialization
+
 - Fix interactive `print()` output so AST, MIR, and Bytecode applications show
   each line immediately and preserve ordering around console input. Add the
   official number-guessing example and regression coverage. /
