@@ -13,7 +13,7 @@ struct InitDatabaseConfig {
 #[cfg(unix)]
 fn prompt_init_password(prompt: &str) -> std::io::Result<String> {
     use std::{io, mem::MaybeUninit, os::fd::AsRawFd};
-    let terminal = fs::File::open("/dev/tty")?;
+    let terminal = io::stdin();
     let fd = terminal.as_raw_fd();
     unsafe {
         let mut original = MaybeUninit::<libc::termios>::uninit();
@@ -33,7 +33,11 @@ fn prompt_init_password(prompt: &str) -> std::io::Result<String> {
             return Err(io::Error::from_raw_os_error(status));
         }
         let result = if libc::tcsetattr(fd, libc::TCSANOW, &hidden) == 0 {
-            let result = rpassword::prompt_password(prompt);
+            let config = rpassword::ConfigBuilder::new()
+                .input_file_path("/dev/fd/0")
+                .output_writer(io::stdout())
+                .build();
+            let result = rpassword::prompt_password_with_config(prompt, config);
             if libc::tcsetattr(fd, libc::TCSANOW, &original) == 0 {
                 result
             } else {

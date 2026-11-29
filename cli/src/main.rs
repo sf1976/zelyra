@@ -965,7 +965,7 @@ fn configure_initialized_database(
     protect_env_file(&env_path)?;
     if !had_example {
         let placeholder = format!(
-            "ZELYRA_DATABASE_MAIN_URL={scheme}://<user>:<password>@{host}:{port}/<database>\nDATABASE_URL={scheme}://<user>:<password>@{host}:{port}/<database>\n"
+            "ZELYRA_DATABASE_MAIN_URL={scheme}://<user>:<password>@<host>:<port>/<database>\nDATABASE_URL={scheme}://<user>:<password>@<host>:<port>/<database>\n"
         );
         fs::write(path.join(".env.example"), placeholder).map_err(|error| {
             format!(

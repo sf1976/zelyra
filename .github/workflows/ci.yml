@@ -119,12 +119,14 @@ jobs:
   macos-initialization:
     name: macOS initialization and console
     runs-on: macos-latest
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Test initialization and console behavior on macOS
         run: |
           cargo test --locked -p zelyra-cli --test machine_interfaces interactive_init
+          cargo test --locked -p zelyra-cli --test machine_interfaces interactive_console_output_flushes_to_a_pty
           cargo test --locked -p zelyra-cli --test machine_interfaces noninteractive_database_init
           cargo test --locked -p zelyra-cli --test machine_interfaces dotenv_is_loaded_from_project_root
           cargo test --locked -p zelyra-cli --test machine_interfaces parallel_console_prompts

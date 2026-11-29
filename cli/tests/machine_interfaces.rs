@@ -1374,7 +1374,6 @@ fn main() uses Console {
 #[test]
 fn interactive_init_collects_database_settings_and_hides_password_input() {
     use std::os::fd::FromRawFd;
-    use std::os::unix::process::CommandExt;
 
     let directory = temporary_directory("interactive-init-database");
     let mut master_fd = -1;
@@ -1395,6 +1394,14 @@ fn interactive_init_collects_database_settings_and_hides_password_input() {
         std::io::Error::last_os_error()
     );
     let slave = unsafe { fs::File::from_raw_fd(slave_fd) };
+    let mut settings = unsafe { std::mem::zeroed::<libc::termios>() };
+    assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut settings) }, 0);
+    settings.c_lflag |= libc::ECHO | libc::ICANON;
+    settings.c_oflag |= libc::OPOST | libc::ONLCR;
+    assert_eq!(
+        unsafe { libc::tcsetattr(slave_fd, libc::TCSANOW, &settings) },
+        0
+    );
     let mut command = Command::new(binary());
     command
         .args(["init", directory.to_str().unwrap()])
@@ -1402,17 +1409,6 @@ fn interactive_init_collects_database_settings_and_hides_password_input() {
         .stdout(Stdio::from(slave))
         .stderr(Stdio::piped());
     command.env("ZELYRA_COLOR", "never");
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
     let mut child = command
         .spawn()
         .expect("interactive init should start on a pseudo-terminal");
@@ -2852,6 +2848,7 @@ fn noninteractive_database_init_encodes_credentials_and_never_prints_the_passwor
     assert!(env_file.contains("app%20user:p%40ss%3A%2F%3F%20%23word@127.0.0.1:5432/accounts"));
     let example = fs::read_to_string(path.join(".env.example")).unwrap();
     assert!(!example.contains(secret));
+    assert!(example.contains("<user>:<password>@<host>:<port>/<database>"));
     let source = fs::read_to_string(path.join("main.zyl")).unwrap();
     assert!(source.starts_with("database main {\n    engine: postgres\n}"));
     let config = fs::read_to_string(path.join("zelyra.toml")).unwrap();
