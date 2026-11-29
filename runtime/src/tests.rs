@@ -2360,6 +2360,43 @@ fn main() {
 }
 
 #[test]
+fn user_functions_shadow_higher_order_and_option_builtins() {
+    for name in ["map", "find", "reduce", "unwrap_or", "push_mut", "pop_mut"] {
+        let source = format!(
+            "fn {name}(value: Int) -> Int {{ return value + 1 }} fn main() {{ print({name}(41)) }}"
+        );
+        assert_eq!(run(&source), ["42"], "user function named {name}");
+    }
+}
+
+#[test]
+fn function_values_shadow_builtin_call_names_and_keep_type_checks() {
+    let source = r#"
+fn increment(value: Int) -> Int { return value + 1 }
+fn main() {
+    map: Function<(Int) -> Int> = &increment
+    print(map(41))
+}
+"#;
+    assert_eq!(run(source), ["42"]);
+
+    for name in ["map", "find", "reduce", "unwrap_or"] {
+        let source = format!(
+            "fn {name}(value: Int) -> Int {{ return value }} fn main() {{ print({name}(\"wrong\")) }}"
+        );
+        let program = parse(&lex(&source).unwrap()).unwrap();
+        let errors = check(&program).expect_err("declared function argument types remain checked");
+        assert!(
+            errors.iter().any(|error| {
+                error.code == "E-TYPE-001"
+                    && error.message.contains("expected `Int`, found `String`")
+            }),
+            "expected the user function's Int parameter diagnostic for {name}, got {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn typed_pipelines_report_input_type_mismatches() {
     let program = parse(&lex("fn main() { print(10 |> text_trim) }").unwrap()).unwrap();
     let errors = check(&program).expect_err("pipeline arguments must satisfy stage signatures");

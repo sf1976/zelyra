@@ -181,6 +181,16 @@ Die verbindliche Happy-Path-Abnahme bleibt: `zelyra init zelyra-lernen`,
 vorhandenem, korrekt konfiguriertem Datenbankserver und ohne manuelles
 `export DATABASE_URL`.
 
+### Zusätzliche verbindliche 2.0.0-Gate: Benutzerfunktionen und Built-in-Namen
+
+Die Sprachlinie `0.1` erhält die normale Namensauflösung, wenn die
+Standardbibliothek wächst. Eine deklarierte Funktion oder lokale
+Funktionsreferenz hat Vorrang vor einem Built-in mit demselben aufrufbaren
+Namen. Positive und negative Tests decken unter anderem `map`, `find`, `reduce`,
+`unwrap_or`, `push_mut` und `pop_mut` auf AST, MIR und Bytecode ab. Aufrufe ohne
+überschattende Deklaration behalten ihr Built-in-Verhalten; falsche
+Argumenttypen melden den Typfehler der Benutzerdeklaration.
+
 Der 1.9.0-Branch implementiert deterministische `zelyra db plan --zero-downtime`-Ausgabe und geprüfte Phasenausführung für einen begrenzten additiven Schemaumfang. Backfills sind begrenzt und idempotent, speichern den Fortschritt gemeinsam mit der Datenänderung, werden mit derselben Plan-ID wiederaufgenommen und benötigen eine ausdrückliche Bestätigung vor `contract`. PostgreSQL- und MariaDB-Integrationstests beenden den Worker nach bestätigten Batches und prüfen die Wiederaufnahme; CI führt diese Abdeckung für PostgreSQL und die MariaDB-Kompatibilitätsmatrix aus. Zeilenzahlen, Sperrdauer und Kompatibilität der tatsächlich eingesetzten Anwendungsversionen bleiben ungemessen oder Betreiberprüfung; komplexe Änderungen schlagen geschlossen fehl. Der schreibgeschützte Studio-Fachmodell-Explorer ist implementiert und mit Compiler-, API- und Browser-End-to-End-Tests geprüft; er zeigt lokale Deklarationen für Schema, Zustandsmaschinen, Workflows und Datenschutz, lädt keine Datenbankzeilen und lässt sensible Werte sowie Guard-/Hook-Inhalte aus. Die Kernsemantik v1 legt zentrale Laufzeitregeln und ihre Grenzen fest. Ein SMT-Timeout beendet nun auch Solver-Nachfahren, die Ausgabepipes offen halten; der zusätzliche Fuzz-Einstieg prüft beliebigen Quelltext bis Typprüfung und MIR-Lowering. `ZELYRA_METRICS` ist nur eine Prozessvariable; die Dokumentation benennt, dass Reverse-Proxies öffentliche Anfragen als Loopback weiterreichen können. Eine interne adversariale Prüfung ist abgeschlossen, aber nicht unabhängig. Die unabhängige Kernsemantikprüfung und externe Sicherheitsprüfung wurden ausdrücklich als Release-Ausnahme erlassen und sind nicht bestanden; Umfang und Restrisiko stehen im [Prüfvermerk](release-readiness/1.9.0-review.de.md). Die übrigen finalen Release-Gates laufen auf dem Kandidaten. Siehe den [Implementierungsplan für 1.9.0](release-plans/1.9.0.de.md).
 
 ### Phase B (`2.1.0 → 3.0.0`) — Das *Verifiable Business Operating System*

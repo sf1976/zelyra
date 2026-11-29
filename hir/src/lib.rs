@@ -826,7 +826,17 @@ impl<'a> Resolver<'a> {
                 args,
             } => {
                 let function = self.functions.get(name).copied();
-                let callee_local = function.is_none().then(|| self.lookup(name)).flatten();
+                let callee_local = function
+                    .is_none()
+                    .then(|| {
+                        matches!(
+                            self.lookup_type(name),
+                            Some(Type::Function { .. } | Type::Unknown) | None
+                        )
+                        .then(|| self.lookup(name))
+                        .flatten()
+                    })
+                    .flatten();
                 if function.is_none()
                     && callee_local.is_none()
                     && !name

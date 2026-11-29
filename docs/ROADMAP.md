@@ -170,6 +170,16 @@ The binding happy-path acceptance remains: `zelyra init zelyra-lernen`,
 correctly configured database server and without a manual
 `export DATABASE_URL`.
 
+### Additional Binding 2.0.0 Gate: User Functions and Built-in Names
+
+The 0.1 language line preserves ordinary name resolution when the standard
+library grows. A user-declared function or local function value takes
+precedence over a built-in with the same callable name. Positive and negative
+tests must cover names including `map`, `find`, `reduce`, `unwrap_or`,
+`push_mut`, and `pop_mut` on AST, MIR, and Bytecode. Calls with no shadowing
+declaration must retain their built-in behavior, while mismatched arguments
+must report the user declaration's type diagnostic.
+
 The 1.9.0 branch implements deterministic `zelyra db plan --zero-downtime` output and reviewed phase execution for a limited additive-schema subset. Backfill updates are bounded and idempotent, persist progress atomically with the data change, resume under the same plan id, and require explicit confirmation before contract. PostgreSQL and MariaDB integration tests terminate the worker after committed batches and verify resumption; CI runs this coverage on PostgreSQL and the MariaDB compatibility matrix. Row counts, lock duration, and deployed application-version compatibility remain unmeasured or operator-reviewed, and complex changes fail closed. The read-only Studio business-model explorer is implemented and checked with compiler, API, and browser end-to-end tests; it presents local declarations for schemas, state machines, workflows, and privacy, loads no database rows, and omits sensitive values and guard/hook content. The bilingual core semantics v1 records central runtime rules and their boundaries. An SMT timeout now terminates solver descendants that hold output pipes; the new fuzz entry point carries arbitrary source through type checking and MIR lowering. `ZELYRA_METRICS` is process-environment-only, and the docs explain that a reverse proxy can relay public requests as loopback. An internal adversarial review is complete, but it was not independent. The independent core-semantics and external security reviews were explicitly waived for this release and are not represented as passed; scope and residual risk are in the [review record](release-readiness/1.9.0-review.en.md). Other final release gates are being checked on the candidate. See the [1.9.0 implementation plan](release-plans/1.9.0.en.md).
 
 ### Phase B (`2.1.0 → 3.0.0`) — The *Verifiable Business Operating System*
