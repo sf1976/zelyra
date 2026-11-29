@@ -1597,6 +1597,7 @@ impl<'program, 'tx> Machine<'program, 'tx> {
             MirExpressionKind::Call {
                 name,
                 function: None,
+                callee_local: None,
                 type_args,
                 args,
                 ..
@@ -1700,6 +1701,7 @@ impl<'program, 'tx> Machine<'program, 'tx> {
             MirExpressionKind::Call {
                 name,
                 function: None,
+                callee_local: None,
                 args,
                 ..
             } if matches!(name.as_str(), "map" | "filter" | "find" | "reduce") => {
@@ -1708,6 +1710,7 @@ impl<'program, 'tx> Machine<'program, 'tx> {
             MirExpressionKind::Call {
                 name,
                 function: None,
+                callee_local: None,
                 args,
                 ..
             } if name == "push_mut" || name == "pop_mut" => {
@@ -1771,6 +1774,7 @@ impl<'program, 'tx> Machine<'program, 'tx> {
             MirExpressionKind::Call {
                 name,
                 function: None,
+                callee_local: None,
                 type_args,
                 args,
                 ..
@@ -1833,6 +1837,7 @@ impl<'program, 'tx> Machine<'program, 'tx> {
             MirExpressionKind::Call {
                 name,
                 function: None,
+                callee_local: None,
                 args,
                 ..
             } if name == "print" => {
@@ -1858,6 +1863,7 @@ impl<'program, 'tx> Machine<'program, 'tx> {
             MirExpressionKind::Call {
                 name,
                 function: None,
+                callee_local: None,
                 args,
                 ..
             } if name == "tuple" => args
@@ -1868,6 +1874,7 @@ impl<'program, 'tx> Machine<'program, 'tx> {
             MirExpressionKind::Call {
                 name,
                 function: None,
+                callee_local: None,
                 type_args,
                 args,
                 ..
@@ -1903,6 +1910,7 @@ impl<'program, 'tx> Machine<'program, 'tx> {
             MirExpressionKind::Call {
                 name,
                 function: None,
+                callee_local: None,
                 type_args,
                 args,
                 ..
@@ -1944,6 +1952,7 @@ impl<'program, 'tx> Machine<'program, 'tx> {
             MirExpressionKind::Call {
                 name,
                 function: None,
+                callee_local: None,
                 type_args,
                 args,
                 ..
@@ -1990,6 +1999,7 @@ impl<'program, 'tx> Machine<'program, 'tx> {
             MirExpressionKind::Call {
                 name,
                 function: None,
+                callee_local: None,
                 args,
                 ..
             } if is_pure_builtin(&name) => {
@@ -2002,6 +2012,7 @@ impl<'program, 'tx> Machine<'program, 'tx> {
             MirExpressionKind::Call {
                 name,
                 function: None,
+                callee_local: None,
                 args,
                 ..
             } if name.rsplit_once("::").is_some() => {
