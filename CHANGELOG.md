@@ -1,9 +1,40 @@
 ## Unreleased
 
-- Continue development of formal verification, resilience, zero-downtime
-  migrations, Studio, and operations for 1.9.0. Release gates remain open. /
-  Formale Verifikation, Resilienz, unterbrechungsarme Migrationen, Studio und
-  Betrieb für 1.9.0 weiterentwickeln. Release-Gates bleiben offen.
+## 1.9.1 — Interactive Console Output & Project Initialization
+
+- Fix interactive `print()` output so AST, MIR, and Bytecode applications show
+  each line immediately and preserve ordering around console input. Add the
+  official number-guessing example and regression coverage. /
+  Interaktive `print()`-Ausgabe korrigieren: AST-, MIR- und Bytecode-Programme
+  zeigen Zeilen sofort und behalten die Reihenfolge rund um Konsoleneingaben.
+  Offizielles Zahlenratespiel und Regressionstests ergänzen.
+- Preserve source order for console output from concurrent branches, including
+  output before an error. Run branches with interactive console input in
+  source order. / Konsolenausgaben nebenläufiger Zweige in Quellreihenfolge
+  ausgeben, auch bei Fehlern. Interaktive Zweige nacheinander ausführen.
+- Add safe `zelyra init` project files, optional MariaDB/PostgreSQL setup,
+  project `.env` loading, and read-only `zelyra db check`; keep app database
+  credentials out of diagnostics and PostgreSQL client arguments. /
+  Sichere Projektdateien für `zelyra init`, optionale MariaDB-/PostgreSQL-
+  Konfiguration, projektweites `.env`-Laden und schreibgeschütztes
+  `zelyra db check` ergänzen; Zugangsdaten aus Diagnosen und PostgreSQL-
+  Prozessargumenten heraushalten.
+- Disable terminal echo before displaying the database password prompt. /
+  Das Terminal-Echo vor der Passwortaufforderung abschalten.
+- Honor `zelyra doctor --env-file` when a project also has `.env`; keep explicit
+  process variables at higher precedence and cover the behavior in CLI tests. /
+  `zelyra doctor --env-file` bei zusätzlicher Projekt-`.env` beachten;
+  Prozessvariablen behalten Vorrang und CLI-Tests sichern das Verhalten.
+- Resolve Zelyra's generated MariaDB host-port template in native `.env`
+  database URLs for direct CLI use, while keeping arbitrary shell expansion
+  disabled. / Den generierten MariaDB-Portplatzhalter in nativen `.env`-
+  Datenbank-URLs für direkte CLI-Aufrufe auflösen; beliebige Shell-Expansion
+  bleibt deaktiviert.
+- Parse bare `None` as the `Option` constructor and exhaustively check nested
+  finite payload patterns, so missing `None` cases are rejected instead of
+  being treated as bindings. / Das einzelne Muster `None` als `Option`-
+  Konstruktor parsen und endliche verschachtelte Payload-Muster vollständig
+  prüfen; fehlende `None`-Fälle werden nicht als Bindungen fehlinterpretiert.
 
 ## 1.8.0 — Independent Proof Verification, Proof-Carrying Deployment & Explainable Decisions
 

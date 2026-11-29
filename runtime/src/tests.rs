@@ -1457,6 +1457,23 @@ fn main() {
 }
 
 #[test]
+fn bare_none_pattern_does_not_match_some_options() {
+    let source = r#"
+fn describe(value: Int?) -> Int {
+    match value {
+        None => { return 0 }
+        Some(number) => { return number }
+    }
+}
+fn main() {
+    print(describe(Some(7)))
+    print(describe(None))
+}
+"#;
+    assert_eq!(run(source), ["7", "0"]);
+}
+
+#[test]
 fn named_function_values_are_typed_passed_called_and_keep_capability_requirements() {
     let source = r#"
 fn increment(value: Int) -> Int { return value + 1 }
@@ -1887,6 +1904,30 @@ fn main() {
     )
     .expect_err("payload JSON must be decoded against the variant field type");
     assert!(error.message.contains("expected Int"), "{}", error.message);
+}
+
+#[test]
+fn nested_option_payload_matches_require_complete_coverage() {
+    let complete = parse(
+        &lex(
+            "enum Notice { Count(Option<Int>) } fn describe(value: Notice) -> Int { return match value { Notice::Count(Some(number)) => number Notice::Count(None) => 0 } } fn main() { print(describe(Notice::Count(None))) }",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    check(&complete).expect("Some and None must cover the nested Option payload");
+
+    let incomplete = parse(
+        &lex(
+            "enum Notice { Count(Option<Int>) } fn describe(value: Notice) -> Int { return match value { Notice::Count(Some(number)) => number } } fn main() {}",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let errors = check(&incomplete).expect_err("the nested None case must not be assumed");
+    assert!(errors.iter().any(|error| {
+        error.code == "E-TYPE-MATCH-001" && error.message.contains("Notice::Count")
+    }));
 }
 
 #[test]
@@ -3538,7 +3579,7 @@ fn injected_network_host_receives_only_policy_checked_requests() {
         .message
         .contains("headers exceed the 65536 byte limit"));
     assert_eq!(oversized_headers.calls.load(Ordering::Relaxed), 1);
-    assert_eq!(HOST_SERVICES_API_VERSION, 8);
+    assert_eq!(HOST_SERVICES_API_VERSION, 9);
 }
 
 #[test]
@@ -4646,7 +4687,7 @@ fn injected_host_services_drive_clock_environment_and_random_builtins() {
     assert!(invalid_time
         .message
         .contains("outside years 0001 through 9999"));
-    assert_eq!(HOST_SERVICES_API_VERSION, 8);
+    assert_eq!(HOST_SERVICES_API_VERSION, 9);
 }
 
 #[test]

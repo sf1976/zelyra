@@ -20,6 +20,57 @@ process environment → .env → zelyra.toml → safe defaults
 
 Secrets are never printed by `zelyra config`.
 
+## Project-wide CLI `.env` support
+
+`zelyra init` creates a protected, initially empty `.env`, a placeholder-only
+`.env.example`, and a `.gitignore` entry for `.env`. New files receive mode
+`0600` on Unix. Existing project files are kept. An interactive terminal can
+optionally configure MariaDB or PostgreSQL; password input is hidden. A
+separate interactive confirmation can test the connection and then initialize
+the declared schema. Without that confirmation, `init` does not change a
+database. `--no-db` disables the optional question;
+`--db mariadb|postgres --non-interactive` uses the documented `ZELYRA_DB_*`
+values and never contacts a server.
+
+The CLI loads key/value entries from the project root `.env` for `zelyra run`,
+`db setup`, `db check`, `test`, `check`, and `build`. It locates the project
+root from the source path and its parent directories, including when invoked
+from a subdirectory. Blank lines, comments, `export KEY=...`, single and double
+quotes, escape sequences in double quotes, and inline comments are supported.
+Explicit process environment variables keep precedence, followed by `.env`,
+then documented defaults. Values are not embedded in binaries.
+An explicit process `DATABASE_URL` takes precedence over a named database
+URL in the project file. Other application keys are available through the
+`Environment` capability without being exported to child processes.
+For generated MariaDB database URLs, only the `${ZELYRA_DB_HOST_PORT}` and
+`${ZELYRA_DB_HOST_PORT:-3306}` templates are expanded using the process value,
+the value from that same `.env`, or the `3306` default. No other shell
+expansion or command execution takes place.
+Without `--env-file`, `zelyra doctor` uses the `.env` beside its source file.
+When `--env-file <path>` is explicit, `doctor` reads that file directly; an
+automatically loaded project `.env` must not shadow it. Explicit process
+environment variables still take precedence.
+
+Database-backed `zelyra test` runs use only `ZELYRA_TEST_DATABASE_URL`. They
+never fall back to `DATABASE_URL` or the regular named application connection.
+This prevents an accidentally configured production connection from being
+reused automatically as a test database. Set `ZELYRA_TEST_DATABASE_URL` only
+to an explicitly designated disposable test database.
+
+| Variable | Default | Classification | Use |
+|---|---:|---|---|
+| `ZELYRA_DB_HOST` | `127.0.0.1` | configuration | `zelyra init --db ... --non-interactive` |
+| `ZELYRA_DB_PORT` | MariaDB `3306`, PostgreSQL `5432` | configuration | Non-interactive database initialization |
+| `ZELYRA_DB_NAME` | project directory name | configuration | Non-interactive database initialization |
+| `ZELYRA_DB_USER` | `zelyra` | configuration | Non-interactive database initialization |
+| `ZELYRA_DB_PASSWORD` | empty when unset | secret | Non-interactive initialization only; never pass as a CLI argument |
+| `ZELYRA_TEST_DATABASE_URL` | unset | secret | Exclusive database connection for `zelyra test` |
+
+`zelyra db check` is read-only. It checks URL shape, connection,
+authentication, database existence, known schema permissions, and whether
+declared tables exist. The permission check does not prove that every future
+schema change will be supported or permitted.
+
 ## Feature switches
 
 Feature switches are optional. Without `[features]`, the currently supported
@@ -105,9 +156,9 @@ scheduling remains an explicit operator action. See [commands and schedules](tas
 | `ZELYRA_LEVEL` | `learn`, `work` | `learn` | `work` | Not a secret or permission; `learn` shows the learning guide and `work` hides it |
 
 For `zelyra serve`, precedence is the process environment, then the project's
-`.env`, then the serve fallback. The server automatically reads only these two UI settings from
-`.env`; other values such as `DATABASE_URL` must still be explicitly exported
-or injected by Compose. Values must be exactly `de`/`en` and `learn`/`work`.
+`.env`, then the serve fallback. The CLI process loads project `.env` values
+before starting; Compose receives values through its declared container
+environment. Values must be exactly `de`/`en` and `learn`/`work`.
 Invalid values produce a configuration error instead of being silently ignored.
 
 Affected commands and runtime surfaces: `zelyra serve`, the MariaDB project
@@ -428,33 +479,26 @@ Then run:
 docker compose --env-file .env -f docker-compose.mariadb.yml up -d --build
 ```
 
-In the current 1.0.4 release, a declaration
+Starting in 1.0.4, a declaration
 `database <name> { ... }` prefers `ZELYRA_DATABASE_<NAME>_URL`; the name is
 uppercased and non-alphanumeric characters become `_`. For `database main`,
 the key is `ZELYRA_DATABASE_MAIN_URL`. If that key is not set, `DATABASE_URL`
 remains the backwards-compatible fallback. When both are set, the named key
 wins. A present but empty named variable counts as set and does not fall back.
 
-Normal `run`, `serve`, `db`, `auth`, and `audit` commands read these values
-from the process environment. The CLI does not generally auto-load `.env` for
-this purpose; Compose injects them, or they must be exported before invocation.
-`zelyra doctor --env-file <file>` checks that file in this order: the named key,
-then `DATABASE_URL`. Restart Zelyra servers after changing their process
-environment. Without `--env-file`, `doctor` automatically checks the `.env`
-beside the selected source file when it exists. A process-environment value
-takes precedence over a value in that file. Doctor output includes only the
-selected variable name and file path, never the connection value. This automatic
-file selection applies only to `doctor`; `run` and `serve` do not generally load
-database URLs from `.env`. Named variables are available starting with Zelyra
-1.0.4.
+Starting in 1.9.1, `run`, `serve`, and `db` automatically load project
+configuration. A value in the process environment takes precedence over either
+file key. Within each source, the named key takes precedence over
+`DATABASE_URL`. `zelyra doctor --env-file <file>` selects a specific file for
+its read-only diagnosis. Doctor reports the variable name and file path with
+the connection value hidden. Restart running servers to pick up changes.
 
 ## MariaDB timeouts, connection pool, and TLS
 
-These settings are available in the current 1.0.4 release. They are read only from the process
-environment. Zelyra does not load a `.env` file for these settings and has no
-matching `zelyra.toml` option. A Docker Compose service can receive them from
-Compose's `.env`; a running server must be restarted to inherit changed process
-values.
+Since 1.9.1, CLI commands that load the project `.env` also use it for these
+database settings. The process environment has higher priority. The table
+lists the defaults used when neither source supplies a value. A running server
+must be restarted to apply changed settings.
 
 | Variable | Default | Allowed | Precedence / source | Secret | Affected paths and tests |
 |---|---:|---:|---|---|---|

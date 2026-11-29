@@ -4840,6 +4840,12 @@ impl<'a> Parser<'a> {
                         span: token.span.join(end),
                     });
                 }
+                if name == "None" {
+                    return Ok(Pattern {
+                        kind: PatternKind::Constructor { name, inner: None },
+                        span: token.span,
+                    });
+                }
                 if self.at(&TokenKind::LParen) {
                     self.advance();
                     let inner = if self.at(&TokenKind::RParen) {

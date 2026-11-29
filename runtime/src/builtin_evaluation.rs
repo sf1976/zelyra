@@ -150,7 +150,17 @@ impl<'program, 'services> Interpreter<'program, 'services> {
                     .ok_or_else(|| self.runtime_error(span, "`print` expects one argument"))?,
                 env,
             )?;
-            self.output.push(value.output());
+            let line = value.output();
+            if self.execution_context.stream_console_output {
+                self.execution_context
+                    .host_services
+                    .write_console_output(&line)
+                    .map_err(|error| {
+                        self.runtime_error(span, format!("console output failed: {error}"))
+                    })?;
+            } else {
+                self.output.push(line);
+            }
             Ok(Value::Unit)
         } else if name == "money" && !self.program_context.functions.contains_key("money") {
             if type_args.len() != 1 || args.len() != 1 {

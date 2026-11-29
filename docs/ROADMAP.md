@@ -117,7 +117,58 @@ business applications at each stage:
 | 1.7.0 🧪 | **Information Flow Control, Tenant SQL & Verified Authorization v1** | Language-wide static tracking of sensitive data (`@pii`, `@secret`, `@redact` with `E-PRIVACY-001`), technically enforced data privacy, tenant isolation, and prevention of unauthorized data leakage; compiler-derived GDPR catalog (`zelyra privacy map\|export-plan\|erase-plan`); expanded fail-closed tenant SQL algebra (non-recursive `WITH` CTEs, `GROUP BY`/`HAVING`, tenant-safe batch writes); resource-scoped capabilities (`Database(read/write)`, `Network(allow: [...])`, `FileSystem(scope: ...)`); **Verified Authorization v1** (statically checked role, object, and tenant authorization matrix preventing unauthorized privilege escalation). The candidate passes live tenant SQL tests and the annotated Mini-ERP privacy-plan checks. It enforces the verified session tenant for checked SQL in API handlers and checks locked package resource ceilings. Authorization and other open criteria are tracked in the [1.7.0 roadmap assessment](release-notes/1.7.0.en.md#roadmap-assessment). |
 | 1.8.0 ✅ | **Independent Proof Verification v1, Proof-Carrying Deployment v1 & Explainable Decisions v1** | Open proof format (`zelyra certify` → `zelyra-proof.json`) carrying all 6 evidence classes (`PROVEN`–`UNVERIFIED`) and explicit proof assumptions; **Independent Proof Verification v1** (standalone open-source Proof Checker with a minimal Trusted Computing Base); semantic PR/AI diff verification (`zelyra diff-verify --fail-on-privilege-escalation`); **Proof-Carrying Deployment v1** (`zelyra build --bundle`, reproducible builds, SPDX SBOM, cryptographically signed deployment attestation); **Explainable Business Decisions v1** (auditable decision and rule traces); Bytecode default gate (only with demonstrated parity and measured benefit); and opt-in capability-sandboxed Wasm extensions. The release implements the source-bound proof checker, scoped security diff, signed deployment directory, public-input AST traces, and the opt-in integer Wasm profile. AST remains the default while bytecode parity and benchmark evidence are open. [Evidence and release gates](release-notes/1.8.0.en.md). |
 | 1.9.0 🧪 | **Formal Verification Foundation v1, Verified Resilience v1 & Enterprise DX v1** | Feature freeze for `2.0.0`; **Formal Verification Foundation v1** (bounded SMT integration with strict timeout→`UNVERIFIED` semantics, lexer/parser and source-through-MIR fuzzing, formal core-semantics specification; internal adversarial review complete, independent core-semantics and external security reviews explicitly waived for 1.9.0 and not represented as passed); **Verified Resilience v1** (idempotency, Transactional Outbox/Inbox, crash recovery, reproducible fault-injection tests); bounded zero-downtime schema migrations (`zelyra db plan --zero-downtime`: `expand -> backfill -> contract`); **Enterprise DX v1** (dependency verification, backward-compatibility and binding security-update policy, complete bilingual manuals); Zelyra Studio 2.0 (Schema, State-Machine, Workflow & `@pii` Explorer); local telemetry-free observability with loopback/reverse-proxy boundary (`/__zelyra/metrics`); and no-telemetry CI gate. |
-| 2.0.0 🗺️ | **The Proof-Carrying Business Language (LTS)** | Stable `1.0` language line (3-year LTS maintenance); **mandatory independent proof verification** via the standalone Proof Checker in the release and deployment pipeline; versioned contracts for `reflect`, `certify`, `diff-verify`, `lsp`, `zelyra.lock`, and Zelyra UI CSS; full MariaDB/PostgreSQL parity within defined scope; reproducible Mini-ERP reference with independently verified `zelyra-proof.json`. |
+| 1.9.1 🧪 | **Interactive Runtime Output & Project Initialization v1** | `print()` is emitted immediately during execution across AST, MIR, and Bytecode; input, loops, errors, pipes, and PTYs preserve chronological order. Bare `None` is an `Option` constructor, and finite nested payload matches are checked exhaustively. Official automated number-guessing example. `zelyra init` creates `main.zyl`, `.env`, `.env.example`, `.gitignore`, and `README.md` without overwriting existing files; optional MariaDB/PostgreSQL setup, hidden password input, native project-wide `.env` loading, and read-only `zelyra db check`; repeatable `db setup` for MariaDB, PostgreSQL, and SQLite. Database tests use only `ZELYRA_TEST_DATABASE_URL`. |
+| 2.0.0 🗺️ | **The Proof-Carrying Business Language (LTS)** | Stable `1.0` language line (3-year LTS maintenance); **mandatory independent proof verification** via the standalone Proof Checker in the release and deployment pipeline; versioned contracts for `reflect`, `certify`, `diff-verify`, `lsp`, `zelyra.lock`, and Zelyra UI CSS; full MariaDB/PostgreSQL parity within defined scope; reproducible Mini-ERP reference with independently verified `zelyra-proof.json`; retain positive and negative regression gates for nested finite payload exhaustiveness (including bare `None`); plus the binding project-initialization and database-configuration gate below. |
+
+### Additional Binding 2.0.0 Gate: Project Initialization & Database Configuration
+
+These requirements add to every other `2.0.0` exit criterion; they do not
+replace or defer existing goals. The workflows introduced by `1.9.1` must be
+preserved in full and extended in `2.0.0`:
+
+- Preserve the console regressions from 1.9.1. Concurrent branches publish
+  their output in source order even on a runtime error. Interactive branches
+  preserve prompt order and terminal echo is disabled before password prompts.
+- `zelyra init` creates `main.zyl`, `.env`, `.env.example`, `.gitignore`, and
+  `README.md`; it never overwrites existing files without explicit consent.
+  `.env` is ignored and created with mode `0600` on Linux/macOS;
+  `.env.example` contains placeholders only.
+- Interactive and non-interactive MariaDB/PostgreSQL configuration with host
+  default `127.0.0.1`, backend-specific port, project name as the default
+  database, hidden password input, and correctly URL-encoded credentials.
+  Missing or unreachable servers do not prevent project creation. Database
+  servers and privileged users are never installed or created automatically;
+  destructive database changes require an explicit action.
+- Native `.env` loading for `run`, `db setup`, `test`, `check`, and `build` when
+  required; precedence is process environment → project `.env` → documented
+  defaults. An explicit `doctor --env-file` must not be shadowed by the
+  automatically discovered project `.env`; explicit process variables still
+  take precedence. Preserve positive and negative regression coverage for
+  both precedence paths. Project-root discovery works from nested directories. Comments,
+  blank lines, quoting, and special characters parse correctly. Resolve only
+  Zelyra's documented `${ZELYRA_DB_HOST_PORT}` database-URL template for direct
+  CLI use without evaluating arbitrary shell expressions. Passwords
+  never appear in logs, diagnostics, or binaries.
+- Non-interactive `init --db ... --non-interactive` and `--no-db` preserve
+  automation. Passwords never need to be CLI arguments. `zelyra test` uses
+  only an explicitly configured, separate test database and never silently
+  uses the application connection.
+- `zelyra db check` remains read-only and checks configuration, URL validity,
+  reachability, authentication, database existence, required permissions, and
+  schema initialization. `E-DB-003` remains stable and provides safe,
+  context-specific remedies.
+- `db setup` is idempotent and does not overwrite or delete existing
+  structures or data; it is transactional where the backend supports
+  transactional DDL. Real integration tests establish MariaDB/PostgreSQL
+  parity.
+- Release acceptance covers initialization, environment precedence, password
+  encoding, existing-file protection, repeated setup, nested-directory calls,
+  and safe diagnostic output on Linux, Windows, and macOS.
+
+The binding happy-path acceptance remains: `zelyra init zelyra-lernen`,
+`cd zelyra-lernen`, `zelyra db setup`, `zelyra run main.zyl` — with an existing,
+correctly configured database server and without a manual
+`export DATABASE_URL`.
 
 The 1.9.0 branch implements deterministic `zelyra db plan --zero-downtime` output and reviewed phase execution for a limited additive-schema subset. Backfill updates are bounded and idempotent, persist progress atomically with the data change, resume under the same plan id, and require explicit confirmation before contract. PostgreSQL and MariaDB integration tests terminate the worker after committed batches and verify resumption; CI runs this coverage on PostgreSQL and the MariaDB compatibility matrix. Row counts, lock duration, and deployed application-version compatibility remain unmeasured or operator-reviewed, and complex changes fail closed. The read-only Studio business-model explorer is implemented and checked with compiler, API, and browser end-to-end tests; it presents local declarations for schemas, state machines, workflows, and privacy, loads no database rows, and omits sensitive values and guard/hook content. The bilingual core semantics v1 records central runtime rules and their boundaries. An SMT timeout now terminates solver descendants that hold output pipes; the new fuzz entry point carries arbitrary source through type checking and MIR lowering. `ZELYRA_METRICS` is process-environment-only, and the docs explain that a reverse proxy can relay public requests as loopback. An internal adversarial review is complete, but it was not independent. The independent core-semantics and external security reviews were explicitly waived for this release and are not represented as passed; scope and residual risk are in the [review record](release-readiness/1.9.0-review.en.md). Other final release gates are being checked on the candidate. See the [1.9.0 implementation plan](release-plans/1.9.0.en.md).
 

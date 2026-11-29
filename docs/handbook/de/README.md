@@ -2484,7 +2484,12 @@ Fallback-Inhalt aus der View. Ein gelieferter Slot ersetzt diesen Inhalt.
 
 Ein `parallel`-Block startet nur `await`-Bindings, wartet beim Verlassen auf
 alle gestarteten Ausdrücke und stellt danach ihre geprüften Werte im äußeren
-Scope bereit:
+Scope bereit. Seit Zelyra 1.9.1 sammelt die Laufzeit `print()`-Zeilen
+nebenläufiger Zweige und gibt sie beim Zusammenführen in Quellreihenfolge
+aus. Das gilt auch für Zeilen vor einem Fehler im Zweig. Deklariert die
+ausführende Funktion `Console`, führt die CLI die Zweige nacheinander in
+Quellreihenfolge aus. Damit folgt jede Eingabeaufforderung den zugehörigen
+Ausgaben.
 
 ```zelyra
 fn load_customer() -> String { return "Anna" }

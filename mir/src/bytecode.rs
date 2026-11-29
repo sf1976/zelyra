@@ -27,7 +27,7 @@ use zelyra_runtime::{
     inspect_filesystem_copy_or_rename_destination_with_host,
     inspect_filesystem_copy_source_with_host, inspect_filesystem_delete_path_with_host,
     inspect_filesystem_directory_with_host, inspect_filesystem_path_with_host,
-    inspect_filesystem_rename_source_with_host, normalize_map_entries,
+    inspect_filesystem_rename_source_with_host, normalize_map_entries, parallel_worker_result,
     random_int_with_host_services, render_pdf_view, run_process_piped_with_host_services,
     run_process_with_host_services, uuid_v4_with_host_services, FileSystemPolicy, FunctionValue,
     HostServices, MailPolicy, NetworkPolicy, PackageSettings, ProcessPolicy, RuntimeError,
@@ -1970,7 +1970,10 @@ pub fn execute_with_host_services_and_policy_captured(
         grants,
         runtime_policy,
         None,
-        host_services,
+        BytecodeHostOutput {
+            services: host_services,
+            stream_console_output: false,
+        },
     )
 }
 
@@ -1992,7 +1995,60 @@ pub fn execute_with_database_and_host_services_and_policy_captured(
         grants,
         runtime_policy,
         Some(database),
-        host_services,
+        BytecodeHostOutput {
+            services: host_services,
+            stream_console_output: false,
+        },
+    )
+}
+
+/// Execute bytecode while writing each `print()` value immediately to the
+/// injected host. The captured-output APIs remain available for tests and
+/// embedding applications.
+pub fn execute_with_host_services_and_policy_streaming_captured(
+    program: &BytecodeProgram,
+    arguments: Vec<Value>,
+    limits: ExecutionLimits,
+    grants: Option<&HashSet<String>>,
+    runtime_policy: Option<&RuntimePolicy>,
+    host_services: Arc<dyn HostServices>,
+) -> ExecutionOutcome {
+    execute_with_database_context(
+        program,
+        arguments,
+        limits,
+        grants,
+        runtime_policy,
+        None,
+        BytecodeHostOutput {
+            services: host_services,
+            stream_console_output: true,
+        },
+    )
+}
+
+/// Database-enabled streaming counterpart to
+/// [`execute_with_database_and_host_services_and_policy_captured`].
+pub fn execute_with_database_and_host_services_and_policy_streaming_captured(
+    program: &BytecodeProgram,
+    arguments: Vec<Value>,
+    limits: ExecutionLimits,
+    grants: Option<&HashSet<String>>,
+    runtime_policy: Option<&RuntimePolicy>,
+    database: BytecodeDatabaseExecution<'_>,
+    host_services: Arc<dyn HostServices>,
+) -> ExecutionOutcome {
+    execute_with_database_context(
+        program,
+        arguments,
+        limits,
+        grants,
+        runtime_policy,
+        Some(database),
+        BytecodeHostOutput {
+            services: host_services,
+            stream_console_output: true,
+        },
     )
 }
 
@@ -2003,7 +2059,7 @@ fn execute_with_database_context(
     grants: Option<&HashSet<String>>,
     runtime_policy: Option<&RuntimePolicy>,
     database: Option<BytecodeDatabaseExecution<'_>>,
-    host_services: Arc<dyn HostServices>,
+    host_output: BytecodeHostOutput,
 ) -> ExecutionOutcome {
     let limits = bounded_execution_limits(limits);
     execute_bytecode_entry(
@@ -2015,11 +2071,17 @@ fn execute_with_database_context(
             grants,
             runtime_policy,
             database,
-            host_services,
+            host_services: host_output.services,
+            stream_console_output: host_output.stream_console_output,
             shared_steps: StepBudget::new(Some(limits.max_steps)),
             shared_budget_active: false,
         },
     )
+}
+
+struct BytecodeHostOutput {
+    services: Arc<dyn HostServices>,
+    stream_console_output: bool,
 }
 
 #[derive(Clone)]
@@ -2029,6 +2091,7 @@ struct BytecodeExecutionContext<'a> {
     runtime_policy: Option<&'a RuntimePolicy>,
     database: Option<BytecodeDatabaseExecution<'a>>,
     host_services: Arc<dyn HostServices>,
+    stream_console_output: bool,
     shared_steps: StepBudget,
     shared_budget_active: bool,
 }
@@ -2092,6 +2155,7 @@ fn execute_bytecode_entry(
         runtime_policy,
         database,
         host_services,
+        stream_console_output,
         mut shared_steps,
         mut shared_budget_active,
     } = context;
@@ -2541,6 +2605,11 @@ fn execute_bytecode_entry(
                         shared_steps = StepBudget::starting_at(Some(limits.max_steps), local_steps);
                         shared_budget_active = true;
                     }
+                    let interactive = stream_console_output
+                        && function
+                            .declared_capabilities
+                            .iter()
+                            .any(|cap| cap == "Console");
                     let results = std::thread::scope(|scope| {
                         let handles = bindings
                             .iter()
@@ -2548,7 +2617,7 @@ fn execute_bytecode_entry(
                             .map(|(binding, arguments)| {
                                 let host_services = Arc::clone(&host_services);
                                 let shared_steps = shared_steps.clone();
-                                std::thread::Builder::new()
+                                let worker = std::thread::Builder::new()
                                     .name("zelyra-bytecode-parallel".into())
                                     .stack_size(2 * 1024 * 1024)
                                     .spawn_scoped(scope, move || {
@@ -2562,20 +2631,22 @@ fn execute_bytecode_entry(
                                                 runtime_policy,
                                                 database,
                                                 host_services,
+                                                stream_console_output: interactive,
                                                 shared_steps,
                                                 shared_budget_active: true,
                                             },
                                         );
                                         (binding.target, outcome)
-                                    })
+                                    });
+                                parallel_worker_result(worker, interactive)
                             })
                             .collect::<Vec<_>>();
                         let mut assignments = Vec::with_capacity(handles.len());
                         let mut branch_outputs = Vec::with_capacity(handles.len());
                         let mut first_error = None;
                         for handle in handles {
-                            match handle {
-                                Ok(handle) => match handle.join() {
+                            match handle() {
+                                Ok(joined) => match joined {
                                     Ok((target, outcome)) => {
                                         branch_outputs.push(outcome.output);
                                         if let Some(error) = outcome.error {
@@ -2614,14 +2685,25 @@ fn execute_bytecode_entry(
                         local_steps = shared_steps.consumed();
                         shared_budget_active = false;
                     }
+                    for branch_output in results.1 {
+                        if stream_console_output {
+                            for line in branch_output {
+                                host_services.write_console_output(&line).map_err(|error| {
+                                    runtime_error(
+                                        instruction.span,
+                                        format!("console output failed: {error}"),
+                                    )
+                                })?;
+                            }
+                        } else {
+                            output.extend(branch_output);
+                        }
+                    }
                     if let Some(mut error) = results.2 {
                         if error.message.contains("execution step budget exceeded") {
                             error = runtime_error(instruction.span, error.message);
                         }
                         return Err(error);
-                    }
-                    for branch_output in results.1 {
-                        output.extend(branch_output);
                     }
                     for (target, value) in results.0 {
                         if !runtime_type_matches(
@@ -3319,7 +3401,17 @@ fn execute_bytecode_entry(
                         let value = values.into_iter().next().ok_or_else(|| {
                             runtime_error(instruction.span, "bytecode print argument is missing")
                         })?;
-                        output.push(value.output());
+                        let line = value.output();
+                        if stream_console_output {
+                            host_services.write_console_output(&line).map_err(|error| {
+                                runtime_error(
+                                    instruction.span,
+                                    format!("console output failed: {error}"),
+                                )
+                            })?;
+                        } else {
+                            output.push(line);
+                        }
                         Value::Unit
                     } else {
                         execute_vm_builtin(

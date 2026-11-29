@@ -125,7 +125,61 @@ Anwendungen mit jedem Schritt konkret verbessert:
 | 1.7.0 🧪 | **Information Flow Control, Mandanten-SQL & Verified Authorization v1** | Sprachweite statische Verfolgung sensibler Daten (`@pii`, `@secret`, `@redact` mit `E-PRIVACY-001`), technisch erzwungener Datenschutz, Mandantenisolation und Verhinderung unzulässiger Datenweitergabe; compiler-generierter DSGVO-Katalog (`zelyra privacy map\|export-plan\|erase-plan`); erweiterte fail-closed Mandanten-SQL-Algebra (nicht-rekursive `WITH`-CTEs, `GROUP BY`/`HAVING`, mandantensichere Batch-Writes); ressourcengenaue Capabilities (`Database(read/write)`, `Network(allow: [...])`, `FileSystem(scope: ...)`); **Verified Authorization v1** (statisch geprüfte Rollen-, Objekt- und Mandanten-Berechtigungsmatrix ohne unzulässige Privilegienausweitung). Der Kandidat besteht die Live-Tests für Mandanten-SQL und prüft die DSGVO-Pläne des annotierten Mini-ERP. Er erzwingt bei geprüftem SQL in API-Handlern den verifizierten Sitzungsmandanten und prüft Ressourcengrenzen von Paketen mit Inhalts-Lock. Offene Berechtigungs- und weitere Freigabekriterien stehen im [Roadmap-Abgleich für 1.7.0](release-notes/1.7.0.de.md#roadmap-abgleich). |
 | 1.8.0 ✅ | **Independent Proof Verification v1, Proof-Carrying Deployment v1 & Explainable Decisions v1** | Offenes Beweisformat (`zelyra certify` → `zelyra-proof.json`) mit allen 6 Evidenzklassen (`PROVEN`–`UNVERIFIED`) und expliziten Beweisannahmen; **Independent Proof Verification v1** (eigenständiger, quelloffener Proof Checker mit minimaler Trusted Computing Base); semantische PR-/KI-Diff-Verifikation (`zelyra diff-verify --fail-on-privilege-escalation`); **Proof-Carrying Deployment v1** (`zelyra build --bundle`, reproduzierbarer Build, SPDX-SBOM, kryptografisch signierte Deployment-Attestierung); **Explainable Business Decisions v1** (nachvollziehbare Entscheidungs- und Regelprotokolle); Bytecode-Standard-Gate (nur bei belegter Parität & gemessenem Nutzen) sowie opt-in Wasm-Erweiterungen unter Capability-Sandbox. Das Release enthält den quellgebundenen Proof Checker, den abgegrenzten Sicherheitsvergleich, das signierte Deployment-Verzeichnis, AST-Protokolle für öffentliche Eingaben und das explizit wählbare Integer-Wasm-Profil. AST bleibt Standard, solange Parität und Leistungsvorteil für Bytecode offen sind. [Evidenz und Release-Gates](release-notes/1.8.0.de.md). |
 | 1.9.0 🧪 | **Formal Verification Foundation v1, Verified Resilience v1 & Enterprise DX v1** | Feature-Freeze für `2.0.0`; **Formal Verification Foundation v1** (begrenzte SMT-Integration mit strikter Timeout-→`UNVERIFIED`-Regel, Lexer-/Parser- und Quelltext-bis-MIR-Fuzzing, formale Spezifikation der Sprachkernsemantik; interne adversariale Prüfung abgeschlossen, unabhängige Kernsemantik- und externe Sicherheitsprüfung für 1.9.0 ausdrücklich erlassen und nicht als bestanden gewertet); **Verified Resilience v1** (Idempotenz, Transactional Outbox/Inbox, Crash-Recovery, reproduzierbare Fault-Injection-Tests); begrenzte Zero-Downtime-Schema-Migrationen (`zelyra db plan --zero-downtime`: `expand -> backfill -> contract`); **Enterprise DX v1** (Dependency-Verifikation, Abwärtskompatibilitäts- und verbindliche Sicherheitsupdate-Strategie, vollständige zweisprachige Handbücher); Zelyra Studio 2.0 (Schema-, State-Machine-, Workflow- & `@pii`-Explorer); lokale telemetriefreie Observability mit Loopback-/Reverse-Proxy-Grenze (`/__zelyra/metrics`) und No-Telemetry-CI-Gate. |
-| 2.0.0 🗺️ | **The Proof-Carrying Business Language (LTS)** | Stabile Sprachlinie `1.0` (3-Jahres-LTS-Pflege); **verbindliche unabhängige Beweisprüfung** über den eigenständigen Proof Checker im Release- und Deployment-Pfad; versionierte Verträge für `reflect`, `certify`, `diff-verify`, `lsp`, `zelyra.lock` und Zelyra-UI-CSS; vollständige MariaDB-/PostgreSQL-Parität im definierten Umfang; reproduzierbare Mini-ERP-Referenz mit unabhängig verifiziertem `zelyra-proof.json`. |
+| 1.9.1 🧪 | **Interaktive Runtime-Ausgabe & Projektinitialisierung v1** | `print()` wird während der Ausführung über AST, MIR und Bytecode sofort ausgegeben; Eingabe, Schleifen, Fehler und Pipe-/PTY-Ausgabe behalten die chronologische Reihenfolge. `None` ist ein `Option`-Konstruktor; endliche verschachtelte Payload-Muster werden exhaustiv geprüft. Offizielles, automatisiert getestetes Zahlenratespiel. `zelyra init` legt `main.zyl`, `.env`, `.env.example`, `.gitignore` und `README.md` ohne Überschreiben bestehender Dateien an; optionales MariaDB-/PostgreSQL-Setup, sichere Passworteingabe, native projektweite `.env`-Ladung und schreibgeschütztes `zelyra db check`; wiederholbares `db setup` für MariaDB, PostgreSQL und SQLite. Datenbanktests verwenden nur `ZELYRA_TEST_DATABASE_URL`. |
+| 2.0.0 🗺️ | **The Proof-Carrying Business Language (LTS)** | Stabile Sprachlinie `1.0` (3-Jahres-LTS-Pflege); **verbindliche unabhängige Beweisprüfung** über den eigenständigen Proof Checker im Release- und Deployment-Pfad; versionierte Verträge für `reflect`, `certify`, `diff-verify`, `lsp`, `zelyra.lock` und Zelyra-UI-CSS; vollständige MariaDB-/PostgreSQL-Parität im definierten Umfang; reproduzierbare Mini-ERP-Referenz mit unabhängig verifiziertem `zelyra-proof.json`; positive und negative Regression-Gates für endliche verschachtelte Payload-Exhaustivität (einschließlich einzelnem `None`) verbindlich erhalten; zusätzlich die verbindliche Projektinitialisierungs- und Datenbankkonfigurations-Gate im folgenden Abschnitt. |
+
+### Zusätzliche verbindliche 2.0.0-Gate: Projektinitialisierung & Datenbankkonfiguration
+
+Diese Anforderungen ergänzen alle übrigen `2.0.0`-Exit-Kriterien; sie ersetzen
+oder verschieben keine bestehenden Ziele. Die bis `1.9.1` eingeführten Abläufe
+müssen in `2.0.0` vollständig erhalten bleiben und erweitert werden:
+
+- Die Konsolentests aus 1.9.1 bleiben verbindlich. Nebenläufige Zweige
+  geben ihre Zeilen auch bei Laufzeitfehlern in Quellreihenfolge aus.
+  Interaktive Zweige erhalten die Reihenfolge ihrer Eingabeaufforderungen
+  und das Terminal-Echo ist vor der Passwortaufforderung aus.
+- `zelyra init` erzeugt `main.zyl`, `.env`, `.env.example`, `.gitignore` und
+  `README.md`; vorhandene Dateien werden nie ohne ausdrückliche Zustimmung
+  überschrieben. `.env` wird ignoriert und unter Linux/macOS mit `0600` angelegt;
+  `.env.example` enthält ausschließlich Platzhalter.
+- Interaktive und nichtinteraktive MariaDB-/PostgreSQL-Konfiguration mit
+  Standardhost `127.0.0.1`, backendabhängigem Port, Projektname als
+  Datenbankstandard, verdeckter Passworteingabe und URL-kodierten Credentials.
+  Fehlende/nicht erreichbare Server verhindern die Projekterstellung nicht;
+  Serverinstallation oder privilegierte Benutzer werden nie automatisch
+  angelegt. Destruktive Datenbankänderungen benötigen eine ausdrückliche Aktion.
+- Native `.env`-Unterstützung in `run`, `db setup`, `test`, `check` und bei
+  Bedarf `build`; Vorrang Prozessumgebung → Projekt-`.env` → dokumentierte
+  Defaults. Ein ausdrücklich angegebenes `doctor --env-file` darf nicht durch
+  die automatisch erkannte Projekt-`.env` überlagert werden; explizite
+  Prozessvariablen behalten Vorrang. Positive und negative Regressionstests
+  sichern beide Vorrangpfade. Projektstamm-Erkennung funktioniert aus
+  Unterverzeichnissen;
+  Kommentare, Leerzeilen, Anführungszeichen und Sonderzeichen werden korrekt
+  gelesen. Nur Zelyras dokumentierter `${ZELYRA_DB_HOST_PORT}`-Platzhalter in
+  Datenbank-URLs wird für direkte CLI-Aufrufe aufgelöst; beliebige Shell-
+  Ausdrücke werden nie ausgeführt. Passwörter erscheinen weder in Logs noch
+  Diagnosen noch Binärdateien.
+- Nichtinteraktives `init --db ... --non-interactive` und `--no-db` erhalten
+  bestehende Automatisierungen. Passwörter müssen nie als CLI-Argument
+  übergeben werden. `zelyra test` nutzt nur eine ausdrücklich konfigurierte,
+  separate Testdatenbank und niemals stillschweigend die Anwendungsverbindung.
+- `zelyra db check` bleibt schreibgeschützt und prüft Konfiguration,
+  Verbindungs-URL, Erreichbarkeit, Authentifizierung, Datenbankexistenz,
+  erforderliche Berechtigungen und Schema-Initialisierung. `E-DB-003` bleibt
+  stabil und liefert kontextspezifische, sichere Lösungsvorschläge.
+- `db setup` ist idempotent, überschreibt oder löscht keine vorhandenen
+  Strukturen oder Daten und verwendet Transaktionen, wo das Backend sie für
+  DDL unterstützt. MariaDB- und PostgreSQL-Parität wird durch echte
+  Integrationstests belegt.
+- Release-Abnahme deckt Initialisierung, Umgebungspriorität, Passwortkodierung,
+  vorhandene Dateien, wiederholtes Setup, Unterverzeichnisaufrufe und sichere
+  Diagnoseausgaben auf Linux, Windows und macOS ab.
+
+Die verbindliche Happy-Path-Abnahme bleibt: `zelyra init zelyra-lernen`,
+`cd zelyra-lernen`, `zelyra db setup`, `zelyra run main.zyl` — mit bereits
+vorhandenem, korrekt konfiguriertem Datenbankserver und ohne manuelles
+`export DATABASE_URL`.
 
 Der 1.9.0-Branch implementiert deterministische `zelyra db plan --zero-downtime`-Ausgabe und geprüfte Phasenausführung für einen begrenzten additiven Schemaumfang. Backfills sind begrenzt und idempotent, speichern den Fortschritt gemeinsam mit der Datenänderung, werden mit derselben Plan-ID wiederaufgenommen und benötigen eine ausdrückliche Bestätigung vor `contract`. PostgreSQL- und MariaDB-Integrationstests beenden den Worker nach bestätigten Batches und prüfen die Wiederaufnahme; CI führt diese Abdeckung für PostgreSQL und die MariaDB-Kompatibilitätsmatrix aus. Zeilenzahlen, Sperrdauer und Kompatibilität der tatsächlich eingesetzten Anwendungsversionen bleiben ungemessen oder Betreiberprüfung; komplexe Änderungen schlagen geschlossen fehl. Der schreibgeschützte Studio-Fachmodell-Explorer ist implementiert und mit Compiler-, API- und Browser-End-to-End-Tests geprüft; er zeigt lokale Deklarationen für Schema, Zustandsmaschinen, Workflows und Datenschutz, lädt keine Datenbankzeilen und lässt sensible Werte sowie Guard-/Hook-Inhalte aus. Die Kernsemantik v1 legt zentrale Laufzeitregeln und ihre Grenzen fest. Ein SMT-Timeout beendet nun auch Solver-Nachfahren, die Ausgabepipes offen halten; der zusätzliche Fuzz-Einstieg prüft beliebigen Quelltext bis Typprüfung und MIR-Lowering. `ZELYRA_METRICS` ist nur eine Prozessvariable; die Dokumentation benennt, dass Reverse-Proxies öffentliche Anfragen als Loopback weiterreichen können. Eine interne adversariale Prüfung ist abgeschlossen, aber nicht unabhängig. Die unabhängige Kernsemantikprüfung und externe Sicherheitsprüfung wurden ausdrücklich als Release-Ausnahme erlassen und sind nicht bestanden; Umfang und Restrisiko stehen im [Prüfvermerk](release-readiness/1.9.0-review.de.md). Die übrigen finalen Release-Gates laufen auf dem Kandidaten. Siehe den [Implementierungsplan für 1.9.0](release-plans/1.9.0.de.md).
 

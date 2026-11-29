@@ -321,6 +321,30 @@ cd another-app
 zelyra init
 ~~~
 
+`init` creates `main.zyl`, `.env`, `.env.example`, `.gitignore`, and
+`README.md`; it keeps files already present. For scripts, choose a database
+explicitly or disable database setup:
+
+~~~bash
+zelyra init ./my-local-app --no-db --non-interactive
+zelyra init ./my-business-app --db postgres --non-interactive
+cd my-business-app
+zelyra db check
+zelyra db setup main.zyl
+~~~
+
+An interactive `zelyra init` can ask for MariaDB or PostgreSQL credentials;
+password input is hidden. A separate confirmation may test the connection and
+initialize the schema. Database access is optional, so an unavailable server
+does not prevent project files from being created. Non-interactive database
+settings use `ZELYRA_DB_HOST`, `ZELYRA_DB_PORT`, `ZELYRA_DB_NAME`,
+`ZELYRA_DB_USER`, and `ZELYRA_DB_PASSWORD`; the password is not a CLI
+argument. The CLI loads project `.env` values automatically from the project
+root, including when invoked from a subdirectory. For `zelyra test`, database
+tests require the separate `ZELYRA_TEST_DATABASE_URL`; they never use the
+application's production connection as a fallback. See the
+[environment reference](env.en.md).
+
 For a ready local MariaDB and web-server template, use:
 
 ~~~bash
@@ -846,6 +870,7 @@ zelyra init --help
 zelyra setup --help
 zelyra routes --help
 zelyra db plan --help
+zelyra db check --help
 ~~~
 
 `--help` also works on subcommands and does not run the requested action.
@@ -854,7 +879,7 @@ Detailed help defaults to German; set `ZELYRA_LANGUAGE=en` for English.
 ~~~text
 zelyra new <directory> [--mariadb] [--template minimal|mariadb-crud|mariadb-auth|mariadb-business] [--web-port <port>] [--host-port <port>] [--db-host-port <port>]
                                          create a project and choose its ports
-zelyra init [directory] [--mariadb] [--template minimal|mariadb-crud|mariadb-auth|mariadb-business] [--web-port <port>] [--host-port <port>] [--db-host-port <port>]
+zelyra init [directory] [--db mariadb|postgres|none] [--no-db] [--non-interactive] [--mariadb] [--template ...]
                                          initialize a project and choose its ports
 zelyra setup [directory] [--database|--schema|--all] [--host-port <port>] [--db-host-port <port>]
                                          prepare .env, MariaDB, or schema
@@ -862,6 +887,7 @@ zelyra setup --web [directory] [--port <port>]
                                          open the local browser setup assistant
 zelyra check <file.zyl> [--format human|json]
                                          check source; JSON is versioned and machine-readable
+zelyra db check [file.zyl]               read-only database diagnosis
 zelyra context <file.zyl> [--format human|json]
                                          inspect read-only project context
 zelyra build <file.zyl>                 build/check source

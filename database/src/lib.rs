@@ -3166,18 +3166,39 @@ pub fn inspect_postgres(database_url: &str) -> Result<Schema, DatabaseError> {
 }
 
 fn run_psql(database_url: &str, query: &str) -> Result<String, DatabaseError> {
-    let output = Command::new("psql")
-        .args(["-X", "-At", "-F", "\t", "-d", database_url, "-c", query])
-        .output()
-        .map_err(|error| DatabaseError {
-            message: format!("could not start psql: {error}"),
-        })?;
+    let (connection_url, password) = psql_connection_parts(database_url)?;
+    let mut command = Command::new("psql");
+    command.args(["-X", "-At", "-F", "\t", "-d", &connection_url, "-c", query]);
+    if let Some(password) = password {
+        command.env("PGPASSWORD", password);
+    }
+    let output = command.output().map_err(|error| DatabaseError {
+        message: format!("could not start psql: {error}"),
+    })?;
     if !output.status.success() {
         return Err(DatabaseError {
             message: String::from_utf8_lossy(&output.stderr).trim().to_string(),
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn psql_connection_parts(database_url: &str) -> Result<(String, Option<String>), DatabaseError> {
+    let credentials = ParsedDatabaseCredentials::parse(database_url)?;
+    if credentials.backend != Backend::Postgres {
+        return Err(DatabaseError {
+            message: "psql requires a PostgreSQL connection URL".into(),
+        });
+    }
+    let mut connection_url = url::Url::parse(database_url).map_err(|_| DatabaseError {
+        message: "database URL is invalid".into(),
+    })?;
+    connection_url
+        .set_password(None)
+        .map_err(|()| DatabaseError {
+            message: "database URL credentials cannot be separated safely".into(),
+        })?;
+    Ok((connection_url.to_string(), credentials.password))
 }
 
 fn parse_inspection_output(output: &str) -> Result<Schema, DatabaseError> {
@@ -3308,6 +3329,7 @@ fn parse_index_output(schema: &mut Schema, output: &str) -> Result<(), DatabaseE
 }
 
 pub fn apply_postgres(database_url: &str, sql: &str) -> Result<(), DatabaseError> {
+    let (connection_url, password) = psql_connection_parts(database_url)?;
     let mut child = Command::new("psql")
         .args([
             "-X",
@@ -3315,10 +3337,16 @@ pub fn apply_postgres(database_url: &str, sql: &str) -> Result<(), DatabaseError
             "-v",
             "ON_ERROR_STOP=1",
             "-d",
-            database_url,
+            &connection_url,
             "-f",
             "-",
         ])
+        .envs(
+            password
+                .map(|password| [("PGPASSWORD", password)])
+                .into_iter()
+                .flatten(),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::piped())
@@ -6878,6 +6906,19 @@ mod tests {
             ParsedDatabaseCredentials::parse("postgresql://user:secret@localhost/app").unwrap();
         assert_eq!(parsed.backend, Backend::Postgres);
         assert_eq!(parsed.port, 5432);
+    }
+
+    #[test]
+    fn postgres_cli_connection_keeps_password_out_of_process_arguments() {
+        let (connection_url, password) = psql_connection_parts(
+            "postgresql://app%20user:p%40ss%3Aword@localhost:5433/accounts?sslmode=require",
+        )
+        .unwrap();
+        assert_eq!(password.as_deref(), Some("p@ss:word"));
+        assert!(!connection_url.contains("p@ss"));
+        assert!(!connection_url.contains("p%40ss"));
+        assert!(connection_url.contains("app%20user@localhost:5433/accounts"));
+        assert!(connection_url.ends_with("?sslmode=require"));
     }
 
     #[test]

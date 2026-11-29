@@ -108,6 +108,28 @@ jobs:
         run: cargo check --locked -p zelyra-cli --all-targets
       - name: Test updater logic
         run: cargo test --locked -p zelyra-cli updater::tests
+      - name: Test initialization and console behavior on Windows
+        run: |
+          cargo test --locked -p zelyra-cli --test machine_interfaces noninteractive_
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p zelyra-cli --test machine_interfaces dotenv_is_loaded_from_project_root
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p zelyra-cli --test machine_interfaces parallel_console_prompts
+
+  macos-initialization:
+    name: macOS initialization and console
+    runs-on: macos-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test initialization and console behavior on macOS
+        run: |
+          cargo test --locked -p zelyra-cli --test machine_interfaces interactive_init
+          cargo test --locked -p zelyra-cli --test machine_interfaces interactive_console_output_flushes_to_a_pty
+          cargo test --locked -p zelyra-cli --test machine_interfaces noninteractive_database_init
+          cargo test --locked -p zelyra-cli --test machine_interfaces dotenv_is_loaded_from_project_root
+          cargo test --locked -p zelyra-cli --test machine_interfaces parallel_console_prompts
 
   test:
     runs-on: ubuntu-24.04
@@ -401,6 +423,18 @@ jobs:
           ZELYRA_DB_CLI_POSTGRES_TEST_URL: postgresql://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_ci
           ZELYRA_BIN: target/debug/zelyra
         run: ./tests/cli-db-postgres.sh
+      - name: Verify project initialization and repeatable database setup on MariaDB
+        env:
+          ZELYRA_DB_USER: root
+          ZELYRA_DB_PASSWORD: root
+          ZELYRA_BIN: target/debug/zelyra
+        run: ./tests/cli-init-database-e2e.sh mariadb
+      - name: Verify project initialization and repeatable database setup on PostgreSQL
+        env:
+          ZELYRA_DB_USER: zelyra_ci
+          ZELYRA_DB_PASSWORD: zelyra_ci
+          ZELYRA_BIN: target/debug/zelyra
+        run: ./tests/cli-init-database-e2e.sh postgres
       - name: Run SQLite schema integration test
         env:
           ZELYRA_BIN: target/debug/zelyra

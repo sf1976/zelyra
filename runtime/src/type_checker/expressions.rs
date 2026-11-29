@@ -464,7 +464,17 @@ impl Checker<'_> {
                         self.expect_type(&result_type, &arm_type, arm.value.span);
                     }
                 }
-                self.check_exhaustiveness(&value_type, &covered, expr.span);
+                let unconditional_patterns = arms
+                    .iter()
+                    .filter(|arm| arm.guard.is_none())
+                    .map(|arm| &arm.pattern)
+                    .collect::<Vec<_>>();
+                self.check_exhaustiveness(
+                    &value_type,
+                    &covered,
+                    &unconditional_patterns,
+                    expr.span,
+                );
                 result_type
             }
         }
@@ -652,7 +662,17 @@ impl Checker<'_> {
                         self.check_expr_expected(&arm.value, &arm_scopes, Some(&expected_result));
                     self.expect_type(&expected_result, &arm_type, arm.value.span);
                 }
-                self.check_exhaustiveness(&value_type, &covered, expr.span);
+                let unconditional_patterns = arms
+                    .iter()
+                    .filter(|arm| arm.guard.is_none())
+                    .map(|arm| &arm.pattern)
+                    .collect::<Vec<_>>();
+                self.check_exhaustiveness(
+                    &value_type,
+                    &covered,
+                    &unconditional_patterns,
+                    expr.span,
+                );
                 expected_result
             }
             (

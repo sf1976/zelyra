@@ -5,16 +5,29 @@
 
 use rand_core::{OsRng, RngCore};
 use std::{
+    collections::BTreeMap,
     io::{self, BufRead, Read, Write},
     path::Path,
     process::{Command, Stdio},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+static CONSOLE_IO_LOCK: Mutex<()> = Mutex::new(());
+static PROJECT_ENVIRONMENT: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+
+/// Set fallback values for the CLI's default host without exporting them to
+/// child processes. The CLI calls this once before starting any execution.
+#[doc(hidden)]
+pub fn set_host_project_environment(values: BTreeMap<String, String>) -> Result<(), &'static str> {
+    PROJECT_ENVIRONMENT
+        .set(values)
+        .map_err(|_| "project environment was already loaded")
+}
+
 /// Semantic API version for the host-service contract (not a native ABI).
-pub const HOST_SERVICES_API_VERSION: u32 = 8;
+pub const HOST_SERVICES_API_VERSION: u32 = 9;
 
 /// Metadata returned by an injected filesystem provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +66,12 @@ pub trait HostServices: Send + Sync {
 
     /// Fill a caller-owned buffer with cryptographically secure random bytes.
     fn fill_random(&self, output: &mut [u8]) -> Result<(), String>;
+
+    /// Write one `print()` value followed by a newline and make it visible
+    /// before returning. Captured-output runtimes do not call this method.
+    fn write_console_output(&self, _line: &str) -> Result<(), String> {
+        Err("console output is unavailable in this host".into())
+    }
 
     /// Read one UTF-8 console line after displaying a prompt.
     fn read_console_line(&self, _prompt: &str) -> Result<Option<String>, String> {
@@ -249,7 +268,10 @@ impl HostServices for SystemHostServices {
                 .into_string()
                 .map(Some)
                 .map_err(|_| format!("environment variable {name} is not valid UTF-8")),
-            None => Ok(None),
+            None => Ok(PROJECT_ENVIRONMENT
+                .get()
+                .and_then(|values| values.get(name))
+                .cloned()),
         }
     }
 
@@ -259,9 +281,20 @@ impl HostServices for SystemHostServices {
             .map_err(|error| format!("random access failed: {error}"))
     }
 
+    fn write_console_output(&self, line: &str) -> Result<(), String> {
+        let _guard = CONSOLE_IO_LOCK
+            .lock()
+            .map_err(|_| "console output lock is unavailable".to_owned())?;
+        let mut stdout = io::stdout().lock();
+        stdout
+            .write_all(line.as_bytes())
+            .and_then(|()| stdout.write_all(b"\n"))
+            .and_then(|()| stdout.flush())
+            .map_err(|error| error.to_string())
+    }
+
     fn read_console_line(&self, prompt: &str) -> Result<Option<String>, String> {
-        static CONSOLE_INPUT_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = CONSOLE_INPUT_LOCK
+        let _guard = CONSOLE_IO_LOCK
             .lock()
             .map_err(|_| "console input lock is unavailable".to_owned())?;
 

@@ -108,22 +108,10 @@ pub(super) fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
         let mut runnable_program = loaded.program.clone();
         runnable_program.functions.extend(test_functions);
 
-        let project_directory = target
-            .parent()
-            .filter(|directory| !directory.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let database_name = loaded
-            .program
-            .databases
-            .first()
-            .map(|database| database.name.as_str());
-        let database_url = match database_url_for_project(project_directory, database_name) {
-            Ok(url) => url,
-            Err(error) => {
-                report_setup_error(format, &error);
-                return ExitCode::from(1);
-            }
-        };
+        // Database-backed tests require an explicitly separate test URL. Never
+        // fall back to DATABASE_URL or the application's named connection,
+        // which may point at production data.
+        let database_url = env::var("ZELYRA_TEST_DATABASE_URL").ok();
 
         for mapping in mappings {
             if let Some(needle) = &filter {

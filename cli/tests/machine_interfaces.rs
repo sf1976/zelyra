@@ -3,7 +3,9 @@ use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, ChildStdin, Command, Output, Stdio},
+    sync::mpsc::{self, Receiver},
+    thread,
     time::Duration,
 };
 
@@ -16,6 +18,113 @@ fn run(arguments: &[&str]) -> Output {
         .args(arguments)
         .output()
         .expect("zelyra binary should run")
+}
+
+struct InteractiveRun {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    output: Receiver<Vec<u8>>,
+    pending: std::collections::VecDeque<u8>,
+    observed: Vec<u8>,
+    reader: thread::JoinHandle<()>,
+}
+
+impl InteractiveRun {
+    fn spawn(arguments: &[&str]) -> Self {
+        let mut child = Command::new(binary())
+            .args(arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("Zelyra should start as an interactive subprocess");
+        let stdin = child.stdin.take().expect("stdin should be piped");
+        let mut stdout = child.stdout.take().expect("stdout should be piped");
+        let (sender, output) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut buffer = [0_u8; 512];
+            loop {
+                match stdout.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(length) => {
+                        if sender.send(buffer[..length].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            child,
+            stdin: Some(stdin),
+            output,
+            pending: std::collections::VecDeque::new(),
+            observed: Vec::new(),
+            reader,
+        }
+    }
+
+    fn expect(&mut self, expected: &str) {
+        for expected_byte in expected.bytes() {
+            while self.pending.is_empty() {
+                match self.output.recv_timeout(Duration::from_secs(3)) {
+                    Ok(chunk) => {
+                        self.observed.extend_from_slice(&chunk);
+                        self.pending.extend(chunk);
+                    }
+                    Err(error) => {
+                        let _ = self.child.kill();
+                        let status = self.child.wait().ok();
+                        let mut stderr = String::new();
+                        if let Some(stderr_pipe) = self.child.stderr.as_mut() {
+                            let _ = stderr_pipe.read_to_string(&mut stderr);
+                        }
+                        panic!("timed out waiting for stdout {expected:?}: {error}; status={status:?}; stderr={stderr}");
+                    }
+                }
+            }
+            let actual = self.pending.pop_front().expect("pending byte exists");
+            if actual != expected_byte {
+                let _ = self.child.kill();
+                panic!(
+                    "stdout order differs at byte {:?}; expected {:?}, got {:?}",
+                    String::from_utf8_lossy(&self.observed),
+                    String::from_utf8_lossy(&[expected_byte]),
+                    String::from_utf8_lossy(&[actual])
+                );
+            }
+        }
+    }
+
+    fn send_line(&mut self, value: &str) {
+        let stdin = self.stdin.as_mut().expect("stdin remains open");
+        stdin
+            .write_all(value.as_bytes())
+            .expect("input should be written");
+        stdin
+            .write_all(b"\n")
+            .expect("input newline should be written");
+        stdin.flush().expect("input should be flushed");
+    }
+
+    fn finish(mut self, expected: &str) {
+        self.stdin.take();
+        let status = self.child.wait().expect("Zelyra process should exit");
+        while let Ok(chunk) = self.output.recv_timeout(Duration::from_millis(100)) {
+            self.observed.extend_from_slice(&chunk);
+            self.pending.extend(chunk);
+        }
+        self.reader.join().expect("stdout reader should exit");
+        assert!(
+            status.success(),
+            "{}
+stdout: {}",
+            status,
+            String::from_utf8_lossy(&self.observed)
+        );
+        assert!(self.pending.is_empty(), "unexpected unread output bytes");
+        assert_eq!(self.observed, expected.as_bytes());
+    }
 }
 
 #[test]
@@ -133,7 +242,7 @@ fn main() {}
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("DATABASE_URL is required"));
-    assert!(stderr.contains("mysql://user:<password>"));
+    assert!(stderr.contains("mysql://user:<password>"), "{stderr}");
     assert!(!stderr.contains("mariadb://"));
     fs::remove_dir_all(directory).unwrap();
 }
@@ -838,14 +947,55 @@ fn main() -> Int {
         "{}",
         String::from_utf8_lossy(&ast.stderr)
     );
+    let mir = run(&["run", path.to_str().unwrap(), "--backend", "mir"]);
+    assert!(
+        mir.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mir.stderr)
+    );
     let bytecode = run(&["run", path.to_str().unwrap(), "--backend", "bytecode"]);
     assert!(
         bytecode.status.success(),
         "{}",
         String::from_utf8_lossy(&bytecode.stderr)
     );
+    assert_eq!(mir.stdout, ast.stdout);
     assert_eq!(bytecode.stdout, ast.stdout);
-    assert_eq!(String::from_utf8_lossy(&bytecode.stdout), "5\n3\n16\n");
+    assert_eq!(String::from_utf8_lossy(&ast.stdout), "5\n3\n16\n");
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn run_parallel_output_order_survives_runtime_errors_across_backends() {
+    let source = r#"
+fn left_branch() -> Int { print("first branch") return 1 }
+fn right_branch() -> Int {
+    print("second branch")
+    assert(false, "parallel branch failed")
+    return 0
+}
+fn main() {
+    parallel {
+        left = await left_branch()
+        right = await right_branch()
+    }
+}
+"#;
+    let (directory, path) = temporary_project_source("parallel-output-error", source);
+    for backend in ["ast", "mir", "bytecode"] {
+        let output = run(&["run", path.to_str().unwrap(), "--backend", backend]);
+        assert!(!output.status.success(), "{backend} unexpectedly succeeded");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "first branch\nsecond branch\n",
+            "{backend} dropped or reordered output written before a parallel runtime error"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("parallel branch failed"),
+            "{backend} did not report the branch error: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     fs::remove_dir_all(directory).unwrap();
 }
 
@@ -916,6 +1066,439 @@ fn run_bytecode_console_preflight_requires_project_grant_before_prompt() {
     assert!(stderr.contains("E-CAP-001"), "{stderr}");
     assert!(stderr.contains("not enabled by the project"), "{stderr}");
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn streaming_console_output_preserves_order_across_inputs_loops_branches_and_calls() {
+    let source = r#"
+fn print_before_input() {
+    print("Ausgabe VOR der Eingabe")
+}
+
+fn main() uses Console {
+    print_before_input()
+    first = read_console("Erste Eingabe: ")
+    if first == Some("eins") {
+        print("Ausgabe ZWISCHEN den Eingaben")
+    } else {
+        print("Unerwartete erste Eingabe")
+    }
+    mutable step = 0
+    while step < 2 {
+        print("Schleifen-Ausgabe")
+        step = step + 1
+    }
+    second = read_console("Zweite Eingabe: ")
+    print("Ausgabe NACH der Eingabe")
+}
+"#;
+    let (directory, path) = temporary_project_source("streaming-console-order", source);
+    fs::write(
+        directory.join("zelyra.toml"),
+        "[project]\nname = \"streaming-console-order\"\nversion = \"0.1.0\"\nzelyra = \"0.1\"\n\n[capabilities]\nconsole = true\ndatabase = false\nnetwork = false\n",
+    )
+    .unwrap();
+
+    let expected = concat!(
+        "Ausgabe VOR der Eingabe\n",
+        "Erste Eingabe: ",
+        "Ausgabe ZWISCHEN den Eingaben\n",
+        "Schleifen-Ausgabe\n",
+        "Schleifen-Ausgabe\n",
+        "Zweite Eingabe: ",
+        "Ausgabe NACH der Eingabe\n"
+    );
+    for backend in ["ast", "mir", "bytecode"] {
+        let mut child =
+            InteractiveRun::spawn(&["run", path.to_str().unwrap(), "--backend", backend]);
+        child.expect("Ausgabe VOR der Eingabe\nErste Eingabe: ");
+        child.send_line("eins");
+        child.expect(
+            "Ausgabe ZWISCHEN den Eingaben\nSchleifen-Ausgabe\nSchleifen-Ausgabe\nZweite Eingabe: ",
+        );
+        child.send_line("zwei");
+        child.expect("Ausgabe NACH der Eingabe\n");
+        child.finish(expected);
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn parallel_console_prompts_follow_source_order_across_backends() {
+    let source = r#"
+fn ask(message: String) -> String? uses Console {
+    print(message)
+    return read_console("Answer: ")
+}
+fn main() uses Console {
+    parallel {
+        left = await ask("First")
+        right = await ask("Second")
+    }
+    if left == Some("one") && right == Some("two") {
+        print("Both answers match")
+    }
+}
+"#;
+    let (directory, path) = temporary_project_source("parallel-console-prompts", source);
+    fs::write(
+        directory.join("zelyra.toml"),
+        "[project]\nname = \"parallel-console-prompts\"\nversion = \"0.1.0\"\nzelyra = \"0.1\"\n\n[capabilities]\nconsole = true\n",
+    )
+    .unwrap();
+    for backend in ["ast", "mir", "bytecode"] {
+        let mut child =
+            InteractiveRun::spawn(&["run", path.to_str().unwrap(), "--backend", backend]);
+        child.expect("First\nAnswer: ");
+        child.send_line("one");
+        child.expect("Second\nAnswer: ");
+        child.send_line("two");
+        child.expect("Both answers match\n");
+        child.finish("First\nAnswer: Second\nAnswer: Both answers match\n");
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn streaming_console_output_is_visible_while_a_long_program_is_running() {
+    let source = r#"
+fn main() uses Console {
+    print("Program läuft")
+    mutable work = 0
+    while work < 50000 {
+        work = work + 1
+    }
+    answer = read_console("Weiter: ")
+    print("Programm beendet")
+}
+"#;
+    let (directory, path) = temporary_project_source("streaming-long-run", source);
+    fs::write(
+        directory.join("zelyra.toml"),
+        "[project]\nname = \"streaming-long-run\"\nversion = \"0.1.0\"\nzelyra = \"0.1\"\n\n[capabilities]\nconsole = true\ndatabase = false\nnetwork = false\n",
+    )
+    .unwrap();
+    let expected = "Program läuft\nWeiter: Programm beendet\n";
+    for backend in ["ast", "mir", "bytecode"] {
+        let mut child = InteractiveRun::spawn(&[
+            "run",
+            path.to_str().unwrap(),
+            "--backend",
+            backend,
+            "--max-steps",
+            "1000000",
+        ]);
+        child.expect("Program läuft\n");
+        child.expect("Weiter: ");
+        child.send_line("weiter");
+        child.expect("Programm beendet\n");
+        child.finish(expected);
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn streaming_console_output_is_written_once_to_redirected_files_and_pipes() {
+    let source = r#"
+fn main() uses Console {
+    print("before file input")
+    answer = read_console("file prompt: ")
+    print("after file input")
+}
+"#;
+    let (directory, path) = temporary_project_source("streaming-redirect", source);
+    fs::write(
+        directory.join("zelyra.toml"),
+        "[project]\nname = \"streaming-redirect\"\nversion = \"0.1.0\"\nzelyra = \"0.1\"\n\n[capabilities]\nconsole = true\ndatabase = false\nnetwork = false\n",
+    )
+    .unwrap();
+
+    for backend in ["ast", "mir", "bytecode"] {
+        let stdout_path = directory.join(format!("{backend}.stdout"));
+        let stdout_file = fs::File::create(&stdout_path).unwrap();
+        let mut child = Command::new(binary())
+            .args(["run", path.to_str().unwrap(), "--backend", backend])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"answer\n")
+            .unwrap();
+        child.stdin.take();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read(&stdout_path).unwrap(),
+            b"before file input\nfile prompt: after file input\n"
+        );
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn streaming_console_output_survives_runtime_errors_on_every_backend() {
+    let source = "fn main() { print(\"visible before runtime failure\"); print(1 / 0) }";
+    let (directory, path) = temporary_project_source("streaming-runtime-error", source);
+    for backend in ["ast", "mir", "bytecode"] {
+        let output = run(&["run", path.to_str().unwrap(), "--backend", backend]);
+        assert!(!output.status.success(), "{backend} unexpectedly succeeded");
+        assert_eq!(output.stdout, b"visible before runtime failure\n");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("division by zero"));
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn official_number_guessing_game_runs_interactively_on_every_backend() {
+    let source = include_str!("../../examples/number_guessing_game/main.zyl");
+    let (directory, path) = temporary_project_source("number-guessing-game", source);
+    fs::write(
+        directory.join("zelyra.toml"),
+        "[project]\nname = \"number-guessing-game\"\nversion = \"0.1.0\"\nzelyra = \"0.1\"\n\n[capabilities]\nconsole = true\nrandom = true\ndatabase = false\nnetwork = false\n",
+    )
+    .unwrap();
+    let expected = concat!(
+        "Your guess: Enter a whole number.\n",
+        "Your guess: Too low.\n",
+        "Your guess: Correct!\n"
+    );
+
+    for backend in ["ast", "mir", "bytecode"] {
+        let mut child = InteractiveRun::spawn(&[
+            "run",
+            path.to_str().unwrap(),
+            "--entry",
+            "play",
+            "--entry-args",
+            "[42]",
+            "--backend",
+            backend,
+        ]);
+        child.expect("Your guess: ");
+        child.send_line("not-a-number");
+        child.expect("Enter a whole number.\nYour guess: ");
+        child.send_line("20");
+        child.expect("Too low.\nYour guess: ");
+        child.send_line("42");
+        child.expect("Correct!\n");
+        child.finish(expected);
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn interactive_console_output_flushes_to_a_pty_on_every_backend() {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let source = r#"
+fn main() uses Console {
+    print("PTY output before input")
+    answer = read_console("PTY prompt: ")
+    print("PTY output after input")
+}
+"#;
+    let (directory, path) = temporary_project_source("streaming-pty", source);
+    fs::write(
+        directory.join("zelyra.toml"),
+        "[project]\nname = \"streaming-pty\"\nversion = \"0.1.0\"\nzelyra = \"0.1\"\n\n[capabilities]\nconsole = true\ndatabase = false\nnetwork = false\n",
+    )
+    .unwrap();
+
+    for backend in ["ast", "mir", "bytecode"] {
+        let (mut master_fd, mut slave_fd) = (-1, -1);
+        let opened = unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(
+            opened,
+            0,
+            "openpty failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let slave = unsafe { fs::File::from_raw_fd(slave_fd) };
+        let mut settings = unsafe { std::mem::zeroed::<libc::termios>() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut settings) },
+            0,
+            "tcgetattr failed"
+        );
+        unsafe { libc::cfmakeraw(&mut settings) };
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &settings) },
+            0,
+            "tcsetattr failed"
+        );
+
+        let mut child = Command::new(binary())
+            .args(["run", path.to_str().unwrap(), "--backend", backend])
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave))
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("Zelyra should start on a pseudo-terminal");
+        let mut master = unsafe { fs::File::from_raw_fd(master_fd) };
+        pty_expect(
+            &mut master,
+            &mut child,
+            "PTY output before input\nPTY prompt: ",
+        );
+        master.write_all(b"ok\n").unwrap();
+        pty_expect(&mut master, &mut child, "PTY output after input\n");
+        let status = child.wait().expect("PTY child should exit");
+        assert!(
+            status.success(),
+            "PTY backend {backend} exited with {status}"
+        );
+        drop(master);
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn interactive_init_collects_database_settings_and_hides_password_input() {
+    use std::os::fd::FromRawFd;
+
+    let directory = temporary_directory("interactive-init-database");
+    let mut master_fd = -1;
+    let mut slave_fd = -1;
+    let result = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(
+        result,
+        0,
+        "openpty failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let slave = unsafe { fs::File::from_raw_fd(slave_fd) };
+    let mut settings = unsafe { std::mem::zeroed::<libc::termios>() };
+    assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut settings) }, 0);
+    settings.c_lflag |= libc::ECHO | libc::ICANON;
+    settings.c_oflag |= libc::OPOST | libc::ONLCR;
+    assert_eq!(
+        unsafe { libc::tcsetattr(slave_fd, libc::TCSANOW, &settings) },
+        0
+    );
+    let mut command = Command::new(binary());
+    command
+        .args(["init", directory.to_str().unwrap()])
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave))
+        .stderr(Stdio::piped());
+    command.env("ZELYRA_COLOR", "never");
+    let mut child = command
+        .spawn()
+        .expect("interactive init should start on a pseudo-terminal");
+    let mut master = unsafe { fs::File::from_raw_fd(master_fd) };
+
+    pty_expect(&mut master, &mut child, "Configure a database now? [y/N] ");
+    master.write_all(b"y\n").unwrap();
+    pty_expect(
+        &mut master,
+        &mut child,
+        "y\r\nDatabase type [mariadb/postgres, default mariadb]: ",
+    );
+    master.write_all(b"postgres\n").unwrap();
+    pty_expect(
+        &mut master,
+        &mut child,
+        "postgres\r\nDatabase host [127.0.0.1]: ",
+    );
+    master.write_all(b"\n").unwrap();
+    pty_expect(&mut master, &mut child, "\r\nDatabase port [5432]: ");
+    master.write_all(b"\n").unwrap();
+    let default_database = directory.file_name().unwrap().to_string_lossy();
+    pty_expect(
+        &mut master,
+        &mut child,
+        &format!("\r\nDatabase name [{default_database}]: "),
+    );
+    master.write_all(b"accounts\n").unwrap();
+    pty_expect(
+        &mut master,
+        &mut child,
+        "accounts\r\nDatabase username [zelyra]: ",
+    );
+    master.write_all(b"demo_user\n").unwrap();
+    pty_expect(
+        &mut master,
+        &mut child,
+        "demo_user\r\nDatabase password (input hidden): ",
+    );
+    master.write_all(b"hidden-init-secret\n").unwrap();
+    pty_expect(
+        &mut master,
+        &mut child,
+        "\r\nTest the connection and initialize the schema now? [y/N] ",
+    );
+    master.write_all(b"n\n").unwrap();
+    pty_expect(&mut master, &mut child, "n\r\ncreated Zelyra project");
+    let status = child.wait().expect("interactive init should exit");
+    assert!(status.success());
+    assert!(fs::read_to_string(directory.join(".env"))
+        .unwrap()
+        .contains("hidden-init-secret"));
+    assert!(fs::read_to_string(directory.join(".env.example"))
+        .unwrap()
+        .contains("<password>"));
+    assert!(fs::read_to_string(directory.join(".env"))
+        .unwrap()
+        .contains("demo_user:hidden-init-secret@127.0.0.1:5432/accounts"));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(unix)]
+fn pty_expect(master: &mut fs::File, child: &mut Child, expected: &str) {
+    use std::os::fd::AsRawFd;
+
+    for (offset, expected_byte) in expected.bytes().enumerate() {
+        let mut descriptor = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut descriptor, 1, 3_000) };
+        if ready <= 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            let mut stderr = String::new();
+            if let Some(stderr_pipe) = child.stderr.as_mut() {
+                let _ = stderr_pipe.read_to_string(&mut stderr);
+            }
+            panic!("timed out waiting for PTY bytes {expected:?}; stderr={stderr}");
+        }
+        let mut actual = [0_u8; 1];
+        master
+            .read_exact(&mut actual)
+            .expect("PTY byte should be readable");
+        assert_eq!(
+            actual[0], expected_byte,
+            "PTY output order differs at byte {offset} of {expected:?}"
+        );
+    }
 }
 
 #[test]
@@ -993,12 +1576,7 @@ fn main() -> Int {
     let (directory, path) = temporary_project_source("mir-parallel-output", source);
     let output = run(&["run", path.to_str().unwrap(), "--backend", "mir"]);
     assert_eq!(output.status.code(), Some(3));
-    let mut lines = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    lines.sort();
-    assert_eq!(lines, ["first", "second"]);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "first\nsecond\n");
     fs::remove_dir_all(directory).unwrap();
 }
 
@@ -2169,6 +2747,292 @@ fn command_help_explains_options_without_running_the_command() {
     assert!(package_help.contains("update --plan <datei.toml>"));
     assert!(package_help.contains("verify --dependencies"));
     assert!(package_help.contains("Statischen Index"));
+}
+
+#[test]
+fn noninteractive_init_creates_private_project_environment_without_overwriting_files() {
+    let root = std::env::temp_dir().join(format!(
+        "zelyra-init-no-db-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let path = root.join("learning-app");
+    let output = Command::new(binary())
+        .args([
+            "init",
+            path.to_str().unwrap(),
+            "--no-db",
+            "--non-interactive",
+        ])
+        .env_remove("DATABASE_URL")
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .output()
+        .expect("zelyra init should run");
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for file in [
+        "main.zyl",
+        ".env",
+        ".env.example",
+        ".gitignore",
+        "README.md",
+    ] {
+        assert!(path.join(file).is_file(), "missing generated {file}");
+    }
+    let example = fs::read_to_string(path.join(".env.example")).unwrap();
+    assert!(example.contains("<user>:<password>"));
+    let ignored = fs::read_to_string(path.join(".gitignore")).unwrap();
+    assert!(ignored.lines().any(|line| line.trim() == ".env"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(path.join(".env"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn noninteractive_database_init_encodes_credentials_and_never_prints_the_password() {
+    let root = std::env::temp_dir().join(format!(
+        "zelyra-init-db-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let path = root.join("accounts");
+    let secret = "p@ss:/? #word";
+    let output = Command::new(binary())
+        .args([
+            "init",
+            path.to_str().unwrap(),
+            "--db",
+            "postgres",
+            "--non-interactive",
+        ])
+        .env("ZELYRA_DB_HOST", "127.0.0.1")
+        .env("ZELYRA_DB_NAME", "accounts")
+        .env("ZELYRA_DB_USER", "app user")
+        .env("ZELYRA_DB_PASSWORD", secret)
+        .env_remove("DATABASE_URL")
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .output()
+        .expect("zelyra init should run");
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains(secret));
+    assert!(!stderr.contains(secret));
+    let env_file = fs::read_to_string(path.join(".env")).unwrap();
+    assert!(env_file.contains("app%20user:p%40ss%3A%2F%3F%20%23word@127.0.0.1:5432/accounts"));
+    let example = fs::read_to_string(path.join(".env.example")).unwrap();
+    assert!(!example.contains(secret));
+    assert!(example.contains("<user>:<password>@<host>:<port>/<database>"));
+    let source = fs::read_to_string(path.join("main.zyl")).unwrap();
+    assert!(source.starts_with("database main {\n    engine: postgres\n}"));
+    let config = fs::read_to_string(path.join("zelyra.toml")).unwrap();
+    assert!(config.contains("[database.main]\nengine = \"postgres\""));
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn dotenv_is_loaded_from_project_root_when_run_inside_a_subdirectory_and_process_wins() {
+    let root = std::env::temp_dir().join(format!(
+        "zelyra-dotenv-subdirectory-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let nested = root.join("src");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(
+        root.join("zelyra.toml"),
+        "[project]\nname = \"dotenv-test\"\n\n[capabilities]\nenvironment = true\n",
+    )
+    .unwrap();
+    fs::write(root.join(".env"), "APP_FLAG=\"local value # kept\"\n").unwrap();
+    fs::write(
+        root.join("main.zyl"),
+        "fn main() uses Environment {\n    print(env(\"APP_FLAG\"))\n}\n",
+    )
+    .unwrap();
+
+    let local = Command::new(binary())
+        .current_dir(&nested)
+        .args(["run", "../main.zyl"])
+        .env_remove("APP_FLAG")
+        .output()
+        .expect("project should run with .env config");
+    assert!(
+        local.status.success(),
+        "{}",
+        String::from_utf8_lossy(&local.stderr)
+    );
+    assert!(String::from_utf8_lossy(&local.stdout).contains("local value # kept"));
+
+    let overridden = Command::new(binary())
+        .current_dir(&nested)
+        .args(["run", "../main.zyl"])
+        .env("APP_FLAG", "process value")
+        .output()
+        .expect("project should run with process config");
+    assert!(overridden.status.success());
+    let stdout = String::from_utf8_lossy(&overridden.stdout);
+    assert!(stdout.contains("process value"));
+    assert!(!stdout.contains("local value"));
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn database_tests_never_fall_back_to_the_application_database_url() {
+    let root = std::env::temp_dir().join(format!(
+        "zelyra-test-db-isolation-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    fs::write(
+        root.join("zelyra.toml"),
+        "[project]\nname = \"test-db-isolation\"\n\n[capabilities]\ndatabase = true\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join(".env"),
+        format!(
+            "DATABASE_URL=mariadb://application:must-not-connect@127.0.0.1:{port}/production\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("main.zyl"),
+        "database main { engine: mariadb }\ntest \"uses an explicitly separate test database\" uses Database(read) {\n    value = sql<Int> { SELECT 1 }\n    assert_eq(value, 1)\n}\n",
+    )
+    .unwrap();
+
+    let output = Command::new(binary())
+        .args(["test", root.join("main.zyl").to_str().unwrap()])
+        .env_remove("DATABASE_URL")
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .env_remove("ZELYRA_TEST_DATABASE_URL")
+        .output()
+        .expect("Zelyra test command should run");
+    assert!(!output.status.success());
+    assert!(matches!(
+        listener.accept(),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("must-not-connect"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("must-not-connect"));
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn init_preserves_existing_project_files_and_db_check_is_read_only_and_redacts_credentials() {
+    let root = std::env::temp_dir().join(format!(
+        "zelyra-init-preserve-db-check-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let main = "database main { engine: mariadb }\nfn main() {}\n";
+    fs::write(root.join("main.zyl"), main).unwrap();
+    fs::write(root.join(".env"), "APP_FLAG=existing\n").unwrap();
+    fs::write(root.join("README.md"), "keep this README\n").unwrap();
+    let init = Command::new(binary())
+        .args([
+            "init",
+            root.to_str().unwrap(),
+            "--no-db",
+            "--non-interactive",
+        ])
+        .output()
+        .expect("zelyra init should run");
+    assert!(init.status.success());
+    assert_eq!(fs::read_to_string(root.join("main.zyl")).unwrap(), main);
+    assert_eq!(
+        fs::read_to_string(root.join(".env")).unwrap(),
+        "APP_FLAG=existing\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("README.md")).unwrap(),
+        "keep this README\n"
+    );
+
+    let env_path = root.join(".env");
+    let before = fs::read(&env_path).unwrap();
+    let check = Command::new(binary())
+        .args(["db", "check", root.join("main.zyl").to_str().unwrap()])
+        .env(
+            "DATABASE_URL",
+            "mariadb://secret-user:top-secret@127.0.0.1:1/nonexistent",
+        )
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .output()
+        .expect("read-only db check should run");
+    assert!(!check.status.success());
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(
+        stderr.contains("server unreachable") || stderr.contains("connection failed"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("top-secret"));
+    assert!(!stderr.contains("secret-user"));
+    assert_eq!(fs::read(env_path).unwrap(), before);
+
+    let setup = Command::new(binary())
+        .args(["db", "setup", root.join("main.zyl").to_str().unwrap()])
+        .env(
+            "DATABASE_URL",
+            "mariadb://secret-user:top-secret@127.0.0.1:1/nonexistent",
+        )
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .output()
+        .expect("database setup should return a safe diagnostic");
+    assert!(!setup.status.success());
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&setup.stdout),
+        String::from_utf8_lossy(&setup.stderr)
+    );
+    assert!(!output.contains("top-secret"), "{output}");
+    assert!(!output.contains("secret-user"), "{output}");
+
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -4864,6 +5728,137 @@ fn setup_creates_a_local_env_without_printing_or_overwriting_secrets() {
 }
 
 #[test]
+fn doctor_explicit_environment_file_is_not_shadowed_by_project_dotenv() {
+    let directory = temporary_directory("doctor-explicit-env-file");
+    fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("main.zyl");
+    let project_env = directory.join(".env");
+    let explicit_env = directory.join(".env.e2e");
+    fs::write(&source, "database main { engine: mariadb }\nfn main() {}\n").unwrap();
+    fs::write(
+        &project_env,
+        "ZELYRA_DATABASE_MAIN_URL=not-a-valid-database-url\n",
+    )
+    .unwrap();
+    fs::write(
+        &explicit_env,
+        "ZELYRA_DATABASE_MAIN_URL=mariadb://doctor:secret@127.0.0.1:1/doctor_db\n",
+    )
+    .unwrap();
+
+    let output = Command::new(binary())
+        .args([
+            "doctor",
+            source.to_str().unwrap(),
+            "--env-file",
+            explicit_env.to_str().unwrap(),
+            "--port",
+            &free_test_port(),
+            "--json",
+        ])
+        .env_remove("DATABASE_URL")
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .output()
+        .expect("doctor should honor its explicitly selected environment file");
+    assert!(!output.status.success());
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let database_check = document["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "database")
+        .expect("doctor should report a database check");
+    assert_eq!(database_check["category"], "connectivity");
+    assert_eq!(database_check["status"], "fail");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("secret"));
+
+    let process_override = Command::new(binary())
+        .args([
+            "doctor",
+            source.to_str().unwrap(),
+            "--env-file",
+            explicit_env.to_str().unwrap(),
+            "--port",
+            &free_test_port(),
+            "--json",
+        ])
+        .env("ZELYRA_DATABASE_MAIN_URL", "not-a-valid-database-url")
+        .env_remove("DATABASE_URL")
+        .output()
+        .expect("doctor should retain explicit process-environment precedence");
+    assert!(!process_override.status.success());
+    let document: serde_json::Value = serde_json::from_slice(&process_override.stdout).unwrap();
+    let database_check = document["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "database")
+        .expect("doctor should report the process-environment database check");
+    assert_eq!(database_check["category"], "configuration");
+    assert_eq!(database_check["status"], "fail");
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn database_setup_expands_generated_local_port_placeholder_from_project_dotenv() {
+    let directory = temporary_directory("database-setup-dotenv-port");
+    fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("main.zyl");
+    fs::write(&source, "database main { engine: mariadb }\nfn main() {}\n").unwrap();
+    fs::write(
+        directory.join(".env"),
+        "ZELYRA_DB_HOST_PORT=1\nZELYRA_DATABASE_MAIN_URL=mariadb://zelyra:secret@127.0.0.1:${ZELYRA_DB_HOST_PORT:-3306}/zelyra_app\n",
+    )
+    .unwrap();
+
+    let output = Command::new(binary())
+        .args(["db", "setup", source.to_str().unwrap()])
+        .env_remove("DATABASE_URL")
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .env_remove("ZELYRA_DB_HOST_PORT")
+        .output()
+        .expect("db setup should parse the generated project URL");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+    assert!(stderr.contains("error[e-db-005]"), "{stderr}");
+    assert!(stderr.contains("connection refused"), "{stderr}");
+    assert!(!stderr.contains("invalid tcp port"), "{stderr}");
+    assert!(!stderr.contains("secret"), "{stderr}");
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn project_dotenv_cannot_replace_the_path_used_by_doctor_subprocesses() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (directory, _) = temporary_project_source("dotenv-subprocess-path", "fn main() {}");
+    let directory = directory.canonicalize().unwrap();
+    let tools = directory.join("tools");
+    fs::create_dir(&tools).unwrap();
+    let cargo = tools.join("cargo");
+    fs::write(&cargo, "#!/bin/sh\n: > ran-project-cargo\n").unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        directory.join(".env"),
+        format!("PATH=\"{}\"\n", tools.display()),
+    )
+    .unwrap();
+
+    let output = Command::new(binary())
+        .args(["doctor", "main.zyl", "--json"])
+        .current_dir(&directory)
+        .env_remove("PATH")
+        .env_remove("DATABASE_URL")
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .output()
+        .expect("doctor should use the host's executable search path");
+    assert!(serde_json::from_slice::<serde_json::Value>(&output.stdout).is_ok());
+    assert!(!directory.join("ran-project-cargo").exists());
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn doctor_reports_unreachable_database_without_exposing_credentials() {
     let directory = temporary_directory("doctor-unreachable-database");
     fs::create_dir_all(&directory).unwrap();
@@ -5058,14 +6053,12 @@ fn setup_guides_the_reported_absolute_path_typo_and_minimal_init_flow() {
     assert!(String::from_utf8_lossy(&setup_typo_after_init.stderr).contains("zelyra setup ./"));
 
     let setup_minimal_project = run_from(&project, &["setup"]);
-    assert_eq!(setup_minimal_project.status.code(), Some(1));
-    let setup_error = String::from_utf8_lossy(&setup_minimal_project.stderr);
-    assert!(setup_error.contains("runs without setup"), "{setup_error}");
-    assert!(
-        setup_error.contains("zelyra init <directory> --mariadb"),
-        "{setup_error}"
-    );
-    assert!(!project.join(".env").exists());
+    assert!(setup_minimal_project.status.success());
+    let setup_output = String::from_utf8_lossy(&setup_minimal_project.stdout);
+    assert!(setup_output.contains("kept existing"), "{setup_output}");
+    assert!(setup_output.contains("no credentials were changed or printed"));
+    assert!(project.join(".env").is_file());
+    assert_eq!(fs::read_to_string(project.join(".env")).unwrap(), "");
 
     fs::remove_dir_all(directory).unwrap();
 }

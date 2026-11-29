@@ -2318,7 +2318,10 @@ provided slot replaces that fallback.
 
 A `parallel` block accepts only `await` bindings, waits for every started
 expression before leaving the block, and exposes their checked values in the
-outer scope:
+outer scope. In Zelyra 1.9.1, concurrent branches collect their `print()` lines
+and publish them at the join in source order, including lines written before
+a branch fails. When an executing function declares `Console`, the CLI
+runs its branches in source order so each prompt follows its preceding output.
 
 ```zelyra
 fn load_customer() -> String { return "Anna" }

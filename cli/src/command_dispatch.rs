@@ -1,5 +1,242 @@
 use super::*;
 
+struct InitDatabaseConfig {
+    engine: String,
+    host: String,
+    port: u16,
+    database: String,
+    username: String,
+    password: String,
+    test_and_initialize: bool,
+}
+
+#[cfg(unix)]
+fn prompt_init_password(prompt: &str) -> std::io::Result<String> {
+    use std::{io, mem::MaybeUninit, os::fd::AsRawFd};
+    let terminal = io::stdin();
+    let fd = terminal.as_raw_fd();
+    unsafe {
+        let mut original = MaybeUninit::<libc::termios>::uninit();
+        if libc::tcgetattr(fd, original.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let original = original.assume_init();
+        let mut hidden = original;
+        hidden.c_lflag &= !(libc::ECHO | libc::ECHONL);
+        let mut interrupts = MaybeUninit::<libc::sigset_t>::uninit();
+        libc::sigemptyset(interrupts.as_mut_ptr());
+        libc::sigaddset(interrupts.as_mut_ptr(), libc::SIGINT);
+        let mut previous = MaybeUninit::<libc::sigset_t>::uninit();
+        let status =
+            libc::pthread_sigmask(libc::SIG_BLOCK, interrupts.as_ptr(), previous.as_mut_ptr());
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status));
+        }
+        let result = if libc::tcsetattr(fd, libc::TCSANOW, &hidden) == 0 {
+            let config = rpassword::ConfigBuilder::new()
+                .input_file_path("/dev/fd/0")
+                .output_writer(io::stdout())
+                .build();
+            let result = rpassword::prompt_password_with_config(prompt, config);
+            if libc::tcsetattr(fd, libc::TCSANOW, &original) == 0 {
+                result
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        } else {
+            Err(io::Error::last_os_error())
+        };
+        // rpassword raises SIGINT on Ctrl+C. Restore echo before delivering it.
+        libc::pthread_sigmask(libc::SIG_SETMASK, previous.as_ptr(), std::ptr::null_mut());
+        result
+    }
+}
+
+#[cfg(windows)]
+fn prompt_init_password(prompt: &str) -> std::io::Result<String> {
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
+    };
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    let mut original = 0;
+    if unsafe { GetConsoleMode(handle, &mut original) } == 0
+        || unsafe { SetConsoleMode(handle, original & !ENABLE_ECHO_INPUT) } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let result = rpassword::prompt_password(prompt);
+    if unsafe { SetConsoleMode(handle, original) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    result
+}
+
+#[cfg(not(any(unix, windows)))]
+fn prompt_init_password(prompt: &str) -> std::io::Result<String> {
+    rpassword::prompt_password(prompt)
+}
+
+fn prompt_yes_no(prompt: &str) -> Result<bool, String> {
+    use std::io::{self, Write};
+    print!("{prompt}");
+    io::stdout()
+        .flush()
+        .map_err(|error| format!("cannot display prompt: {error}"))?;
+    let mut answer = String::new();
+    io::stdin()
+        .read_line(&mut answer)
+        .map_err(|error| format!("cannot read answer: {error}"))?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes" | "j" | "ja"
+    ))
+}
+
+fn prompt_database_engine() -> Result<String, String> {
+    loop {
+        match prompt_line(
+            "Database type [mariadb/postgres, default mariadb]: ",
+            "mariadb",
+        ) {
+            Ok(engine) if matches!(engine.as_str(), "mariadb" | "postgres") => return Ok(engine),
+            Ok(_) => eprintln!("Please enter `mariadb` or `postgres`."),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn prompt_line(prompt: &str, default: &str) -> Result<String, String> {
+    use std::io::{self, Write};
+    print!("{prompt}");
+    io::stdout()
+        .flush()
+        .map_err(|error| format!("cannot display prompt: {error}"))?;
+    let mut value = String::new();
+    io::stdin()
+        .read_line(&mut value)
+        .map_err(|error| format!("cannot read answer: {error}"))?;
+    let value = value.trim();
+    Ok(if value.is_empty() {
+        default.to_owned()
+    } else {
+        value.to_owned()
+    })
+}
+
+fn prompt_or_default_database_config(
+    project_path: &str,
+    engine: &str,
+    non_interactive: bool,
+) -> Result<InitDatabaseConfig, String> {
+    let path_name = std::path::Path::new(project_path)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty() && *value != ".")
+        .unwrap_or("zelyra_app");
+    let project_name = path_name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '$') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let fallback_port = if engine == "postgres" { 5432 } else { 3306 };
+    let default_host = env::var("ZELYRA_DB_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
+    let default_port = match env::var("ZELYRA_DB_PORT") {
+        Ok(value) => value
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| "ZELYRA_DB_PORT must be an integer between 1 and 65535".to_owned())?,
+        Err(_) => fallback_port,
+    };
+    let default_database = env::var("ZELYRA_DB_NAME").unwrap_or(project_name);
+    let default_user = env::var("ZELYRA_DB_USER").unwrap_or_else(|_| "zelyra".to_owned());
+    let (host, port, database, username, password) = if non_interactive {
+        (
+            default_host,
+            default_port,
+            default_database,
+            default_user,
+            env::var("ZELYRA_DB_PASSWORD").unwrap_or_default(),
+        )
+    } else {
+        let host = prompt_line(&format!("Database host [{default_host}]: "), &default_host)?;
+        let port_text = prompt_line(
+            &format!("Database port [{default_port}]: "),
+            &default_port.to_string(),
+        )?;
+        let port = port_text
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| "database port must be an integer between 1 and 65535".to_owned())?;
+        let database = prompt_line(
+            &format!("Database name [{default_database}]: "),
+            &default_database,
+        )?;
+        let username = prompt_line(
+            &format!("Database username [{default_user}]: "),
+            &default_user,
+        )?;
+        let password = prompt_init_password("Database password (input hidden): ")
+            .map_err(|error| format!("cannot read database password: {error}"))?;
+        (host, port, database, username, password)
+    };
+    let test_and_initialize = if non_interactive {
+        false
+    } else {
+        prompt_yes_no("Test the connection and initialize the schema now? [y/N] ")?
+    };
+    Ok(InitDatabaseConfig {
+        engine: engine.to_owned(),
+        host,
+        port,
+        database,
+        username,
+        password,
+        test_and_initialize,
+    })
+}
+
+fn initialize_database_after_prompt(project: &std::path::Path) {
+    let executable = match env::current_exe() {
+        Ok(executable) => executable,
+        Err(_) => {
+            eprintln!("database check could not start; project files were created safely");
+            return;
+        }
+    };
+    let inspect = Command::new(&executable)
+        .args(["db", "inspect", "main.zyl"])
+        .current_dir(project)
+        .status();
+    match inspect {
+        Ok(status) if status.success() => {}
+        Ok(_) => {
+            eprintln!("database connection check failed; no schema changes were attempted");
+            return;
+        }
+        Err(_) => {
+            eprintln!(
+                "database connection check could not start; no schema changes were attempted"
+            );
+            return;
+        }
+    }
+    match Command::new(&executable)
+        .args(["db", "setup", "main.zyl"])
+        .current_dir(project)
+        .status()
+    {
+        Ok(status) if status.success() => println!("database schema initialized"),
+        _ => eprintln!("database schema initialization failed; project files remain available; run `zelyra db check main.zyl` for diagnosis"),
+    }
+}
+
 pub(super) fn parse_entry_arguments(
     entry: &str,
     parameters: &[zelyra_ast::Param],
@@ -137,6 +374,10 @@ pub(super) fn run() -> ExitCode {
     let arguments = args.collect::<Vec<_>>();
     if help::print_if_requested(&command, &arguments) {
         return ExitCode::SUCCESS;
+    }
+    if let Err(error) = load_project_environment(&command, &arguments) {
+        eprintln!("error[E-ENV-001]: {error}");
+        return ExitCode::from(1);
     }
     if command == "wasm" {
         return wasm_cli::command(&arguments);
@@ -470,6 +711,8 @@ pub(super) fn run() -> ExitCode {
         let mut path = ".".to_owned();
         let mut path_given = false;
         let mut with_mariadb = false;
+        let mut database_selection: Option<String> = None;
+        let mut non_interactive = false;
         let mut crud_template = false;
         let mut auth_template = false;
         let mut business_template = false;
@@ -483,6 +726,20 @@ pub(super) fn run() -> ExitCode {
         while let Some(argument) = arguments.next() {
             if argument == "--mariadb" && !with_mariadb {
                 with_mariadb = true;
+            } else if argument == "--db" && database_selection.is_none() {
+                let Some(value) = arguments.next() else {
+                    eprintln!("error[E-CLI-001]: --db requires mariadb, postgres, or none");
+                    return ExitCode::from(2);
+                };
+                if !matches!(value.as_str(), "mariadb" | "postgres" | "none") {
+                    eprintln!("error[E-CLI-001]: unsupported database `{value}`; expected mariadb, postgres, or none");
+                    return ExitCode::from(2);
+                }
+                database_selection = Some(value);
+            } else if argument == "--no-db" && database_selection.is_none() {
+                database_selection = Some("none".to_owned());
+            } else if argument == "--non-interactive" {
+                non_interactive = true;
             } else if argument == "--template" {
                 let Some(value) = arguments.next() else {
                     eprintln!("error[E-CLI-001]: --template requires a value");
@@ -566,13 +823,67 @@ pub(super) fn run() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+        if database_selection.is_some() && with_mariadb {
+            eprintln!(
+                "error[E-CLI-001]: choose either --db or the legacy --mariadb scaffold options"
+            );
+            return ExitCode::from(2);
+        }
+        if database_selection.is_none() && !non_interactive && std::io::stdin().is_terminal() {
+            match prompt_yes_no("Configure a database now? [y/N] ") {
+                Ok(true) => match prompt_database_engine() {
+                    Ok(engine) => database_selection = Some(engine),
+                    Err(error) => {
+                        eprintln!("error[E-INIT-008]: {error}");
+                        return ExitCode::from(1);
+                    }
+                },
+                Ok(false) => {}
+                Err(error) => {
+                    eprintln!("error[E-INIT-008]: {error}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        if database_selection.is_none() && non_interactive {
+            database_selection = Some("none".to_owned());
+        }
+        let database_config = match database_selection.as_deref() {
+            Some("mariadb" | "postgres") => {
+                match prompt_or_default_database_config(
+                    &path,
+                    database_selection.as_deref().unwrap(),
+                    non_interactive,
+                ) {
+                    Ok(config) => Some(config),
+                    Err(error) => {
+                        eprintln!("error[E-INIT-008]: {error}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            _ => None,
+        };
+        let preserve_existing = {
+            let directory = std::path::Path::new(&path);
+            ExistingProjectFiles {
+                config: directory.join("zelyra.toml").exists(),
+                main: directory.join("main.zyl").exists(),
+                env: directory.join(".env").exists(),
+                env_example: directory.join(".env.example").exists(),
+            }
+        };
+        if database_config.is_some() && (preserve_existing.config || preserve_existing.main) {
+            eprintln!("error[E-INIT-009]: database setup was not applied because zelyra.toml or main.zyl already exists; existing project files are preserved");
+            return ExitCode::from(1);
+        }
         if (web_port_given || host_port_given || database_host_port_given) && !with_mariadb {
             eprintln!(
                 "error[E-CLI-001]: --web-port, --host-port, and --db-host-port require --mariadb"
             );
             return ExitCode::from(2);
         }
-        return create_project(
+        let result = create_project(
             &path,
             ProjectOptions {
                 allow_current_directory: true,
@@ -589,6 +900,33 @@ pub(super) fn run() -> ExitCode {
                 database_host_port_given,
             },
         );
+        if result != ExitCode::SUCCESS {
+            return result;
+        }
+        if let Some(config) = database_config {
+            let test_and_initialize = config.test_and_initialize;
+            if let Err(error) = configure_initialized_database(
+                std::path::Path::new(&path),
+                &InitializedDatabaseConfig {
+                    engine: &config.engine,
+                    host: &config.host,
+                    port: config.port,
+                    database_name: &config.database,
+                    username: &config.username,
+                    password: &config.password,
+                    existing_files: preserve_existing,
+                },
+            ) {
+                eprintln!("error[E-INIT-010]: {error}");
+                return ExitCode::from(1);
+            }
+            println!("configured {} database in protected .env", config.engine);
+            println!("next: cd {} && zelyra db setup main.zyl", path);
+            if test_and_initialize {
+                initialize_database_after_prompt(std::path::Path::new(&path));
+            }
+        }
+        return result;
     }
     if command == "serve" {
         return serve_command(args);
@@ -881,15 +1219,16 @@ pub(super) fn run() -> ExitCode {
                 }
             };
             let function_name = entry_function.as_deref().unwrap_or("main");
-            let (output, error, return_value) = match run_backend {
+            let (_output, error, return_value) = match run_backend {
                 "ast" => {
-                    let outcome = execute_function_captured_with_capabilities_and_policies(
+                    let outcome = execute_function_streaming_captured_with_host_services_and_capabilities_and_policies(
                         &program,
                         function_name,
                         entry_arguments.clone(),
                         database_url.as_deref(),
                         grants.as_ref(),
                         runtime_policy.as_ref(),
+                        Arc::new(SystemHostServices),
                     );
                     (outcome.output, outcome.error, outcome.value)
                 }
@@ -923,7 +1262,7 @@ pub(super) fn run() -> ExitCode {
                     };
                     let execution = match database_url.as_deref() {
                         Some(database_url) => {
-                            zelyra_mir::execution::execute_function_captured_with_database_and_host_services_and_policy(
+                            zelyra_mir::execution::execute_function_streaming_captured_with_database_and_host_services_and_policy(
                                 &mir,
                                 function_name,
                                 entry_arguments.clone(),
@@ -936,7 +1275,7 @@ pub(super) fn run() -> ExitCode {
                                 },
                             )
                         }
-                        None => zelyra_mir::execution::execute_function_captured_with_host_services_and_policy(
+                        None => zelyra_mir::execution::execute_function_streaming_captured_with_host_services_and_policy(
                             &mir,
                             function_name,
                             entry_arguments.clone(),
@@ -979,7 +1318,7 @@ pub(super) fn run() -> ExitCode {
                     };
                     let host = Arc::new(SystemHostServices);
                     let execution = match database_url.as_deref() {
-                        Some(database_url) => zelyra_mir::bytecode::execute_with_database_and_host_services_and_policy_captured(
+                        Some(database_url) => zelyra_mir::bytecode::execute_with_database_and_host_services_and_policy_streaming_captured(
                             &bytecode,
                             entry_arguments.clone(),
                             limits,
@@ -991,7 +1330,7 @@ pub(super) fn run() -> ExitCode {
                             },
                             host,
                         ),
-                        None => zelyra_mir::bytecode::execute_with_host_services_and_policy_captured(
+                        None => zelyra_mir::bytecode::execute_with_host_services_and_policy_streaming_captured(
                             &bytecode,
                             entry_arguments.clone(),
                             limits,
@@ -1004,9 +1343,6 @@ pub(super) fn run() -> ExitCode {
                 }
                 _ => unreachable!("run backend is validated while parsing options"),
             };
-            for line in output {
-                println!("{line}");
-            }
             if let Some(error) = error {
                 diagnostic_with_span(&path, "E-RUNTIME-001", &error.message, error.span);
                 Err(())

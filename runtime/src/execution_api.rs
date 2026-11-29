@@ -244,6 +244,7 @@ pub fn execute_api_function_with_capabilities_and_policies(
         policy,
         RuntimeServices {
             host_services: Arc::new(SystemHostServices),
+            stream_console_output: false,
             sql_tenant: SqlTenantContext::ApiSession(verified_tenant_id),
             database_transaction: None,
             transactional_query: None,
@@ -270,6 +271,7 @@ pub fn execute_function_with_host_services_and_capabilities_and_policies(
         policy,
         RuntimeServices {
             host_services,
+            stream_console_output: false,
             sql_tenant: SqlTenantContext::Caller,
             database_transaction: None,
             transactional_query: None,
@@ -333,6 +335,61 @@ pub fn execute_function_captured_with_host_services_and_capabilities_and_policie
     policy: Option<&RuntimePolicy>,
     host_services: Arc<dyn HostServices>,
 ) -> FunctionExecutionOutcome {
+    execute_function_captured_with_host_services_and_capabilities_and_policies_output_mode(
+        program,
+        name,
+        args,
+        database_url,
+        grants,
+        policy,
+        RuntimeServices {
+            host_services,
+            stream_console_output: false,
+            sql_tenant: SqlTenantContext::Caller,
+            database_transaction: None,
+            transactional_query: None,
+        },
+    )
+}
+
+/// Execute a named function with immediate host output while preserving the
+/// normal runtime policies and capability checks. Output is not also retained
+/// in the captured result.
+pub fn execute_function_streaming_captured_with_host_services_and_capabilities_and_policies(
+    program: &Program,
+    name: &str,
+    args: Vec<Value>,
+    database_url: Option<&str>,
+    grants: Option<&HashSet<String>>,
+    policy: Option<&RuntimePolicy>,
+    host_services: Arc<dyn HostServices>,
+) -> FunctionExecutionOutcome {
+    execute_function_captured_with_host_services_and_capabilities_and_policies_output_mode(
+        program,
+        name,
+        args,
+        database_url,
+        grants,
+        policy,
+        RuntimeServices {
+            host_services,
+            stream_console_output: true,
+            sql_tenant: SqlTenantContext::Caller,
+            database_transaction: None,
+            transactional_query: None,
+        },
+    )
+}
+
+fn execute_function_captured_with_host_services_and_capabilities_and_policies_output_mode(
+    program: &Program,
+    name: &str,
+    args: Vec<Value>,
+    database_url: Option<&str>,
+    grants: Option<&HashSet<String>>,
+    policy: Option<&RuntimePolicy>,
+    services: RuntimeServices<'_>,
+) -> FunctionExecutionOutcome {
     let depth = effective_function_call_depth(policy.and_then(|policy| policy.max_stack_depth));
     match run_on_runtime_stack(runtime_stack_size_for_depth(depth), || {
         Ok(execute_function_on_runtime_stack(
@@ -342,12 +399,7 @@ pub fn execute_function_captured_with_host_services_and_capabilities_and_policie
             database_url,
             grants,
             policy,
-            RuntimeServices {
-                host_services,
-                sql_tenant: SqlTenantContext::Caller,
-                database_transaction: None,
-                transactional_query: None,
-            },
+            services,
         ))
     }) {
         Ok((Ok(value), output)) => FunctionExecutionOutcome {
@@ -395,6 +447,7 @@ pub fn execute_function_captured_with_transactional_query<'services>(
             policy,
             RuntimeServices {
                 host_services: Arc::new(SystemHostServices),
+                stream_console_output: false,
                 sql_tenant: SqlTenantContext::Caller,
                 database_transaction: None,
                 transactional_query: Some(query),
@@ -446,6 +499,7 @@ pub fn execute_guarded_function_captured_with_transactional_query<'services>(
             policy.cloned(),
             RuntimeServices {
                 host_services: Arc::new(SystemHostServices),
+                stream_console_output: false,
                 sql_tenant: SqlTenantContext::Caller,
                 database_transaction: None,
                 transactional_query: None,
@@ -520,6 +574,7 @@ pub fn execute_function_captured_with_mariadb_transaction(
             policy,
             RuntimeServices {
                 host_services: Arc::new(SystemHostServices),
+                stream_console_output: false,
                 sql_tenant: SqlTenantContext::Caller,
                 database_transaction: Some(transaction),
                 transactional_query: None,
@@ -694,6 +749,7 @@ fn execute_internal_on_runtime_stack(
         policy,
         RuntimeServices {
             host_services,
+            stream_console_output: false,
             sql_tenant: SqlTenantContext::Caller,
             database_transaction: None,
             transactional_query: None,

@@ -3,10 +3,10 @@
 The Zelyra runtime can obtain selected operating-system services through an
 injected interface. This is a versioned Rust API for embedding code, not a
 stable native ABI or plugin contract. `HOST_SERVICES_API_VERSION` is currently
-`8`; version 2 added injectable process execution, version 3 filesystem
+`9`; version 2 added injectable process execution, version 3 filesystem
 services, version 4 database services, version 5 console input, version 6 HTTP
-transport, version 7 mail delivery, and version 8 bounded process stdin and
-structured output.
+transport, version 7 mail delivery, version 8 bounded process stdin and
+structured output, and version 9 immediate console output for streaming runs.
 
 ## Supported services
 
@@ -39,7 +39,7 @@ structured output.
   batch with SQL; MIR itself does not send mail.
 
 
-`HostServices` currently exposes nine service groups:
+`HostServices` currently exposes ten service groups:
 
 - `unix_time_millis()` for `now()`; values outside Zelyra's timestamp range
   are rejected.
@@ -50,6 +50,11 @@ structured output.
   check runs before the host call. The system implementation serializes access
   to stdin and writes the prompt to stdout. Hosts without console input reject
   the call explicitly.
+- `write_console_output(line)` for the immediate CLI path used by `print(...)`.
+  The system implementation writes one line to stdout and fully flushes it
+  before returning. `read_console_line` uses the same I/O lock, serializing
+  output and prompts. Existing capture APIs do not call this service and keep
+  output collection separate for tests and embeddings.
 - `http_request(method, url, headers, body, timeout_ms, max_response_bytes)`
   for `http_get`, `http_request`, `http_json`, and `http_result`. The runtime
   checks the capability, URL scheme, host allowlist, and headers before the

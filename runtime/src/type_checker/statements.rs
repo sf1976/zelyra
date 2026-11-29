@@ -313,7 +313,12 @@ impl Checker<'_> {
                     self.check_block(&arm.body, scopes, expected);
                     scopes.pop();
                 }
-                self.check_exhaustiveness(&value_type, &covered, *span);
+                let unconditional_patterns = arms
+                    .iter()
+                    .filter(|arm| arm.guard.is_none())
+                    .map(|arm| &arm.pattern)
+                    .collect::<Vec<_>>();
+                self.check_exhaustiveness(&value_type, &covered, &unconditional_patterns, *span);
             }
             Stmt::Transaction { body, .. } => {
                 self.transaction_depth += 1;

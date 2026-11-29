@@ -2,6 +2,197 @@
 
 use super::*;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MatchConstructor {
+    OptionNone,
+    OptionSome,
+    ResultOk,
+    ResultErr,
+    Bool(bool),
+    Enum { name: String, variant: String },
+}
+
+#[derive(Clone, Copy)]
+enum PatternColumn<'a> {
+    Any,
+    Pattern(&'a Pattern),
+}
+
+fn pattern_column(pattern: &Pattern) -> PatternColumn<'_> {
+    if matches!(
+        pattern.kind,
+        PatternKind::Wildcard | PatternKind::Variable(_)
+    ) {
+        PatternColumn::Any
+    } else {
+        PatternColumn::Pattern(pattern)
+    }
+}
+
+fn finite_match_constructors(
+    program: &Program,
+    ty: &Type,
+) -> Option<Vec<(MatchConstructor, Vec<Type>)>> {
+    match ty {
+        Type::Option(inner) => Some(vec![
+            (MatchConstructor::OptionNone, Vec::new()),
+            (MatchConstructor::OptionSome, vec![(**inner).clone()]),
+        ]),
+        Type::Result(ok, error) => Some(vec![
+            (MatchConstructor::ResultOk, vec![(**ok).clone()]),
+            (MatchConstructor::ResultErr, vec![(**error).clone()]),
+        ]),
+        Type::Bool => Some(vec![
+            (MatchConstructor::Bool(false), Vec::new()),
+            (MatchConstructor::Bool(true), Vec::new()),
+        ]),
+        Type::Named(name) | Type::Applied { name, .. } => {
+            let type_args = match ty {
+                Type::Applied { args, .. } => args.as_slice(),
+                _ => &[],
+            };
+            let definition = program
+                .enums
+                .iter()
+                .find(|definition| definition.name == *name)?;
+            Some(
+                definition
+                    .variants
+                    .iter()
+                    .map(|variant| {
+                        (
+                            MatchConstructor::Enum {
+                                name: name.clone(),
+                                variant: variant.clone(),
+                            },
+                            instantiated_enum_payload_types(definition, type_args, variant)
+                                .unwrap_or_default(),
+                        )
+                    })
+                    .collect(),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn pattern_constructor_arguments<'a>(
+    pattern: &'a Pattern,
+    expected: &MatchConstructor,
+) -> Option<Vec<&'a Pattern>> {
+    match (&pattern.kind, expected) {
+        (PatternKind::Constructor { name, inner: None }, MatchConstructor::OptionNone)
+            if name == "None" =>
+        {
+            Some(Vec::new())
+        }
+        (
+            PatternKind::Constructor {
+                name,
+                inner: Some(inner),
+            },
+            MatchConstructor::OptionSome,
+        ) if name == "Some" => Some(vec![inner]),
+        (
+            PatternKind::Constructor {
+                name,
+                inner: Some(inner),
+            },
+            MatchConstructor::ResultOk,
+        ) if name == "Ok" => Some(vec![inner]),
+        (
+            PatternKind::Constructor {
+                name,
+                inner: Some(inner),
+            },
+            MatchConstructor::ResultErr,
+        ) if name == "Err" => Some(vec![inner]),
+        (PatternKind::Bool(value), MatchConstructor::Bool(expected)) if value == expected => {
+            Some(Vec::new())
+        }
+        (
+            PatternKind::EnumVariant { enum_name, variant },
+            MatchConstructor::Enum {
+                name: expected_name,
+                variant: expected_variant,
+            },
+        ) if enum_name == expected_name && variant == expected_variant => Some(Vec::new()),
+        (
+            PatternKind::EnumVariantPayload {
+                enum_name,
+                variant,
+                payloads,
+            },
+            MatchConstructor::Enum {
+                name: expected_name,
+                variant: expected_variant,
+            },
+        ) if enum_name == expected_name && variant == expected_variant => {
+            Some(payloads.iter().collect())
+        }
+        _ => None,
+    }
+}
+
+fn pattern_matrix_is_exhaustive(
+    program: &Program,
+    types: &[Type],
+    rows: Vec<Vec<PatternColumn<'_>>>,
+) -> bool {
+    if types.is_empty() {
+        return !rows.is_empty();
+    }
+    if rows.iter().any(|row| {
+        row.iter()
+            .all(|column| matches!(column, PatternColumn::Any))
+    }) {
+        return true;
+    }
+
+    let rest_types = &types[1..];
+    let constructors = finite_match_constructors(program, &types[0]);
+    let Some(constructors) = constructors else {
+        let wildcard_rows = rows
+            .into_iter()
+            .filter_map(|row| match row.split_first() {
+                Some((PatternColumn::Any, tail)) => Some(tail.to_vec()),
+                _ => None,
+            })
+            .collect();
+        return pattern_matrix_is_exhaustive(program, rest_types, wildcard_rows);
+    };
+
+    constructors
+        .into_iter()
+        .all(|(constructor, argument_types)| {
+            let mut specialized_types = argument_types;
+            specialized_types.extend_from_slice(rest_types);
+            let specialized_rows = rows
+                .iter()
+                .filter_map(|row| {
+                    let (head, tail) = row.split_first()?;
+                    let mut arguments = match head {
+                        PatternColumn::Any => {
+                            vec![PatternColumn::Any; specialized_types.len() - rest_types.len()]
+                        }
+                        PatternColumn::Pattern(pattern) => {
+                            pattern_constructor_arguments(pattern, &constructor)
+                                .filter(|arguments| {
+                                    arguments.len() == specialized_types.len() - rest_types.len()
+                                })?
+                                .into_iter()
+                                .map(pattern_column)
+                                .collect()
+                        }
+                    };
+                    arguments.extend_from_slice(tail);
+                    Some(arguments)
+                })
+                .collect();
+            pattern_matrix_is_exhaustive(program, &specialized_types, specialized_rows)
+        })
+}
+
 impl Checker<'_> {
     pub(super) fn check_pattern(
         &mut self,
@@ -262,8 +453,16 @@ impl Checker<'_> {
         &mut self,
         ty: &Type,
         covered: &std::collections::HashSet<String>,
+        patterns: &[&Pattern],
         span: Span,
     ) {
+        let rows = patterns
+            .iter()
+            .map(|pattern| vec![pattern_column(pattern)])
+            .collect();
+        if pattern_matrix_is_exhaustive(self._program, std::slice::from_ref(ty), rows) {
+            return;
+        }
         if covered.contains("_") {
             return;
         }

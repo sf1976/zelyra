@@ -109,6 +109,32 @@ class ReleaseReadinessTests(unittest.TestCase):
                         for failure in unfinished_gates(root, "1.9.0"))
                 )
 
+    def test_191_requires_each_named_gate_in_plans_and_release_notes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            plans = RELEASE_PLAN_CHECKLISTS["1.9.1"]
+            gates = sorted(REQUIRED_RELEASE_GATE_IDS["1.9.1"])
+            items = "".join(f"- [x] `{gate}` Verified evidence\n" for gate in gates)
+            for relative_path, heading in plans:
+                path = root / relative_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"{heading}\n\n{items}", encoding="utf-8")
+
+            self.assertEqual(unfinished_gates(root, "1.9.1"), [])
+            english_release_notes, heading = plans[2]
+            document = root / english_release_notes
+            document.write_text(
+                f"{heading}\n\n{items.replace('- [x] `db-check`', '- [ ] `db-check')}",
+                encoding="utf-8",
+            )
+            self.assertTrue(
+                any(
+                    "release gate is incomplete" in failure
+                    and english_release_notes in failure
+                    for failure in unfinished_gates(root, "1.9.1")
+                )
+            )
+
     def test_190_review_waivers_require_bilingual_owner_decision_records(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -267,6 +293,7 @@ class ReleaseReadinessTests(unittest.TestCase):
                 "1.7.0",
                 "1.8.0",
                 "1.9.0",
+                "1.9.1",
             }:
                 self.assertEqual(
                     failures,
