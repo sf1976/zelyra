@@ -1,5 +1,13 @@
 ## Unreleased
 
+## 1.9.2 — Built-in Name Resolution
+
+- Fix user-declared functions and local function values that share names with
+  built-ins across AST, MIR, and Bytecode; preserve ordinary built-in calls and
+  declaration-specific type errors. / Benutzerfunktionen und lokale
+  Function-Values mit Built-in-Namen über AST, MIR und Bytecode korrekt
+  auflösen; normale Built-in-Aufrufe und deklarationsbezogene Typfehler erhalten.
+
 ## 1.9.1 — Interactive Console Output & Project Initialization
 
 - Fix interactive `print()` output so AST, MIR, and Bytecode applications show

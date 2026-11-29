@@ -236,6 +236,12 @@ RELEASE_PLAN_CHECKLISTS = {
         ("docs/release-notes/1.9.1.en.md", "## Release gates"),
         ("docs/release-notes/1.9.1.de.md", "## Release-Gates"),
     ),
+    "1.9.2": (
+        ("docs/release-plans/1.9.2.en.md", "## Binding release gates"),
+        ("docs/release-plans/1.9.2.de.md", "## Verbindliche Release-Gates"),
+        ("docs/release-notes/1.9.2.en.md", "## Release gates"),
+        ("docs/release-notes/1.9.2.de.md", "## Release-Gates"),
+    ),
 }
 
 
@@ -257,6 +263,11 @@ REQUIRED_RELEASE_GATE_IDS = {
         "benchmarks", "documentation", "compatibility", "console-order",
         "init-files", "dotenv", "db-check", "db-setup", "credential-handling",
         "test-isolation", "release-scope",
+    }),
+    "1.9.2": frozenset({
+        "ci", "security", "non-regression", "database-parity", "artifacts",
+        "benchmarks", "documentation", "compatibility", "builtin-shadowing",
+        "release-scope",
     }),
 }
 

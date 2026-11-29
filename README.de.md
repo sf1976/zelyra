@@ -11,7 +11,7 @@ Business-, Datenbank- und Webanwendungen. Schemaabhängiges SQL, Formulare,
 CRUD, Views und Geschäftslogik greifen ineinander; gewöhnlicher Programmcode
 und natives SQL bleiben jederzeit möglich.
 
-> **Zelyra 1.9.1 · Sprachkompatibilitätslinie: 0.1** · [GitHub-Release](https://github.com/sf1976/zelyra/releases/tag/v1.9.1)
+> **Zelyra 1.9.2 · Sprachkompatibilitätslinie: 0.1** · [GitHub-Release](https://github.com/sf1976/zelyra/releases/tag/v1.9.2)
 >
 > Die Compilerprüfung und der Verifier decken klar abgegrenzte Bereiche ab. Sie beweisen nicht die Korrektheit beliebiger Anwendungen oder rechtliche Konformität (`ASSUMED`). Prüfe vor dem Einsatz die unterstützten Abläufe und Grenzen in der jeweiligen Dokumentation.
 
@@ -20,10 +20,11 @@ semantische Sicherheitsvergleiche, signierte Deployments und Entscheidungsprotok
 ohne Eingabe- oder Rückgabewerte. AST bleibt Standard. Bytecode und reine
 Ganzzahl-WebAssembly-Erweiterungen sind opt-in. [Release-Notizen und Beispiele zu 1.8.0](docs/release-notes/1.8.0.de.md).
 
-Zelyra 1.9.1 korrigiert die interaktive Konsolenausgabe und ergänzt die
-Projektinitialisierung mit nativer `.env`-Unterstützung und
-schreibgeschützter Datenbankdiagnose. Tests, Grenzen und Messwerte stehen in
-den [Release-Notizen 1.9.1](docs/release-notes/1.9.1.de.md).
+Zelyra 1.9.2 korrigiert Aufrufe von Benutzerfunktionen und Function-Values,
+deren Namen mit Built-ins übereinstimmen. Siehe die
+[Release-Notizen 1.9.2](docs/release-notes/1.9.2.de.md). Die Änderungen an
+Konsole und Projektinitialisierung stehen in den
+[Release-Notizen 1.9.1](docs/release-notes/1.9.1.de.md).
 
 Das Release 1.7.0 ergänzt statische Informationsflusskontrolle (`@pii`, `@secret`,
 `@redact`, `redact(...)` mit `E-PRIVACY-001`), den compiler-abgeleiteten
