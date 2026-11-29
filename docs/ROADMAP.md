@@ -138,7 +138,10 @@ preserved in full and extended in `2.0.0`:
   destructive database changes require an explicit action.
 - Native `.env` loading for `run`, `db setup`, `test`, `check`, and `build` when
   required; precedence is process environment → project `.env` → documented
-  defaults. Project-root discovery works from nested directories. Comments,
+  defaults. An explicit `doctor --env-file` must not be shadowed by the
+  automatically discovered project `.env`; explicit process variables still
+  take precedence. Preserve positive and negative regression coverage for
+  both precedence paths. Project-root discovery works from nested directories. Comments,
   blank lines, quoting, and special characters parse correctly. Passwords
   never appear in logs, diagnostics, or binaries.
 - Non-interactive `init --db ... --non-interactive` and `--no-db` preserve

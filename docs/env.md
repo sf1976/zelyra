@@ -42,6 +42,10 @@ Kommentare, `export KEY=...`, einfache und doppelte Anführungszeichen,
 Escape-Sequenzen in doppelten Anführungszeichen sowie Inline-Kommentare.
 Explizite Prozessvariablen bleiben vorrangig; danach gilt `.env`, danach der
 dokumentierte Standardwert. Werte werden nicht in Binärdateien eingebettet.
+`zelyra doctor` verwendet ohne `--env-file` die `.env` neben der Quelldatei.
+Wird `--env-file <datei>` ausdrücklich angegeben, liest `doctor` diese Datei
+direkt; eine automatisch geladene Projekt-`.env` darf sie nicht überlagern.
+Explizite Prozessvariablen haben weiterhin Vorrang.
 
 `zelyra test` verwendet für datenbankgestützte Tests ausschließlich
 `ZELYRA_TEST_DATABASE_URL`. Es fällt nie auf `DATABASE_URL` oder die normale

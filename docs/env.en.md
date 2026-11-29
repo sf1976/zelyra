@@ -39,6 +39,10 @@ from a subdirectory. Blank lines, comments, `export KEY=...`, single and double
 quotes, escape sequences in double quotes, and inline comments are supported.
 Explicit process environment variables keep precedence, followed by `.env`,
 then documented defaults. Values are not embedded in binaries.
+Without `--env-file`, `zelyra doctor` uses the `.env` beside its source file.
+When `--env-file <path>` is explicit, `doctor` reads that file directly; an
+automatically loaded project `.env` must not shadow it. Explicit process
+environment variables still take precedence.
 
 Database-backed `zelyra test` runs use only `ZELYRA_TEST_DATABASE_URL`. They
 never fall back to `DATABASE_URL` or the regular named application connection.

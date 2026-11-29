@@ -13,6 +13,10 @@
   Konfiguration, projektweites `.env`-Laden und schreibgeschütztes
   `zelyra db check` ergänzen; Zugangsdaten aus Diagnosen und PostgreSQL-
   Prozessargumenten heraushalten.
+- Honor `zelyra doctor --env-file` when a project also has `.env`; keep explicit
+  process variables at higher precedence and cover the behavior in CLI tests. /
+  `zelyra doctor --env-file` bei zusätzlicher Projekt-`.env` beachten;
+  Prozessvariablen behalten Vorrang und CLI-Tests sichern das Verhalten.
 - Parse bare `None` as the `Option` constructor and exhaustively check nested
   finite payload patterns, so missing `None` cases are rejected instead of
   being treated as bindings. / Das einzelne Muster `None` als `Option`-

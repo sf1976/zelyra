@@ -5659,6 +5659,78 @@ fn setup_creates_a_local_env_without_printing_or_overwriting_secrets() {
 }
 
 #[test]
+fn doctor_explicit_environment_file_is_not_shadowed_by_project_dotenv() {
+    let directory = temporary_directory("doctor-explicit-env-file");
+    fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("main.zyl");
+    let project_env = directory.join(".env");
+    let explicit_env = directory.join(".env.e2e");
+    fs::write(&source, "database main { engine: mariadb }\nfn main() {}\n").unwrap();
+    fs::write(
+        &project_env,
+        "ZELYRA_DATABASE_MAIN_URL=not-a-valid-database-url\n",
+    )
+    .unwrap();
+    fs::write(
+        &explicit_env,
+        "ZELYRA_DATABASE_MAIN_URL=mariadb://doctor:secret@127.0.0.1:1/doctor_db\n",
+    )
+    .unwrap();
+
+    let output = Command::new(binary())
+        .args([
+            "doctor",
+            source.to_str().unwrap(),
+            "--env-file",
+            explicit_env.to_str().unwrap(),
+            "--port",
+            &free_test_port(),
+            "--json",
+        ])
+        .env_remove("DATABASE_URL")
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .output()
+        .expect("doctor should honor its explicitly selected environment file");
+    assert!(!output.status.success());
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let database_check = document["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "database")
+        .expect("doctor should report a database check");
+    assert_eq!(database_check["category"], "connectivity");
+    assert_eq!(database_check["status"], "fail");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("secret"));
+
+    let process_override = Command::new(binary())
+        .args([
+            "doctor",
+            source.to_str().unwrap(),
+            "--env-file",
+            explicit_env.to_str().unwrap(),
+            "--port",
+            &free_test_port(),
+            "--json",
+        ])
+        .env("ZELYRA_DATABASE_MAIN_URL", "not-a-valid-database-url")
+        .env_remove("DATABASE_URL")
+        .output()
+        .expect("doctor should retain explicit process-environment precedence");
+    assert!(!process_override.status.success());
+    let document: serde_json::Value = serde_json::from_slice(&process_override.stdout).unwrap();
+    let database_check = document["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "database")
+        .expect("doctor should report the process-environment database check");
+    assert_eq!(database_check["category"], "configuration");
+    assert_eq!(database_check["status"], "fail");
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn doctor_reports_unreachable_database_without_exposing_credentials() {
     let directory = temporary_directory("doctor-unreachable-database");
     fs::create_dir_all(&directory).unwrap();

@@ -146,7 +146,11 @@ müssen in `2.0.0` vollständig erhalten bleiben und erweitert werden:
   angelegt. Destruktive Datenbankänderungen benötigen eine ausdrückliche Aktion.
 - Native `.env`-Unterstützung in `run`, `db setup`, `test`, `check` und bei
   Bedarf `build`; Vorrang Prozessumgebung → Projekt-`.env` → dokumentierte
-  Defaults. Projektstamm-Erkennung funktioniert aus Unterverzeichnissen;
+  Defaults. Ein ausdrücklich angegebenes `doctor --env-file` darf nicht durch
+  die automatisch erkannte Projekt-`.env` überlagert werden; explizite
+  Prozessvariablen behalten Vorrang. Positive und negative Regressionstests
+  sichern beide Vorrangpfade. Projektstamm-Erkennung funktioniert aus
+  Unterverzeichnissen;
   Kommentare, Leerzeilen, Anführungszeichen und Sonderzeichen werden korrekt
   gelesen. Passwörter erscheinen weder in Logs noch Diagnosen noch Binärdateien.
 - Nichtinteraktives `init --db ... --non-interactive` und `--no-db` erhalten

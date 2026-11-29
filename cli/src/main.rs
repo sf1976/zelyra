@@ -5668,6 +5668,13 @@ fn load_project_environment(command: &str, arguments: &[String]) -> Result<(), S
     ) {
         return Ok(());
     }
+    if command == "doctor"
+        && arguments
+            .iter()
+            .any(|argument| argument == "--env-file" || argument.starts_with("--env-file="))
+    {
+        return Ok(());
+    }
     let current =
         env::current_dir().map_err(|error| format!("cannot locate project directory: {error}"))?;
     let requested = arguments
