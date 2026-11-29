@@ -11,8 +11,9 @@ use zelyra_ast::temporal::{
 use zelyra_ast::*;
 
 pub use host::{
-    DatabaseTransactionOperation, DatabaseTransactionQueryFn, HostFileMetadata, HostHttpResponse,
-    HostProcessResult, HostServices, SystemHostServices, HOST_SERVICES_API_VERSION,
+    set_host_project_environment, DatabaseTransactionOperation, DatabaseTransactionQueryFn,
+    HostFileMetadata, HostHttpResponse, HostProcessResult, HostServices, SystemHostServices,
+    HOST_SERVICES_API_VERSION,
 };
 
 const BASE64_CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -306,6 +307,21 @@ pub use privacy::{
 pub use pure_builtins::{execute_pure_builtin, is_pure_builtin};
 pub use repl::{ReplError, ReplEvaluation, ReplExecutionContext, ReplSession};
 pub use step_budget::{StepBudget, StepBudgetError};
+
+/// Keep interactive workers in source order while giving every worker its
+/// configured stack. Ordinary workers are all started before they are joined.
+#[doc(hidden)]
+pub fn parallel_worker_result<'scope, T: 'scope>(
+    worker: std::io::Result<std::thread::ScopedJoinHandle<'scope, T>>,
+    interactive: bool,
+) -> impl FnOnce() -> std::io::Result<std::thread::Result<T>> + 'scope {
+    let worker = if interactive {
+        worker.map(|worker| Ok(worker.join()))
+    } else {
+        worker.map(Err)
+    };
+    move || worker.map(|worker| worker.unwrap_or_else(|worker| worker.join()))
+}
 
 /// Render a declared view with supplied record data without executing project code.
 /// The same template and PDF pipeline is used by the `render_pdf` builtin.

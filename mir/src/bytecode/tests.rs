@@ -7798,10 +7798,10 @@ fn main() -> Int {
 }
 
 #[test]
-fn bytecode_parallel_discards_branch_output_when_a_branch_fails() {
+fn bytecode_parallel_preserves_branch_output_when_a_branch_fails() {
     let source = r#"
 fn succeeds() -> Int { print("branch output"); return 1 }
-fn fails() -> Int { return 1 / 0 }
+fn fails() -> Int { print("before error"); return 1 / 0 }
 fn main() {
     parallel {
         first = await succeeds()
@@ -7829,7 +7829,8 @@ fn main() {
         Arc::new(SystemHostServices),
     );
     assert_eq!(actual.output, expected.output);
-    assert_eq!(actual.output, Vec::<String>::new());
+    assert_eq!(actual.output, ["branch output", "before error"]);
+    assert!(actual.error.is_some());
     assert_eq!(
         actual.error.as_ref().map(|error| &error.message),
         expected.error.as_ref().map(|error| &error.message)

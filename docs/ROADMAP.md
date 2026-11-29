@@ -126,6 +126,9 @@ These requirements add to every other `2.0.0` exit criterion; they do not
 replace or defer existing goals. The workflows introduced by `1.9.1` must be
 preserved in full and extended in `2.0.0`:
 
+- Preserve the console regressions from 1.9.1. Concurrent branches publish
+  their output in source order even on a runtime error. Interactive branches
+  preserve prompt order and terminal echo is disabled before password prompts.
 - `zelyra init` creates `main.zyl`, `.env`, `.env.example`, `.gitignore`, and
   `README.md`; it never overwrites existing files without explicit consent.
   `.env` is ignored and created with mode `0600` on Linux/macOS;
@@ -142,7 +145,9 @@ preserved in full and extended in `2.0.0`:
   automatically discovered project `.env`; explicit process variables still
   take precedence. Preserve positive and negative regression coverage for
   both precedence paths. Project-root discovery works from nested directories. Comments,
-  blank lines, quoting, and special characters parse correctly. Passwords
+  blank lines, quoting, and special characters parse correctly. Resolve only
+  Zelyra's documented `${ZELYRA_DB_HOST_PORT}` database-URL template for direct
+  CLI use without evaluating arbitrary shell expressions. Passwords
   never appear in logs, diagnostics, or binaries.
 - Non-interactive `init --db ... --non-interactive` and `--no-db` preserve
   automation. Passwords never need to be CLI arguments. `zelyra test` uses

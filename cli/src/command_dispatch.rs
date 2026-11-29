@@ -10,6 +10,68 @@ struct InitDatabaseConfig {
     test_and_initialize: bool,
 }
 
+#[cfg(unix)]
+fn prompt_init_password(prompt: &str) -> std::io::Result<String> {
+    use std::{io, mem::MaybeUninit, os::fd::AsRawFd};
+    let terminal = fs::File::open("/dev/tty")?;
+    let fd = terminal.as_raw_fd();
+    unsafe {
+        let mut original = MaybeUninit::<libc::termios>::uninit();
+        if libc::tcgetattr(fd, original.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let original = original.assume_init();
+        let mut hidden = original;
+        hidden.c_lflag &= !(libc::ECHO | libc::ECHONL);
+        let mut interrupts = MaybeUninit::<libc::sigset_t>::uninit();
+        libc::sigemptyset(interrupts.as_mut_ptr());
+        libc::sigaddset(interrupts.as_mut_ptr(), libc::SIGINT);
+        let mut previous = MaybeUninit::<libc::sigset_t>::uninit();
+        let status =
+            libc::pthread_sigmask(libc::SIG_BLOCK, interrupts.as_ptr(), previous.as_mut_ptr());
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status));
+        }
+        let result = if libc::tcsetattr(fd, libc::TCSANOW, &hidden) == 0 {
+            let result = rpassword::prompt_password(prompt);
+            if libc::tcsetattr(fd, libc::TCSANOW, &original) == 0 {
+                result
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        } else {
+            Err(io::Error::last_os_error())
+        };
+        // rpassword raises SIGINT on Ctrl+C. Restore echo before delivering it.
+        libc::pthread_sigmask(libc::SIG_SETMASK, previous.as_ptr(), std::ptr::null_mut());
+        result
+    }
+}
+
+#[cfg(windows)]
+fn prompt_init_password(prompt: &str) -> std::io::Result<String> {
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
+    };
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    let mut original = 0;
+    if unsafe { GetConsoleMode(handle, &mut original) } == 0
+        || unsafe { SetConsoleMode(handle, original & !ENABLE_ECHO_INPUT) } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let result = rpassword::prompt_password(prompt);
+    if unsafe { SetConsoleMode(handle, original) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    result
+}
+
+#[cfg(not(any(unix, windows)))]
+fn prompt_init_password(prompt: &str) -> std::io::Result<String> {
+    rpassword::prompt_password(prompt)
+}
+
 fn prompt_yes_no(prompt: &str) -> Result<bool, String> {
     use std::io::{self, Write};
     print!("{prompt}");
@@ -116,7 +178,7 @@ fn prompt_or_default_database_config(
             &format!("Database username [{default_user}]: "),
             &default_user,
         )?;
-        let password = rpassword::prompt_password("Database password (input hidden): ")
+        let password = prompt_init_password("Database password (input hidden): ")
             .map_err(|error| format!("cannot read database password: {error}"))?;
         (host, port, database, username, password)
     };

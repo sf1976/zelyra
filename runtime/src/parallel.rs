@@ -37,7 +37,13 @@ impl Interpreter<'_, '_> {
             ));
         }
         let mut results = Vec::new();
+        let mut branch_outputs = Vec::with_capacity(branches.len());
         let mut first_error = None;
+        let interactive = self.execution_context.stream_console_output
+            && self
+                .active_capabilities
+                .last()
+                .is_some_and(|caps| caps.contains("Console"));
         std::thread::scope(|scope| {
             let handles = branches
                 .iter()
@@ -60,24 +66,30 @@ impl Interpreter<'_, '_> {
                         active_type_substitutions: self.active_type_substitutions.clone(),
                         early_return: None,
                     };
+                    child.execution_context.stream_console_output = interactive;
                     let mut child_env = env.clone();
                     let stack_size = runtime_stack_size_for_depth(child.call_depth_limit);
-                    std::thread::Builder::new()
+                    let worker = std::thread::Builder::new()
                         .name("zelyra-parallel".into())
                         .stack_size(stack_size)
                         .spawn_scoped(scope, move || {
-                            child
+                            let result = child
                                 .eval(expression, &mut child_env)
-                                .map(|value| ((*name).to_owned(), value, child.output))
-                                .map_err(|error| (*branch_span, error))
-                        })
+                                .map_err(|error| (*branch_span, error));
+                            ((*name).to_owned(), result, child.output)
+                        });
+                    parallel_worker_result(worker, interactive)
                 })
                 .collect::<Vec<_>>();
             for handle in handles {
-                match handle {
-                    Ok(handle) => match handle.join() {
-                        Ok(Ok(result)) => results.push(result),
-                        Ok(Err((_, error))) => {
+                match handle() {
+                    Ok(joined) => match joined {
+                        Ok((name, Ok(value), output)) => {
+                            branch_outputs.push(output);
+                            results.push((name, value));
+                        }
+                        Ok((_, Err((_, error)), output)) => {
+                            branch_outputs.push(output);
                             if first_error.is_none() {
                                 first_error = Some(
                                     if error.message.starts_with("execution step budget exceeded") {
@@ -109,11 +121,24 @@ impl Interpreter<'_, '_> {
                 }
             }
         });
+        for output in branch_outputs {
+            if self.execution_context.stream_console_output {
+                for line in output {
+                    self.execution_context
+                        .host_services
+                        .write_console_output(&line)
+                        .map_err(|error| {
+                            self.runtime_error(span, format!("console output failed: {error}"))
+                        })?;
+                }
+            } else {
+                self.output.extend(output);
+            }
+        }
         if let Some(error) = first_error {
             return Err(error);
         }
-        for (name, value, output) in results {
-            self.output.extend(output);
+        for (name, value) in results {
             if env.contains(&name) {
                 env.assign(&name, value).map_err(|reason| {
                     self.runtime_error(

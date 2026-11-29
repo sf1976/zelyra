@@ -27,7 +27,7 @@ use zelyra_runtime::{
     inspect_filesystem_copy_or_rename_destination_with_host,
     inspect_filesystem_copy_source_with_host, inspect_filesystem_delete_path_with_host,
     inspect_filesystem_directory_with_host, inspect_filesystem_path_with_host,
-    inspect_filesystem_rename_source_with_host, normalize_map_entries,
+    inspect_filesystem_rename_source_with_host, normalize_map_entries, parallel_worker_result,
     random_int_with_host_services, render_pdf_view, run_process_piped_with_host_services,
     run_process_with_host_services, uuid_v4_with_host_services, FileSystemPolicy, FunctionValue,
     HostServices, MailPolicy, NetworkPolicy, PackageSettings, ProcessPolicy, RuntimeError,
@@ -2605,6 +2605,11 @@ fn execute_bytecode_entry(
                         shared_steps = StepBudget::starting_at(Some(limits.max_steps), local_steps);
                         shared_budget_active = true;
                     }
+                    let interactive = stream_console_output
+                        && function
+                            .declared_capabilities
+                            .iter()
+                            .any(|cap| cap == "Console");
                     let results = std::thread::scope(|scope| {
                         let handles = bindings
                             .iter()
@@ -2612,7 +2617,7 @@ fn execute_bytecode_entry(
                             .map(|(binding, arguments)| {
                                 let host_services = Arc::clone(&host_services);
                                 let shared_steps = shared_steps.clone();
-                                std::thread::Builder::new()
+                                let worker = std::thread::Builder::new()
                                     .name("zelyra-bytecode-parallel".into())
                                     .stack_size(2 * 1024 * 1024)
                                     .spawn_scoped(scope, move || {
@@ -2626,24 +2631,22 @@ fn execute_bytecode_entry(
                                                 runtime_policy,
                                                 database,
                                                 host_services,
-                                                // Parallel branch output is merged in source order
-                                                // after all workers join, matching the captured
-                                                // runtime contract across execution backends.
-                                                stream_console_output: false,
+                                                stream_console_output: interactive,
                                                 shared_steps,
                                                 shared_budget_active: true,
                                             },
                                         );
                                         (binding.target, outcome)
-                                    })
+                                    });
+                                parallel_worker_result(worker, interactive)
                             })
                             .collect::<Vec<_>>();
                         let mut assignments = Vec::with_capacity(handles.len());
                         let mut branch_outputs = Vec::with_capacity(handles.len());
                         let mut first_error = None;
                         for handle in handles {
-                            match handle {
-                                Ok(handle) => match handle.join() {
+                            match handle() {
+                                Ok(joined) => match joined {
                                     Ok((target, outcome)) => {
                                         branch_outputs.push(outcome.output);
                                         if let Some(error) = outcome.error {
@@ -2682,12 +2685,6 @@ fn execute_bytecode_entry(
                         local_steps = shared_steps.consumed();
                         shared_budget_active = false;
                     }
-                    if let Some(mut error) = results.2 {
-                        if error.message.contains("execution step budget exceeded") {
-                            error = runtime_error(instruction.span, error.message);
-                        }
-                        return Err(error);
-                    }
                     for branch_output in results.1 {
                         if stream_console_output {
                             for line in branch_output {
@@ -2701,6 +2698,12 @@ fn execute_bytecode_entry(
                         } else {
                             output.extend(branch_output);
                         }
+                    }
+                    if let Some(mut error) = results.2 {
+                        if error.message.contains("execution step budget exceeded") {
+                            error = runtime_error(instruction.span, error.message);
+                        }
+                        return Err(error);
                     }
                     for (target, value) in results.0 {
                         if !runtime_type_matches(

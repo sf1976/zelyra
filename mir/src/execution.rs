@@ -22,10 +22,10 @@ use zelyra_hir::{FunctionId, LocalId};
 use zelyra_runtime::{
     deliver_outbox_message_with_host, effective_function_call_depth,
     execute_http_request_with_host, inspect_filesystem_path_with_host, normalize_map_entries,
-    random_int_with_host_services, runtime_stack_size_for_depth, uuid_v4_with_host_services,
-    FileSystemPolicy, FunctionValue, HostHttpResponse, HostServices, MailPolicy, NetworkPolicy,
-    PackageSettings, ProcessPolicy, RuntimeError, RuntimePolicy, StepBudget, StepBudgetError,
-    SystemHostServices, Value,
+    parallel_worker_result, random_int_with_host_services, runtime_stack_size_for_depth,
+    uuid_v4_with_host_services, FileSystemPolicy, FunctionValue, HostHttpResponse, HostServices,
+    MailPolicy, NetworkPolicy, PackageSettings, ProcessPolicy, RuntimeError, RuntimePolicy,
+    StepBudget, StepBudgetError, SystemHostServices, Value,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -643,11 +643,17 @@ impl<'program, 'tx> Machine<'program, 'tx> {
         }
 
         let stack_size = runtime_stack_size_for_depth(self.limits.max_stack_depth);
-        let results = std::thread::scope(|scope| {
+        let interactive = self.stream_console_output
+            && self
+                .active_capabilities
+                .last()
+                .is_some_and(|caps| has_capability(caps, "Console"));
+        let (results, branch_outputs, first_error) = std::thread::scope(|scope| {
             let handles = bindings
                 .iter()
                 .map(|binding| {
                     let mut child = self.parallel_child();
+                    child.stream_console_output = interactive;
                     let mut child_locals = locals.clone();
                     let body =
                         self.program
@@ -657,7 +663,7 @@ impl<'program, 'tx> Machine<'program, 'tx> {
                                 MirExpressionKind::Await(body) => Some(*body),
                                 _ => None,
                             });
-                    std::thread::Builder::new()
+                    let worker = std::thread::Builder::new()
                         .name("zelyra-mir-parallel".into())
                         .stack_size(stack_size)
                         .spawn_scoped(scope, move || {
@@ -672,19 +678,27 @@ impl<'program, 'tx> Machine<'program, 'tx> {
                                     child.expression(body, &mut child_locals, depth, binding.span)
                                 },
                             );
-                            result
-                                .map(|value| (binding.local, value))
-                                .map_err(|error| (binding.span, error))
-                        })
+                            (
+                                binding.local,
+                                result.map_err(|error| (binding.span, error)),
+                                child.captured_output(),
+                            )
+                        });
+                    parallel_worker_result(worker, interactive)
                 })
                 .collect::<Vec<_>>();
             let mut results = Vec::with_capacity(handles.len());
+            let mut branch_outputs = Vec::with_capacity(handles.len());
             let mut first_error = None;
             for handle in handles {
-                match handle {
-                    Ok(handle) => match handle.join() {
-                        Ok(Ok(result)) => results.push(result),
-                        Ok(Err((branch_span, error))) => {
+                match handle() {
+                    Ok(joined) => match joined {
+                        Ok((local, Ok(value), output)) => {
+                            branch_outputs.push(output);
+                            results.push((local, value));
+                        }
+                        Ok((_, Err((branch_span, error)), output)) => {
+                            branch_outputs.push(output);
                             if first_error.is_none() {
                                 first_error = Some(
                                     if error.message.contains("execution step budget exceeded") {
@@ -719,9 +733,28 @@ impl<'program, 'tx> Machine<'program, 'tx> {
                     }
                 }
             }
-            first_error.map_or(Ok(results), Err)
-        })?;
+            (results, branch_outputs, first_error)
+        });
 
+        for branch_output in branch_outputs {
+            if self.stream_console_output {
+                for line in branch_output {
+                    self.host_services
+                        .write_console_output(&line)
+                        .map_err(|error| {
+                            runtime_error(span, format!("console output failed: {error}"))
+                        })?;
+                }
+            } else {
+                self.output
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(branch_output);
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
         for (local, value) in results {
             locals.insert(local, value);
         }
@@ -749,10 +782,10 @@ impl<'program, 'tx> Machine<'program, 'tx> {
             mail_policy: self.mail_policy.clone(),
             package_settings: self.package_settings.clone(),
             host_services: Arc::clone(&self.host_services),
-            stream_console_output: self.stream_console_output,
+            stream_console_output: false,
             transactional_query: None,
             early_return: None,
-            output: Arc::clone(&self.output),
+            output: Arc::new(Mutex::new(Vec::new())),
         }
     }
 

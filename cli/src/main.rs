@@ -816,7 +816,7 @@ fn setup_project(path: &str, options: &SetupOptions) -> ExitCode {
     if cfg!(windows) {
         println!("then load .env in your shell and run: zelyra db setup main.zyl");
     } else {
-        println!("then run: set -a; . ./.env; set +a; zelyra db setup main.zyl");
+        println!("then run: zelyra db setup main.zyl");
     }
     ExitCode::SUCCESS
 }
@@ -1343,7 +1343,7 @@ CMD ["zelyra", "serve", "main.zyl", "0.0.0.0:__WEB_PORT__"]
             if cfg!(windows) {
                 println!("then load .env in your shell and run: zelyra db setup main.zyl");
             } else {
-                println!("then run: set -a; . ./.env; set +a; zelyra db setup main.zyl");
+                println!("then run: zelyra db setup main.zyl");
             }
         }
     } else {
@@ -5587,6 +5587,11 @@ fn parse_env_source(source: &str, source_name: &str) -> Result<BTreeMap<String, 
         }
         let value = parse_env_value(raw_value.trim())
             .map_err(|()| format!("unclosed quote in `{source_name}` at line {line_number}"))?;
+        if value.contains('\0') {
+            return Err(format!(
+                "invalid NUL byte in environment file `{source_name}` at line {line_number}"
+            ));
+        }
         values.insert(name.to_owned(), value);
     }
     Ok(values)
@@ -5664,7 +5669,7 @@ fn project_directory_from(path: &Path) -> Option<PathBuf> {
 fn load_project_environment(command: &str, arguments: &[String]) -> Result<(), String> {
     if !matches!(
         command,
-        "run" | "db" | "test" | "check" | "build" | "serve" | "doctor" | "setup"
+        "run" | "db" | "test" | "check" | "build" | "serve" | "doctor"
     ) {
         return Ok(());
     }
@@ -5703,17 +5708,35 @@ fn load_project_environment(command: &str, arguments: &[String]) -> Result<(), S
             env_path.display()
         )
     })?;
+    let has_process_database_url = env::var_os("DATABASE_URL").is_some();
+    let mut application_values = BTreeMap::new();
     for (name, value) in parse_env_source(&source, &env_path.display().to_string())? {
         // Metrics is deliberately process-only: a project file must never
         // expose a local observability endpoint by changing the serve policy.
         if name == "ZELYRA_METRICS" {
             continue;
         }
-        if env::var_os(&name).is_none() {
+        if env::var_os(&name).is_some()
+            || (has_process_database_url && is_database_url_environment_key(&name))
+        {
+            continue;
+        }
+        let value = if is_database_url_environment_key(&name) {
+            expand_project_database_url(&directory, &value)?
+        } else {
+            value
+        };
+        if name.starts_with("ZELYRA_") || name == "DATABASE_URL" {
             env::set_var(name, value);
+        } else {
+            application_values.insert(name, value);
         }
     }
-    Ok(())
+    zelyra_runtime::set_host_project_environment(application_values).map_err(str::to_owned)
+}
+
+fn is_database_url_environment_key(name: &str) -> bool {
+    name == "DATABASE_URL" || (name.starts_with("ZELYRA_DATABASE_") && name.ends_with("_URL"))
 }
 
 fn database_url_environment_name(database_name: &str) -> String {
@@ -5759,13 +5782,19 @@ fn database_url_from_env_file(
     path: &str,
     database_name: Option<&str>,
 ) -> Result<Option<(String, String)>, String> {
-    if let Some(database_name) = database_name {
+    let value = if let Some(database_name) = database_name {
         let environment_name = database_url_environment_name(database_name);
         if let Some(url) = read_env_value(path, &environment_name)? {
-            return Ok(Some((url, environment_name)));
+            Some((url, environment_name))
+        } else {
+            read_env_value(path, "DATABASE_URL")?.map(|url| (url, "DATABASE_URL".to_owned()))
         }
-    }
-    Ok(read_env_value(path, "DATABASE_URL")?.map(|url| (url, "DATABASE_URL".to_owned())))
+    } else {
+        read_env_value(path, "DATABASE_URL")?.map(|url| (url, "DATABASE_URL".to_owned()))
+    };
+    value
+        .map(|(url, key)| expand_database_url_from_env_file(path, &url).map(|url| (url, key)))
+        .transpose()
 }
 
 fn project_ui_setting(path: &str, key: &str, default: &str) -> Result<String, String> {
@@ -6827,6 +6856,20 @@ fn expand_project_database_url(directory: &std::path::Path, url: &str) -> Result
     Ok(expand_database_host_port(url, &port))
 }
 
+fn expand_database_url_from_env_file(path: &str, url: &str) -> Result<String, String> {
+    if !url.contains("${ZELYRA_DB_HOST_PORT") {
+        return Ok(url.to_owned());
+    }
+    let process_port = env::var("ZELYRA_DB_HOST_PORT").ok();
+    let file_port = if process_port.is_none() {
+        read_env_value(path, "ZELYRA_DB_HOST_PORT")?
+    } else {
+        None
+    };
+    let port = resolve_database_host_port(process_port, file_port);
+    Ok(expand_database_host_port(url, &port))
+}
+
 fn project_file_database_url_for_compose(
     directory: &std::path::Path,
     database_name: Option<&str>,
@@ -6948,8 +6991,21 @@ fn seed_invoice_tutorial_database(directory: &std::path::Path) -> Result<bool, S
 }
 
 fn expand_database_host_port(url: &str, port: &str) -> String {
-    url.replace("${ZELYRA_DB_HOST_PORT:-3306}", port)
-        .replace("${ZELYRA_DB_HOST_PORT}", port)
+    let Some((scheme, remainder)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    if !matches!(scheme, "mariadb" | "mysql") || parse_database_host_port(port).is_err() {
+        return url.to_owned();
+    }
+    let Some((authority, database)) = remainder.split_once('/') else {
+        return url.to_owned();
+    };
+    for placeholder in [":${ZELYRA_DB_HOST_PORT:-3306}", ":${ZELYRA_DB_HOST_PORT}"] {
+        if let Some(host) = authority.strip_suffix(placeholder) {
+            return format!("{scheme}://{host}:{port}/{database}");
+        }
+    }
+    url.to_owned()
 }
 
 fn schema_setup_error_is_transient(details: &str) -> bool {

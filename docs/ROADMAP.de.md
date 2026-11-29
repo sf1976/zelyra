@@ -134,6 +134,10 @@ Diese Anforderungen ergänzen alle übrigen `2.0.0`-Exit-Kriterien; sie ersetzen
 oder verschieben keine bestehenden Ziele. Die bis `1.9.1` eingeführten Abläufe
 müssen in `2.0.0` vollständig erhalten bleiben und erweitert werden:
 
+- Die Konsolentests aus 1.9.1 bleiben verbindlich. Nebenläufige Zweige
+  geben ihre Zeilen auch bei Laufzeitfehlern in Quellreihenfolge aus.
+  Interaktive Zweige erhalten die Reihenfolge ihrer Eingabeaufforderungen
+  und das Terminal-Echo ist vor der Passwortaufforderung aus.
 - `zelyra init` erzeugt `main.zyl`, `.env`, `.env.example`, `.gitignore` und
   `README.md`; vorhandene Dateien werden nie ohne ausdrückliche Zustimmung
   überschrieben. `.env` wird ignoriert und unter Linux/macOS mit `0600` angelegt;
@@ -152,7 +156,10 @@ müssen in `2.0.0` vollständig erhalten bleiben und erweitert werden:
   sichern beide Vorrangpfade. Projektstamm-Erkennung funktioniert aus
   Unterverzeichnissen;
   Kommentare, Leerzeilen, Anführungszeichen und Sonderzeichen werden korrekt
-  gelesen. Passwörter erscheinen weder in Logs noch Diagnosen noch Binärdateien.
+  gelesen. Nur Zelyras dokumentierter `${ZELYRA_DB_HOST_PORT}`-Platzhalter in
+  Datenbank-URLs wird für direkte CLI-Aufrufe aufgelöst; beliebige Shell-
+  Ausdrücke werden nie ausgeführt. Passwörter erscheinen weder in Logs noch
+  Diagnosen noch Binärdateien.
 - Nichtinteraktives `init --db ... --non-interactive` und `--no-db` erhalten
   bestehende Automatisierungen. Passwörter müssen nie als CLI-Argument
   übergeben werden. `zelyra test` nutzt nur eine ausdrücklich konfigurierte,

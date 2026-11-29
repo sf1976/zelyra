@@ -42,6 +42,14 @@ Kommentare, `export KEY=...`, einfache und doppelte Anführungszeichen,
 Escape-Sequenzen in doppelten Anführungszeichen sowie Inline-Kommentare.
 Explizite Prozessvariablen bleiben vorrangig; danach gilt `.env`, danach der
 dokumentierte Standardwert. Werte werden nicht in Binärdateien eingebettet.
+Eine explizite `DATABASE_URL` aus der Prozessumgebung hat Vorrang vor einer
+benannten Datenbank-URL aus der Projektdatei. Weitere Anwendungsschlüssel sind
+über die Capability `Environment` verfügbar und werden nicht an Kindprozesse
+exportiert.
+In generierten MariaDB-Datenbank-URLs werden ausschließlich die Vorlagen
+`${ZELYRA_DB_HOST_PORT}` und `${ZELYRA_DB_HOST_PORT:-3306}` anhand des
+Prozesswerts, des Werts aus derselben `.env` oder des Standards `3306`
+aufgelöst. Andere Shell-Expansionen oder Befehle werden nicht ausgeführt.
 `zelyra doctor` verwendet ohne `--env-file` die `.env` neben der Quelldatei.
 Wird `--env-file <datei>` ausdrücklich angegeben, liest `doctor` diese Datei
 direkt; eine automatisch geladene Projekt-`.env` darf sie nicht überlagern.
@@ -505,7 +513,7 @@ Danach:
 docker compose --env-file .env -f docker-compose.mariadb.yml up -d --build
 ```
 
-Im aktuellen Release 1.0.4 verwendet eine Deklaration
+Seit 1.0.4 verwendet eine Deklaration
 `database <name> { ... }` bevorzugt `ZELYRA_DATABASE_<NAME>_URL`; der Name wird
 für die Variable in Großbuchstaben umgewandelt und Nicht-Buchstaben/Ziffern
 werden zu `_`. Für `database main` lautet der Schlüssel also
@@ -514,19 +522,12 @@ werden zu `_`. Für `database main` lautet der Schlüssel also
 der namensgebundene Schlüssel Vorrang. Eine gesetzte, leere Variable zählt als
 gesetzt und löst keinen Fallback aus.
 
-Normale `run`-, `serve`-, `db`-, `auth`- und `audit`-Befehle lesen diese Werte
-aus der Prozessumgebung. Die CLI lädt `.env` dafür nicht allgemein
-automatisch; Compose injiziert die Werte oder sie werden vor dem Aufruf
-exportiert. `zelyra doctor --env-file <datei>` sucht in dieser Reihenfolge in
-der angegebenen Datei: namensgebundener Schlüssel, dann `DATABASE_URL`.
-Ohne `--env-file` prüft `doctor` automatisch die `.env` neben der angegebenen
-Quelldatei, falls diese Datei existiert. Ein Wert aus der Prozessumgebung hat
-Vorrang vor dem Wert aus der Datei. Der Doctor zeigt nur den verwendeten
-Variablennamen und Dateipfad an, niemals den Verbindungswert. Diese automatische
-Datei-Auswahl gilt nur für `doctor`; `run` und `serve` laden Datenbank-URLs
-weiterhin nicht allgemein aus `.env`.
-Zelyra-Server müssen mit den aktualisierten Prozesswerten neu gestartet
-werden. Die namensgebundenen Variablen sind ab Zelyra 1.0.4 verfügbar.
+Seit 1.9.1 laden `run`, `serve` und `db` die Projektkonfiguration
+automatisch. Ein Wert aus der Prozessumgebung hat Vorrang vor beiden
+Dateischlüsseln. Innerhalb jeder Quelle hat der benannte Schlüssel Vorrang vor
+`DATABASE_URL`. `zelyra doctor --env-file <datei>` wählt für die
+schreibgeschützte Diagnose eine bestimmte Datei aus. Doctor zeigt nur den
+Variablennamen und Dateipfad an. Starte laufende Server nach Änderungen neu.
 
 ## MariaDB-Zeitlimits, Connection-Pool und TLS
 

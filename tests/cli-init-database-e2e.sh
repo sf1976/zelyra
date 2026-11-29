@@ -52,9 +52,17 @@ if [[ "${engine}" == "postgres" ]]; then
 else
   [[ "${check_before}" == *"database missing"* ]]
 fi
-"${zelyra_bin}" db setup "${project}/main.zyl"
-"${zelyra_bin}" db setup "${project}/main.zyl"
-check_after="$("${zelyra_bin}" db check "${project}/main.zyl")"
-[[ "${check_after}" == *"initialization: pass"* ]]
+(
+  cd "${project}"
+  "${zelyra_bin}" db setup
+  "${zelyra_bin}" db query main.zyl \
+    "INSERT INTO cli_init_database_probe (label) VALUES ('preserve this row')" --allow-mutation
+  "${zelyra_bin}" db setup
+  check_after="$("${zelyra_bin}" db check main.zyl)"
+  [[ "${check_after}" == *"initialization: pass"* ]]
+  row="$("${zelyra_bin}" db query main.zyl "SELECT label FROM cli_init_database_probe")"
+  [[ "${row}" == *"preserve this row"* ]]
+  "${zelyra_bin}" run main.zyl
+)
 
 echo "${engine} project initialization, idempotent setup, and read-only check passed"

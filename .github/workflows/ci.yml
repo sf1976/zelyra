@@ -108,6 +108,26 @@ jobs:
         run: cargo check --locked -p zelyra-cli --all-targets
       - name: Test updater logic
         run: cargo test --locked -p zelyra-cli updater::tests
+      - name: Test initialization and console behavior on Windows
+        run: |
+          cargo test --locked -p zelyra-cli --test machine_interfaces noninteractive_
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p zelyra-cli --test machine_interfaces dotenv_is_loaded_from_project_root
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p zelyra-cli --test machine_interfaces parallel_console_prompts
+
+  macos-initialization:
+    name: macOS initialization and console
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test initialization and console behavior on macOS
+        run: |
+          cargo test --locked -p zelyra-cli --test machine_interfaces interactive_init
+          cargo test --locked -p zelyra-cli --test machine_interfaces noninteractive_database_init
+          cargo test --locked -p zelyra-cli --test machine_interfaces dotenv_is_loaded_from_project_root
+          cargo test --locked -p zelyra-cli --test machine_interfaces parallel_console_prompts
 
   test:
     runs-on: ubuntu-24.04

@@ -5,15 +5,26 @@
 
 use rand_core::{OsRng, RngCore};
 use std::{
+    collections::BTreeMap,
     io::{self, BufRead, Read, Write},
     path::Path,
     process::{Command, Stdio},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 static CONSOLE_IO_LOCK: Mutex<()> = Mutex::new(());
+static PROJECT_ENVIRONMENT: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+
+/// Set fallback values for the CLI's default host without exporting them to
+/// child processes. The CLI calls this once before starting any execution.
+#[doc(hidden)]
+pub fn set_host_project_environment(values: BTreeMap<String, String>) -> Result<(), &'static str> {
+    PROJECT_ENVIRONMENT
+        .set(values)
+        .map_err(|_| "project environment was already loaded")
+}
 
 /// Semantic API version for the host-service contract (not a native ABI).
 pub const HOST_SERVICES_API_VERSION: u32 = 9;
@@ -257,7 +268,10 @@ impl HostServices for SystemHostServices {
                 .into_string()
                 .map(Some)
                 .map_err(|_| format!("environment variable {name} is not valid UTF-8")),
-            None => Ok(None),
+            None => Ok(PROJECT_ENVIRONMENT
+                .get()
+                .and_then(|values| values.get(name))
+                .cloned()),
         }
     }
 

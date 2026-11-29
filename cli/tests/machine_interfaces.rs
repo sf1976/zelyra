@@ -947,14 +947,55 @@ fn main() -> Int {
         "{}",
         String::from_utf8_lossy(&ast.stderr)
     );
+    let mir = run(&["run", path.to_str().unwrap(), "--backend", "mir"]);
+    assert!(
+        mir.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mir.stderr)
+    );
     let bytecode = run(&["run", path.to_str().unwrap(), "--backend", "bytecode"]);
     assert!(
         bytecode.status.success(),
         "{}",
         String::from_utf8_lossy(&bytecode.stderr)
     );
+    assert_eq!(mir.stdout, ast.stdout);
     assert_eq!(bytecode.stdout, ast.stdout);
-    assert_eq!(String::from_utf8_lossy(&bytecode.stdout), "5\n3\n16\n");
+    assert_eq!(String::from_utf8_lossy(&ast.stdout), "5\n3\n16\n");
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn run_parallel_output_order_survives_runtime_errors_across_backends() {
+    let source = r#"
+fn left_branch() -> Int { print("first branch") return 1 }
+fn right_branch() -> Int {
+    print("second branch")
+    assert(false, "parallel branch failed")
+    return 0
+}
+fn main() {
+    parallel {
+        left = await left_branch()
+        right = await right_branch()
+    }
+}
+"#;
+    let (directory, path) = temporary_project_source("parallel-output-error", source);
+    for backend in ["ast", "mir", "bytecode"] {
+        let output = run(&["run", path.to_str().unwrap(), "--backend", backend]);
+        assert!(!output.status.success(), "{backend} unexpectedly succeeded");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "first branch\nsecond branch\n",
+            "{backend} dropped or reordered output written before a parallel runtime error"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("parallel branch failed"),
+            "{backend} did not report the branch error: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     fs::remove_dir_all(directory).unwrap();
 }
 
@@ -1078,6 +1119,42 @@ fn main() uses Console {
         child.send_line("zwei");
         child.expect("Ausgabe NACH der Eingabe\n");
         child.finish(expected);
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn parallel_console_prompts_follow_source_order_across_backends() {
+    let source = r#"
+fn ask(message: String) -> String? uses Console {
+    print(message)
+    return read_console("Answer: ")
+}
+fn main() uses Console {
+    parallel {
+        left = await ask("First")
+        right = await ask("Second")
+    }
+    if left == Some("one") && right == Some("two") {
+        print("Both answers match")
+    }
+}
+"#;
+    let (directory, path) = temporary_project_source("parallel-console-prompts", source);
+    fs::write(
+        directory.join("zelyra.toml"),
+        "[project]\nname = \"parallel-console-prompts\"\nversion = \"0.1.0\"\nzelyra = \"0.1\"\n\n[capabilities]\nconsole = true\n",
+    )
+    .unwrap();
+    for backend in ["ast", "mir", "bytecode"] {
+        let mut child =
+            InteractiveRun::spawn(&["run", path.to_str().unwrap(), "--backend", backend]);
+        child.expect("First\nAnswer: ");
+        child.send_line("one");
+        child.expect("Second\nAnswer: ");
+        child.send_line("two");
+        child.expect("Both answers match\n");
+        child.finish("First\nAnswer: Second\nAnswer: Both answers match\n");
     }
     fs::remove_dir_all(directory).unwrap();
 }
@@ -1503,12 +1580,7 @@ fn main() -> Int {
     let (directory, path) = temporary_project_source("mir-parallel-output", source);
     let output = run(&["run", path.to_str().unwrap(), "--backend", "mir"]);
     assert_eq!(output.status.code(), Some(3));
-    let mut lines = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    lines.sort();
-    assert_eq!(lines, ["first", "second"]);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "first\nsecond\n");
     fs::remove_dir_all(directory).unwrap();
 }
 
@@ -5727,6 +5799,65 @@ fn doctor_explicit_environment_file_is_not_shadowed_by_project_dotenv() {
         .expect("doctor should report the process-environment database check");
     assert_eq!(database_check["category"], "configuration");
     assert_eq!(database_check["status"], "fail");
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn database_setup_expands_generated_local_port_placeholder_from_project_dotenv() {
+    let directory = temporary_directory("database-setup-dotenv-port");
+    fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("main.zyl");
+    fs::write(&source, "database main { engine: mariadb }\nfn main() {}\n").unwrap();
+    fs::write(
+        directory.join(".env"),
+        "ZELYRA_DB_HOST_PORT=1\nZELYRA_DATABASE_MAIN_URL=mariadb://zelyra:secret@127.0.0.1:${ZELYRA_DB_HOST_PORT:-3306}/zelyra_app\n",
+    )
+    .unwrap();
+
+    let output = Command::new(binary())
+        .args(["db", "setup", source.to_str().unwrap()])
+        .env_remove("DATABASE_URL")
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .env_remove("ZELYRA_DB_HOST_PORT")
+        .output()
+        .expect("db setup should parse the generated project URL");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+    assert!(stderr.contains("error[e-db-005]"), "{stderr}");
+    assert!(stderr.contains("connection refused"), "{stderr}");
+    assert!(!stderr.contains("invalid tcp port"), "{stderr}");
+    assert!(!stderr.contains("secret"), "{stderr}");
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn project_dotenv_cannot_replace_the_path_used_by_doctor_subprocesses() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (directory, _) = temporary_project_source("dotenv-subprocess-path", "fn main() {}");
+    let directory = directory.canonicalize().unwrap();
+    let tools = directory.join("tools");
+    fs::create_dir(&tools).unwrap();
+    let cargo = tools.join("cargo");
+    fs::write(&cargo, "#!/bin/sh\n: > ran-project-cargo\n").unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        directory.join(".env"),
+        format!("PATH=\"{}\"\n", tools.display()),
+    )
+    .unwrap();
+
+    let output = Command::new(binary())
+        .args(["doctor", "main.zyl", "--json"])
+        .current_dir(&directory)
+        .env_remove("PATH")
+        .env_remove("DATABASE_URL")
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .output()
+        .expect("doctor should use the host's executable search path");
+    assert!(serde_json::from_slice::<serde_json::Value>(&output.stdout).is_ok());
+    assert!(!directory.join("ran-project-cargo").exists());
     fs::remove_dir_all(directory).unwrap();
 }
 
