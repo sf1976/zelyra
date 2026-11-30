@@ -291,7 +291,11 @@ pub(crate) fn canonical_template_modules(source: &str) -> Result<CanonicalTempla
                 if !seen.insert(field.name.clone()) {
                     continue;
                 }
-                let ty = format_template_type(&resolve_field_type(table, field));
+                let ty = format_template_type(&zelyra_ast::resolve_crud_action_field_type(
+                    &program.tables,
+                    table,
+                    field,
+                ));
                 param_defs.push(format!("{}: {ty}", field.name));
                 call_args.push(field.name.clone());
             }

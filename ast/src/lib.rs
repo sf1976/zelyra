@@ -732,13 +732,13 @@ fn table_identity_type_inner(
     if let Some(alias) = program.types.iter().find(|alias| alias.name == name) {
         return table_identity_type_for_type(program, &alias.target, visited);
     }
-    is_nominal_table_type(program, name)
+    is_nominal_table_type(&program.tables, name)
 }
 
-fn is_nominal_table_type(program: &Program, name: &str) -> bool {
+fn is_nominal_table_type(tables: &[TableDef], name: &str) -> bool {
     let name = name.rsplit("::").next().unwrap_or(name);
     let snake = name.to_ascii_lowercase();
-    if program.tables.iter().any(|table| table.name == snake) {
+    if tables.iter().any(|table| table.name == snake) {
         return true;
     }
     let plural = if snake.ends_with('y') {
@@ -746,7 +746,7 @@ fn is_nominal_table_type(program: &Program, name: &str) -> bool {
     } else {
         format!("{snake}s")
     };
-    program.tables.iter().any(|table| table.name == plural)
+    tables.iter().any(|table| table.name == plural)
 }
 
 fn table_identity_type_for_type(
@@ -1209,10 +1209,7 @@ pub fn build_crud_action_functions(program: &Program) -> (Vec<Function>, Vec<Cru
                 if !seen_params.insert(field.name.as_str()) {
                     continue;
                 }
-                let ty = crud_action_identity_type(
-                    program,
-                    &resolve_form_action_field_type(Some(table), field),
-                );
+                let ty = resolve_crud_action_field_type(&program.tables, Some(table), field);
                 params.push(Param {
                     name: field.name.clone(),
                     ty: ty.clone(),
@@ -1279,18 +1276,28 @@ pub fn build_crud_action_functions(program: &Program) -> (Vec<Function>, Vec<Cru
     (functions, mappings)
 }
 
+/// Returns the checked input type used by a typed CRUD action and by tools
+/// that generate a domain function for that action.
+pub fn resolve_crud_action_field_type(
+    tables: &[TableDef],
+    table: Option<&TableDef>,
+    field: &FormField,
+) -> Type {
+    crud_action_identity_type(tables, &resolve_form_action_field_type(table, field))
+}
+
 // CRUD actions receive a checked relationship key, not the related record.
-fn crud_action_identity_type(program: &Program, ty: &Type) -> Type {
+fn crud_action_identity_type(tables: &[TableDef], ty: &Type) -> Type {
     match ty {
         Type::Named(name)
             if !matches!(
                 name.as_str(),
                 "Id" | "Email" | "Url" | "Uuid" | "Money" | "FileRef"
-            ) && is_nominal_table_type(program, name) =>
+            ) && is_nominal_table_type(tables, name) =>
         {
             Type::Named("Id".into())
         }
-        Type::Option(inner) => Type::Option(Box::new(crud_action_identity_type(program, inner))),
+        Type::Option(inner) => Type::Option(Box::new(crud_action_identity_type(tables, inner))),
         other => other.clone(),
     }
 }
@@ -1524,7 +1531,7 @@ pub fn lower_crud_action_functions_owned(
                 .iter()
                 .map(|column| RecordField {
                     name: column.name.clone(),
-                    ty: crud_action_identity_type(&program, &column.ty),
+                    ty: crud_action_identity_type(&program.tables, &column.ty),
                     privacy: column.privacy,
                     redact: column.redact,
                     span: column.span,
