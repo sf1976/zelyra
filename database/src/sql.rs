@@ -3435,10 +3435,7 @@ pub fn verify_session_membership_page_select(
 ) -> Result<(), String> {
     let known_tables = vec![membership_table.to_owned(), tenant_table.to_owned()];
     let (operation, accesses) = analyze_table_access(query, &known_tables);
-    if !operation
-        .as_deref()
-        .is_some_and(|operation| operation.eq_ignore_ascii_case("SELECT"))
-    {
+    if !operation.is_some_and(|operation| operation.eq_ignore_ascii_case("SELECT")) {
         return Err("session membership page data must be a read-only SELECT".into());
     }
     if accesses.len() != 2
