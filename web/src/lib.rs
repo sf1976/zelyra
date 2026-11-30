@@ -14327,7 +14327,17 @@ fn execute_typed_crud_action(
         if let Some(user_id) = actor_user_id.filter(|_| form.recipient_column.is_some()) {
             params.push(("zelyra_user_id".into(), QueryValue::Int(user_id)));
         }
-        let columns = table
+        let storage_table = form
+            .schema
+            .as_ref()
+            .and_then(|schema| schema.tables.iter().find(|table| table.name == table_name))
+            .filter(|storage| storage.columns.len() == table.columns.len())
+            .ok_or_else(|| zelyra_database::DatabaseError {
+                message: "E-CRUD-009: action table has no matching checked storage schema".into(),
+            })?;
+        // The planner emits storage columns in declaration order. Decode the
+        // result in that same order under each original logical field name.
+        let columns = storage_table
             .columns
             .iter()
             .map(|column| quote_ident(&column.name, is_postgres))

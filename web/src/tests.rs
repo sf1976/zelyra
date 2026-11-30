@@ -890,6 +890,45 @@ fn computed_decimal_crud_post_persists_the_server_recalculated_value() {
 }
 
 #[test]
+fn typed_crud_actions_use_ids_for_relation_fields_and_keep_logical_row_names() {
+    let source = r#"
+        table products { id: Id primary auto }
+        table quotes {
+            id: Id primary auto
+            primary_product: Product required storage_name "catalog_product_id"
+        }
+        crud Quote -> quotes {
+            action choose {
+                field chosen: Product { required }
+                field alternative: Product? {}
+                guard when (row.primary_product != chosen) { error: "Different product" }
+                execute { check_choice(chosen, alternative) }
+            }
+        }
+        fn check_choice(chosen: Id, alternative: Id?) {}
+        fn main() {}
+    "#;
+    let program = zelyra_parser::parse(&zelyra_lexer::lex(source).unwrap()).unwrap();
+    let (program, actions) = zelyra_ast::lower_crud_action_functions_owned(program);
+    zelyra_runtime::check(&program).expect("typed action receives relationship IDs");
+    let id = Type::Named("Id".into());
+    assert_eq!(
+        actions[0].field_params,
+        [
+            ("chosen".into(), id.clone()),
+            ("alternative".into(), Type::Option(Box::new(id.clone()))),
+        ]
+    );
+    let row = program
+        .records
+        .iter()
+        .find(|record| record.name == actions[0].row_type_name)
+        .unwrap();
+    assert_eq!(row.fields[1].name, "primary_product");
+    assert_eq!(row.fields[1].ty, id);
+}
+
+#[test]
 fn table_validation_converts_relation_fields_to_database_identity_values() {
     let source = r#"
         type TenantId = Id

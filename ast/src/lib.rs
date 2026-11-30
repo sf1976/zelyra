@@ -732,6 +732,11 @@ fn table_identity_type_inner(
     if let Some(alias) = program.types.iter().find(|alias| alias.name == name) {
         return table_identity_type_for_type(program, &alias.target, visited);
     }
+    is_nominal_table_type(program, name)
+}
+
+fn is_nominal_table_type(program: &Program, name: &str) -> bool {
+    let name = name.rsplit("::").next().unwrap_or(name);
     let snake = name.to_ascii_lowercase();
     if program.tables.iter().any(|table| table.name == snake) {
         return true;
@@ -1204,7 +1209,10 @@ pub fn build_crud_action_functions(program: &Program) -> (Vec<Function>, Vec<Cru
                 if !seen_params.insert(field.name.as_str()) {
                     continue;
                 }
-                let ty = resolve_form_action_field_type(Some(table), field);
+                let ty = crud_action_identity_type(
+                    program,
+                    &resolve_form_action_field_type(Some(table), field),
+                );
                 params.push(Param {
                     name: field.name.clone(),
                     ty: ty.clone(),
@@ -1269,6 +1277,22 @@ pub fn build_crud_action_functions(program: &Program) -> (Vec<Function>, Vec<Cru
         }
     }
     (functions, mappings)
+}
+
+// CRUD actions receive a checked relationship key, not the related record.
+fn crud_action_identity_type(program: &Program, ty: &Type) -> Type {
+    match ty {
+        Type::Named(name)
+            if !matches!(
+                name.as_str(),
+                "Id" | "Email" | "Url" | "Uuid" | "Money" | "FileRef"
+            ) && is_nominal_table_type(program, name) =>
+        {
+            Type::Named("Id".into())
+        }
+        Type::Option(inner) => Type::Option(Box::new(crud_action_identity_type(program, inner))),
+        other => other.clone(),
+    }
 }
 
 fn resolve_form_action_field_type(table: Option<&TableDef>, field: &FormField) -> Type {
@@ -1500,7 +1524,7 @@ pub fn lower_crud_action_functions_owned(
                 .iter()
                 .map(|column| RecordField {
                     name: column.name.clone(),
-                    ty: column.ty.clone(),
+                    ty: crud_action_identity_type(&program, &column.ty),
                     privacy: column.privacy,
                     redact: column.redact,
                     span: column.span,
