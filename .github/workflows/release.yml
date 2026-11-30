@@ -409,6 +409,7 @@ jobs:
 
             ${{ needs.validate.outputs.release_tag == 'v1.8.0' && '[1.8.0 release notes](https://github.com/sf1976/zelyra/blob/v1.8.0/docs/release-notes/1.8.0.en.md)' || '' }}
             ${{ needs.validate.outputs.release_tag == 'v1.9.1' && '[1.9.1 release notes](https://github.com/sf1976/zelyra/blob/v1.9.1/docs/release-notes/1.9.1.en.md)' || '' }}
+            ${{ needs.validate.outputs.release_tag == 'v1.9.3' && '[1.9.3 release notes](https://github.com/sf1976/zelyra/blob/v1.9.3/docs/release-notes/1.9.3.en.md)' || '' }}
 
             ## Zelyra ${{ needs.validate.outputs.release_tag }} (Deutsch)
 
@@ -435,6 +436,7 @@ jobs:
 
             ${{ needs.validate.outputs.release_tag == 'v1.8.0' && '[Release-Notizen zu 1.8.0](https://github.com/sf1976/zelyra/blob/v1.8.0/docs/release-notes/1.8.0.de.md)' || '' }}
             ${{ needs.validate.outputs.release_tag == 'v1.9.1' && '[Release-Notizen zu 1.9.1](https://github.com/sf1976/zelyra/blob/v1.9.1/docs/release-notes/1.9.1.de.md)' || '' }}
+            ${{ needs.validate.outputs.release_tag == 'v1.9.3' && '[Release-Notizen zu 1.9.3](https://github.com/sf1976/zelyra/blob/v1.9.3/docs/release-notes/1.9.3.de.md)' || '' }}
 
             ${{ needs.validate.outputs.release_tag == 'v0.3.0' && 'No independent human onboarding study was conducted for 0.3.0. The project owner explicitly deferred it to 0.4.0; this is not usability evidence. See the [decision record](https://github.com/sf1976/zelyra/blob/v0.3.0/docs/release-readiness/0.3.0-human-gate-decision.en.md).' || '' }}
 

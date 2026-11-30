@@ -1,5 +1,13 @@
 ## Unreleased
 
+## 1.9.3 — Optional Form Relationships
+
+- Render nullable relationships as selects in generated forms and validate
+  submitted options within the active tenant. Empty selections continue to
+  store SQL NULL. / Optionale Beziehungen in generierten Formularen als
+  Auswahlliste anzeigen und Eingaben im aktiven Mandanten prüfen. Leere
+  Auswahlen bleiben SQL NULL.
+
 ## 1.9.2 — Built-in Name Resolution
 
 - Fix user-declared functions and local function values that share names with
