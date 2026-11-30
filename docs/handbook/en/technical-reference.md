@@ -1247,6 +1247,7 @@ crud Invoice -> invoices {
 - **Atomic database transaction:** All SQL statements within `sql { ... }` run together in a single MariaDB transaction (`with_decision_transaction`). If any statement fails (e.g., due to a constraint violation), the entire transaction is rolled back atomically.
 - **Parameter binding:** Parameters such as `:id` are bound automatically from the URL path of the target row. Custom fields declared with `field <name>: <Type>` are rendered in the confirmation dialog as typed inputs, validated upfront, and passed as `:name` parameters to the SQL statements.
 - **Since 1.2.28:** Actions may use `guard when ... { error: ... }` and a typed `execute { ... }` body. The compiler checks `row` against the resource table and `session` contains optional authenticated tenant/user identities. The web runtime executes supported queries through the locked request transaction and keeps its capability, permission, CSRF, tenant, and audit checks. MariaDB and PostgreSQL HTTP E2Es cover SQL atomicity, concurrent guards, and rollback. The MariaDB E2E also verifies a real PDF outbox insert; it does not send an email.
+- **Since 1.9.4:** Relationship fields in typed CRUD actions expose their keys as `Id` or `Id?`. The form still validates selected relationship options. Logical fields on `row` are loaded through the checked storage schema, including renamed columns.
 
 The runtime enforces the database capability, CSRF protection,
 authentication, and the declared permission. Actions can also declare typed

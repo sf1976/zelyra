@@ -31,6 +31,8 @@ The current stable release is
 historical planning and evidence; they do not by themselves define current
 release targets. Longer-term ideas remain in the post-1.0 evolution section.
 
+- 🧪 Local unreleased correction: typed CRUD guards inherit explicit action capabilities; regression covers declared and missing database read effects. Disposable MariaDB HTTP suite passed for inactive/archived catalog items (409, unchanged totals).
+
 ## Binding Master Roadmap (`1.7.0 → 3.0.0`)
 
 This sequence is the authoritative, strategically closed schedule for all active
@@ -120,6 +122,7 @@ business applications at each stage:
 | 1.9.1 ✅ | **Interactive Runtime Output & Project Initialization v1** | `print()` is emitted immediately during execution across AST, MIR, and Bytecode; input, loops, errors, pipes, and PTYs preserve chronological order. Bare `None` is an `Option` constructor, and finite nested payload matches are checked exhaustively. Official automated number-guessing example. `zelyra init` creates `main.zyl`, `.env`, `.env.example`, `.gitignore`, and `README.md` without overwriting existing files; optional MariaDB/PostgreSQL setup, hidden password input, native project-wide `.env` loading, and read-only `zelyra db check`; repeatable `db setup` for MariaDB, PostgreSQL, and SQLite. Database tests use only `ZELYRA_TEST_DATABASE_URL`. |
 | 1.9.2 🧪 | **Built-in Name Resolution Patch** | User-declared functions and callable local function values take precedence over same-named built-ins on AST, MIR, and Bytecode; ordinary built-ins remain available alongside non-callable local bindings. See the [1.9.2 release notes](release-notes/1.9.2.en.md). |
 | 1.9.3 🧪 | **Optional Form Relationships** | Generated forms render nullable relations as selects and validate submitted options in the active tenant. See the [1.9.3 release notes](release-notes/1.9.3.en.md). |
+| 1.9.4 🧪 | **Typed CRUD Relationship Actions** | Actions receive relation keys as IDs and load row values using the checked storage schema. [Release notes](release-notes/1.9.4.en.md). |
 | 2.0.0 🗺️ | **The Proof-Carrying Business Language (LTS)** | Stable `1.0` language line (3-year LTS maintenance); **mandatory independent proof verification** via the standalone Proof Checker in the release and deployment pipeline; versioned contracts for `reflect`, `certify`, `diff-verify`, `lsp`, `zelyra.lock`, and Zelyra UI CSS; full MariaDB/PostgreSQL parity within defined scope; reproducible Mini-ERP reference with independently verified `zelyra-proof.json`; retain positive and negative regression gates for nested finite payload exhaustiveness (including bare `None`); plus the binding project-initialization and database-configuration gate below. |
 
 ### Additional Binding 2.0.0 Gate: Project Initialization & Database Configuration

@@ -1,5 +1,12 @@
 ## Unreleased
 
+## 1.9.4 — Typed CRUD Relationship Actions
+
+- Pass relationship keys as `Id` or `Id?` to typed CRUD actions and load action
+  rows through checked database column names. / Beziehungsschlüssel als
+  `Id` oder `Id?` an typisierte CRUD-Aktionen übergeben und deren Datensätze
+  über geprüfte Datenbankspaltennamen laden.
+
 ## 1.9.3 — Optional Form Relationships
 
 - Render nullable relationships as selects in generated forms and validate
