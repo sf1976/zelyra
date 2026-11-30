@@ -6732,7 +6732,8 @@ fn dispatch_form_with_language(
     if form.post_only && request.method != "POST" {
         return Response::html(405, "<h1>405 Method Not Allowed</h1>");
     }
-    let rendered_form = form_with_path_params(form, path_params);
+    let mut rendered_form = form_with_path_params(form, path_params);
+    mark_auto_sequence_fields_optional(&mut rendered_form.form, rendered_form.table.as_ref());
     if request.method == "GET" {
         let options = match load_crud_relation_options(&rendered_form, database_url, tenant_context)
         {
@@ -7250,8 +7251,9 @@ fn dispatch_form_with_language(
             return Response::html(500, "<h1>500 Internal Server Error</h1>");
         }
     }
-    let mut validation_form = form.form.clone();
-    let mut validation_table = form.table.clone();
+    let mut validation_form = rendered_form.form.clone();
+    let mut validation_table = rendered_form.table.clone();
+    let mut validation_schema = form.schema.clone();
     for field in &mut validation_form.fields {
         if form.table.as_ref().is_some_and(|table| {
             table
@@ -7270,6 +7272,9 @@ fn dispatch_form_with_language(
                 column.required = false;
             }
         }
+    }
+    if let (Some(schema), Some(table)) = (&mut validation_schema, &rendered_form.table) {
+        mark_auto_sequence_schema_fields_optional(schema, table);
     }
     if generate_invoice_number {
         if let Some(field) = validation_form
@@ -7299,7 +7304,7 @@ fn dispatch_form_with_language(
     let validation = zelyra_forms::validate_with_existing_file_refs(
         &validation_form,
         validation_table.as_ref(),
-        form.schema.as_ref(),
+        validation_schema.as_ref(),
         &parent_values,
         &uploaded_fields,
         &existing_file_fields,
@@ -8386,6 +8391,54 @@ fn form_value_columns(form: &FormRoute, schema_table: &zelyra_database::Table) -
 
 fn is_edit_form(form: &FormRoute) -> bool {
     form.form.name.ends_with("Edit")
+}
+
+fn mark_auto_sequence_fields_optional(
+    form: &mut zelyra_ast::FormDef,
+    table: Option<&zelyra_ast::TableDef>,
+) {
+    let Some(table) = table else {
+        return;
+    };
+    for field in &mut form.fields {
+        if table
+            .columns
+            .iter()
+            .any(|column| column.name == field.name && column.auto_sequence.is_some())
+        {
+            // The runtime supplies this value. Keep the schema requirement, but
+            // do not ask the browser or form validator to require user input.
+            field.required = false;
+        }
+    }
+}
+
+fn mark_auto_sequence_schema_fields_optional(
+    schema: &mut zelyra_database::Schema,
+    table: &zelyra_ast::TableDef,
+) {
+    let Some(schema_table) = schema
+        .tables
+        .iter_mut()
+        .find(|schema_table| schema_table.name == table.name)
+    else {
+        return;
+    };
+    for column in table
+        .columns
+        .iter()
+        .filter(|column| column.auto_sequence.is_some())
+    {
+        if let Some(schema_column) = schema_table
+            .columns
+            .iter_mut()
+            .find(|schema_column| schema_column.name == column.name)
+        {
+            // The database remains NOT NULL. This validation-only schema
+            // treats runtime-generated input as absent.
+            schema_column.nullable = true;
+        }
+    }
 }
 
 fn is_automatic_invoice_number_form(form: &FormRoute) -> bool {

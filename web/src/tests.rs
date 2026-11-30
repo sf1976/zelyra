@@ -415,6 +415,68 @@ fn table_validation_accepts_a_generated_auto_sequence_value() {
 }
 
 #[test]
+fn required_auto_sequence_is_not_required_from_form_input() {
+    let source = r#"
+        table invoices {
+            invoice_number: String(32) required auto_sequence("KD-{0001}")
+        }
+        form invoiceCreate -> invoices {
+            fields { invoice_number }
+        }
+        fn main() {}
+    "#;
+    let program = zelyra_parser::parse(&zelyra_lexer::lex(source).unwrap()).unwrap();
+    let mut form = program.forms[0].clone();
+    form.fields[0].required = true;
+    let table = &program.tables[0];
+    assert!(form.fields[0].required);
+    assert!(table.columns[0].required);
+
+    mark_auto_sequence_fields_optional(&mut form, Some(table));
+    let mut validation_table = table.clone();
+    for column in &mut validation_table.columns {
+        if column.auto_sequence.is_some() {
+            column.required = false;
+        }
+    }
+    let schema = zelyra_database::Schema {
+        database: None,
+        tables: vec![zelyra_database::Table {
+            name: "invoices".into(),
+            tenant_scope_column: None,
+            columns: vec![zelyra_database::Column {
+                name: "invoice_number".into(),
+                sql_type: "VARCHAR(32)".into(),
+                nullable: false,
+                primary_key: false,
+                auto: false,
+                unique: false,
+                default: None,
+            }],
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+            uniques: Vec::new(),
+        }],
+    };
+    let mut validation_schema = schema.clone();
+    mark_auto_sequence_schema_fields_optional(&mut validation_schema, table);
+
+    assert!(!form.fields[0].required);
+    assert!(table.columns[0].required);
+    assert!(!validation_table.columns[0].required);
+    assert!(!schema.tables[0].columns[0].nullable);
+    assert!(validation_schema.tables[0].columns[0].nullable);
+    assert!(zelyra_forms::validate(
+        &form,
+        Some(&validation_table),
+        Some(&validation_schema),
+        &HashMap::new(),
+    )
+    .errors
+    .is_empty());
+}
+
+#[test]
 fn computed_table_columns_are_recalculated_and_replace_submitted_values() {
     let source = r#"
         table invoice_items {
