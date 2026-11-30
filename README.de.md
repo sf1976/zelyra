@@ -11,7 +11,7 @@ Business-, Datenbank- und Webanwendungen. Schemaabhängiges SQL, Formulare,
 CRUD, Views und Geschäftslogik greifen ineinander; gewöhnlicher Programmcode
 und natives SQL bleiben jederzeit möglich.
 
-> **Zelyra 1.9.4 · Sprachkompatibilitätslinie: 0.1** · [GitHub-Release](https://github.com/sf1976/zelyra/releases/tag/v1.9.4)
+> **Zelyra 1.9.5 · Sprachkompatibilitätslinie: 0.1** · [GitHub-Release](https://github.com/sf1976/zelyra/releases/tag/v1.9.5)
 >
 > Die Compilerprüfung und der Verifier decken klar abgegrenzte Bereiche ab. Sie beweisen nicht die Korrektheit beliebiger Anwendungen oder rechtliche Konformität (`ASSUMED`). Prüfe vor dem Einsatz die unterstützten Abläufe und Grenzen in der jeweiligen Dokumentation.
 
@@ -20,8 +20,8 @@ semantische Sicherheitsvergleiche, signierte Deployments und Entscheidungsprotok
 ohne Eingabe- oder Rückgabewerte. AST bleibt Standard. Bytecode und reine
 Ganzzahl-WebAssembly-Erweiterungen sind opt-in. [Release-Notizen und Beispiele zu 1.8.0](docs/release-notes/1.8.0.de.md).
 
-Zelyra 1.9.4 korrigiert Beziehungseingaben und Datenbankspaltennamen in typisierten CRUD-Aktionen.
-[Release-Notizen 1.9.4](docs/release-notes/1.9.4.de.md).
+Zelyra 1.9.5 validiert generierte `auto_sequence`-Werte innerhalb der Transaktion.
+[Release-Notizen 1.9.5](docs/release-notes/1.9.5.de.md).
 
 Zelyra 1.9.3 korrigiert optionale Beziehungen in generierten Formularen zum
 Anlegen und Bearbeiten. Siehe die [Release-Notizen 1.9.3](docs/release-notes/1.9.3.de.md).
