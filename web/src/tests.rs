@@ -5626,6 +5626,46 @@ fn resolves_module_qualified_relationship_types_to_schema_tables() {
 }
 
 #[test]
+fn recognizes_optional_relationships_without_treating_optional_scalars_as_relations() {
+    let mut route = relation_form_route();
+    let field = &mut route.form.fields[1];
+    field.required = false;
+    let column = &mut route.table.as_mut().unwrap().columns[0];
+    column.required = false;
+    column.ty = Type::Option(Box::new(Type::Named("crm::Department".into())));
+
+    assert_eq!(
+        relation_target_for_field(&route, &route.form.fields[1]).as_deref(),
+        Some("departments")
+    );
+    let options = HashMap::from([("department".into(), Vec::new())]);
+    let html = render_form_with_options(&route, &HashMap::new(), &[], None, &options);
+    assert!(html.contains("name=\"department\""));
+    assert!(html.contains("<select"));
+    assert!(html.contains("<option value=\"\""));
+
+    let mut errors = Vec::new();
+    validate_relation_values(
+        &route,
+        &options,
+        &HashMap::from([("department".into(), String::new())]),
+        &mut errors,
+    );
+    assert!(errors.is_empty());
+    validate_relation_values(
+        &route,
+        &options,
+        &HashMap::from([("department".into(), "99".into())]),
+        &mut errors,
+    );
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].field, "department");
+
+    route.form.fields[1].ty = Some(Type::Option(Box::new(Type::Named("Email".into()))));
+    assert!(relation_target_for_field(&route, &route.form.fields[1]).is_none());
+}
+
+#[test]
 fn supports_typed_filter_operators() {
     let text = zelyra_database::Column {
         name: "name".into(),

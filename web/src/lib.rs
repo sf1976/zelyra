@@ -13390,7 +13390,11 @@ fn relation_target_for_field(form: &FormRoute, field: &zelyra_ast::FormField) ->
                 .map(|column| &column.ty)
         })
     });
-    let Type::Named(name) = ty? else {
+    let ty = match ty? {
+        Type::Option(inner) => inner.as_ref(),
+        ty => ty,
+    };
+    let Type::Named(name) = ty else {
         return None;
     };
     if matches!(

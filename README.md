@@ -11,7 +11,7 @@ for database-backed business and web applications. It brings schema-aware SQL,
 forms, CRUD, views, and application logic together while keeping ordinary code
 and native SQL available.
 
-> **Zelyra 1.9.2 · language compatibility line: 0.1** · [GitHub release](https://github.com/sf1976/zelyra/releases/tag/v1.9.2)
+> **Zelyra 1.9.3 · language compatibility line: 0.1** · [GitHub release](https://github.com/sf1976/zelyra/releases/tag/v1.9.3)
 >
 > Compiler checks and the verifier cover defined scopes. They do not prove arbitrary applications correct or establish legal compliance (`ASSUMED`). Review the documented support and limits for each workflow before deployment.
 
@@ -19,6 +19,9 @@ Zelyra 1.8.0 adds source-bound proof documents with an independent checker,
 semantic security diffs, signed deployment bundles, and value-free decision
 traces. AST remains the default. Bytecode and pure integer WebAssembly
 extensions are opt-in. [1.8.0 release notes and examples](docs/release-notes/1.8.0.en.md).
+
+Zelyra 1.9.3 fixes optional relationships in generated create and edit forms.
+See the [1.9.3 release notes](docs/release-notes/1.9.3.en.md).
 
 Zelyra 1.9.2 fixes user-function and function-value calls whose names match
 standard-library built-ins. See the [1.9.2 release notes](docs/release-notes/1.9.2.en.md).
