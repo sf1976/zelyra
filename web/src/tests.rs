@@ -8184,3 +8184,30 @@ fn guarded_state_machine_transition_enforces_predicate_and_reports_business_mess
     .unwrap();
     assert_eq!(cancelled, None);
 }
+
+#[test]
+fn typed_crud_guard_inherits_explicit_action_capabilities() {
+    for declared in [true, false] {
+        let capabilities = if declared { "uses Database(read)" } else { "" };
+        let source = format!(
+            r#"
+            table products {{ id: Id primary auto }}
+            crud Product -> products {{
+                action choose {{
+                    {capabilities}
+                    guard when unavailable() {{ error: "Unavailable" }}
+                    execute {{}}
+                }}
+            }}
+            fn unavailable() -> Bool uses Database(read) {{ return true }}
+            fn main() {{}}
+        "#
+        );
+        let program = zelyra_parser::parse(&zelyra_lexer::lex(&source).unwrap()).unwrap();
+        let (program, _) = zelyra_ast::lower_crud_action_functions_owned(program);
+        assert_eq!(
+            zelyra_runtime::check_capabilities(&program).is_ok(),
+            declared
+        );
+    }
+}

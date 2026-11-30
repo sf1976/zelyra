@@ -2704,3 +2704,5 @@ neuen verpflichtenden oder optionalen Architekturentscheidung aktualisiert.
 Release-Metadaten- und Bereitschaftsprüfungen sowie die vollständige GitHub-CI
 auf dem Merge-Commit bestanden. Das Release enthält geprüfte Linux- und
 Windows-Artefakte, SHA-256-Dateien, SPDX-SBOMs und Attestierungen.
+
+- 🧪 Lokale unveröffentlichte Korrektur: Typisierte CRUD-Guards übernehmen explizite Aktions-Capabilities; Regression prüft deklarierte und fehlende Datenbank-Leserechte. HTTP-Suite mit temporärer MariaDB für inaktive/archivierte Artikel bestanden (409, unveränderte Summen).
