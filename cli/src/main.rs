@@ -2501,6 +2501,26 @@ fn validate_view_properties(
 fn validate_page_data(path: &str, program: &zelyra_ast::Program) -> bool {
     let mut valid = true;
     for page in &program.pages {
+        if page.session_user_id && !page.requires_auth {
+            diagnostic(
+                path,
+                "E-VIEW-043",
+                "page session identity requires `requires auth`",
+                page.span.line,
+                page.span.column,
+            );
+            valid = false;
+        }
+        if page.session_user_id && page.data.is_empty() {
+            diagnostic(
+                path,
+                "E-VIEW-044",
+                "page session identity requires at least one typed page data query",
+                page.span.line,
+                page.span.column,
+            );
+            valid = false;
+        }
         if let Some(content_type) = &page.content_type {
             if let Err(message) = zelyra_web::validate_page_content_type(content_type) {
                 diagnostic(
@@ -2744,8 +2764,28 @@ fn validate_page_inputs(path: &str, program: &zelyra_ast::Program) -> bool {
     for page in &program.pages {
         let route_names =
             page_template_bindings(&page.path, &[], &[], page.page_size, false, false, &[]);
+        if page.session_user_id && route_names.contains_key("user_id") {
+            diagnostic(
+                path,
+                "E-VIEW-045",
+                "page route parameter `user_id` conflicts with the authenticated session identity",
+                page.span.line,
+                page.span.column,
+            );
+            valid = false;
+        }
         let mut names = HashSet::new();
         for input in &page.inputs {
+            if page.session_user_id && input.name == "user_id" {
+                diagnostic(
+                    path,
+                    "E-VIEW-045",
+                    "page input `user_id` conflicts with the authenticated session identity",
+                    input.span.line,
+                    input.span.column,
+                );
+                valid = false;
+            }
             if !names.insert(input.name.as_str()) {
                 diagnostic(
                     path,
@@ -11144,6 +11184,7 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
                     ty: input.ty.clone(),
                 })
                 .collect(),
+            session_user_id: page.session_user_id,
             page_size: page.page_size,
             sort_columns: page.sort.clone(),
             search_columns: page.search.clone(),

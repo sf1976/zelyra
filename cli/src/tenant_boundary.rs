@@ -355,7 +355,47 @@ pub(crate) fn validate_tenant_access_boundaries(
     }
     for page in &program.pages {
         for data in &page.data {
-            valid &= check_query(&data.query, data.span, None, None);
+            let membership_query = page
+                .session_user_id
+                .then(|| {
+                    let membership = program
+                        .auth
+                        .iter()
+                        .filter_map(|auth| auth.membership_table.as_deref())
+                        .find(|membership| {
+                            zelyra_database::sql::analyze_table_access(&data.query, &known_tables)
+                                .1
+                                .iter()
+                                .any(|access| access.table.eq_ignore_ascii_case(membership))
+                        })?;
+                    let membership_schema = schema
+                        .tables
+                        .iter()
+                        .find(|table| table.name.eq_ignore_ascii_case(membership))?;
+                    let tenant_table = membership_schema
+                        .foreign_keys
+                        .iter()
+                        .find(|foreign_key| foreign_key.column.eq_ignore_ascii_case("tenant_id"))?
+                        .referenced_table
+                        .as_str();
+                    Some((membership, tenant_table))
+                })
+                .flatten();
+            if let Some((membership, tenant_table)) = membership_query {
+                match zelyra_database::sql::verify_session_membership_page_select(
+                    &data.query,
+                    membership,
+                    tenant_table,
+                ) {
+                    Ok(()) => {}
+                    Err(reason) => {
+                        diagnostic_with_span(path, "E-TENANT-003", &reason, data.span);
+                        valid = false;
+                    }
+                }
+            } else {
+                valid &= check_query(&data.query, data.span, None, None);
+            }
         }
     }
     for tableview in &program.tableviews {

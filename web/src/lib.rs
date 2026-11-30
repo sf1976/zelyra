@@ -84,6 +84,7 @@ pub struct Route {
     pub search_columns: Vec<String>,
     pub filters: Vec<TableViewFilter>,
     pub data: Vec<RouteData>,
+    pub session_user_id: bool,
     pub requires_auth: bool,
     pub permissions: Vec<String>,
 }
@@ -2678,6 +2679,13 @@ impl WebApp {
                 self.database_url.as_deref(),
                 self.language_for_request(request),
                 &self.project_ui_catalogs,
+                self.routes
+                    .iter()
+                    .find(|route| {
+                        route.session_user_id && match_path(&route.path, &request.path).is_some()
+                    })
+                    .and_then(|_| session_from_request(self, request, self.database_url.as_deref()))
+                    .and_then(|session| session.user_id),
             );
         if response.status == 200 {
             if let Some(route) = self
@@ -6459,6 +6467,7 @@ impl Router {
             database_url,
             language,
             &ProjectUiCatalogs::default(),
+            None,
         )
     }
 
@@ -6469,6 +6478,7 @@ impl Router {
         database_url: Option<&str>,
         language: UiLanguage,
         project_catalogs: &ProjectUiCatalogs,
+        authenticated_user_id: Option<i64>,
     ) -> Response {
         if method != "GET" {
             return Response::html(405, "<h1>405 Method Not Allowed</h1>");
@@ -6501,7 +6511,13 @@ impl Router {
                         )
                     }
                 };
-                let data = match load_route_data(route, &params, &query_values, database_url) {
+                let data = match load_route_data(
+                    route,
+                    &params,
+                    &query_values,
+                    database_url,
+                    authenticated_user_id,
+                ) {
                     Ok(data) => data,
                     Err(RouteDataError::NotFound) => {
                         return Response::html(404, "<h1>404 Not Found</h1>");
@@ -6510,6 +6526,12 @@ impl Router {
                         return Response::html(
                             503,
                             "<h1>503 Service Unavailable</h1><p>Database is unavailable.</p>",
+                        );
+                    }
+                    Err(RouteDataError::Unauthenticated) => {
+                        return Response::html(
+                            401,
+                            "<h1>401 Unauthorized</h1><p>A signed-in user session is required.</p>",
                         );
                     }
                     Err(RouteDataError::Query) => {
@@ -14786,6 +14808,7 @@ fn decode_path_segment(segment: &str) -> Option<String> {
 enum RouteDataError {
     NotFound,
     DatabaseUnavailable,
+    Unauthenticated,
     Query,
     InvalidQuery(String),
 }
@@ -14801,6 +14824,7 @@ fn load_route_data(
     params: &HashMap<String, String>,
     query_values: &HashMap<String, String>,
     database_url: Option<&str>,
+    authenticated_user_id: Option<i64>,
 ) -> Result<LoadedRouteData, RouteDataError> {
     let mut bound_query_values = Vec::new();
     for input in &route.query {
@@ -14818,6 +14842,15 @@ fn load_route_data(
         };
         bound_query_values.push((input.name.clone(), value));
     }
+    let session_user_id = if route.session_user_id {
+        Some(
+            authenticated_user_id
+                .filter(|user_id| *user_id > 0)
+                .ok_or(RouteDataError::Unauthenticated)?,
+        )
+    } else {
+        None
+    };
     let mut loaded = LoadedRouteData::default();
     for input in &route.query {
         loaded.values.insert(
@@ -14867,6 +14900,9 @@ fn load_route_data(
             .map(|(name, value)| (name.clone(), QueryValue::String(value.clone())))
             .collect::<Vec<_>>();
         query_params.extend(bound_query_values.iter().cloned());
+        if let Some(user_id) = session_user_id {
+            query_params.push(("user_id".into(), QueryValue::Int(user_id)));
+        }
         if data.collection && route.page_size.is_some() && !loaded.values.contains_key("total") {
             let (count_source, count_parameters) = page_collection_query(
                 &query,

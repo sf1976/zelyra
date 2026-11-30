@@ -1172,9 +1172,31 @@ fn router() -> Router {
         search_columns: Vec::new(),
         filters: Vec::new(),
         data: Vec::new(),
+        session_user_id: false,
         requires_auth: false,
         permissions: Vec::new(),
     }])
+}
+
+#[test]
+fn page_session_identity_cannot_be_supplied_by_request_query() {
+    let response = Router::new(vec![Route {
+        path: "/tenants".into(),
+        html: "<h1>Tenants</h1>".into(),
+        query: Vec::new(),
+        page_size: None,
+        sort_columns: Vec::new(),
+        search_columns: Vec::new(),
+        filters: Vec::new(),
+        data: Vec::new(),
+        session_user_id: true,
+        requires_auth: true,
+        permissions: Vec::new(),
+    }])
+    .dispatch_with_database("GET", "/tenants?user_id=99", None);
+
+    assert_eq!(response.status, 401);
+    assert!(response.body.contains("signed-in user session is required"));
 }
 
 #[test]
@@ -2105,6 +2127,7 @@ fn locale_prefix_selects_catalog_for_shared_view_and_rejects_unknown_locale() {
         search_columns: Vec::new(),
         filters: Vec::new(),
         data: Vec::new(),
+        session_user_id: false,
         requires_auth: false,
         permissions: Vec::new(),
     };
@@ -2124,6 +2147,7 @@ fn locale_prefix_selects_catalog_for_shared_view_and_rejects_unknown_locale() {
             None,
             UiLanguage::English,
             &catalogs,
+            None,
         )
     };
     assert_eq!(render("/de/home").body, "<h1>Startseite</h1>");
@@ -2277,6 +2301,7 @@ fn default_shell_covers_standalone_forms_and_tableviews_but_not_custom_pages() {
         search_columns: Vec::new(),
         filters: Vec::new(),
         data: Vec::new(),
+        session_user_id: false,
         requires_auth: false,
         permissions: Vec::new(),
     };
@@ -2300,6 +2325,7 @@ fn dynamic_page_content_type_is_sent_and_rejects_header_injection() {
         search_columns: Vec::new(),
         filters: Vec::new(),
         data: Vec::new(),
+        session_user_id: false,
         requires_auth: false,
         permissions: Vec::new(),
     };
@@ -2396,6 +2422,7 @@ fn project_theme_css_is_linked_after_the_default_design_and_served_as_css() {
             search_columns: Vec::new(),
             filters: Vec::new(),
             data: Vec::new(),
+            session_user_id: false,
             requires_auth: false,
             permissions: Vec::new(),
         };
@@ -2485,6 +2512,7 @@ fn replacement_stylesheet_replaces_the_default_and_keeps_project_overrides_last(
         search_columns: Vec::new(),
         filters: Vec::new(),
         data: Vec::new(),
+        session_user_id: false,
         requires_auth: false,
         permissions: Vec::new(),
     };
@@ -2735,6 +2763,7 @@ fn applies_locale_catalog_theme_and_learning_mode_to_template_views() {
             search_columns: Vec::new(),
             filters: Vec::new(),
             data: Vec::new(),
+            session_user_id: false,
             requires_auth: false,
             permissions: Vec::new(),
         };
@@ -2780,6 +2809,7 @@ fn project_catalogs_override_markers_escape_html_and_fall_back_to_english() {
         search_columns: Vec::new(),
         filters: Vec::new(),
         data: Vec::new(),
+        session_user_id: false,
         requires_auth: false,
         permissions: Vec::new(),
     };
@@ -2819,6 +2849,7 @@ fn project_catalog_references_localize_component_properties_in_both_languages() 
         search_columns: Vec::new(),
         filters: Vec::new(),
         data: Vec::new(),
+        session_user_id: false,
         requires_auth: false,
         permissions: Vec::new(),
     };
@@ -3425,6 +3456,7 @@ fn host_allowlist_blocks_dns_rebinding_and_accepts_configured_hosts() {
         search_columns: Vec::new(),
         filters: Vec::new(),
         data: Vec::new(),
+        session_user_id: false,
         requires_auth: false,
         permissions: Vec::new(),
     };
@@ -3447,6 +3479,7 @@ fn host_allowlist_blocks_dns_rebinding_and_accepts_configured_hosts() {
             search_columns: Vec::new(),
             filters: Vec::new(),
             data: Vec::new(),
+            session_user_id: false,
             requires_auth: false,
             permissions: Vec::new(),
         }],
@@ -3481,6 +3514,7 @@ fn forwarded_host_never_overrides_the_allowlisted_request_host() {
             search_columns: Vec::new(),
             filters: Vec::new(),
             data: Vec::new(),
+            session_user_id: false,
             requires_auth: false,
             permissions: Vec::new(),
         }],
@@ -3521,6 +3555,7 @@ fn host_allowlist_rejects_missing_host_for_browser_requests_and_invalid_config()
         search_columns: Vec::new(),
         filters: Vec::new(),
         data: Vec::new(),
+        session_user_id: false,
         requires_auth: false,
         permissions: Vec::new(),
     };
@@ -3732,6 +3767,7 @@ fn validates_page_pagination_state_and_wraps_sql_safely() {
         search_columns: Vec::new(),
         filters: Vec::new(),
         data: Vec::new(),
+        session_user_id: false,
         requires_auth: false,
         permissions: Vec::new(),
     };
@@ -3869,6 +3905,7 @@ fn renders_page_query_controls_and_preserves_state() {
             collection: true,
             optional: false,
         }],
+        session_user_id: false,
         requires_auth: false,
         permissions: Vec::new(),
     };
@@ -3939,6 +3976,7 @@ fn public_files_are_served_as_bytes_with_safe_path_and_method_rules() {
             search_columns: Vec::new(),
             filters: Vec::new(),
             data: Vec::new(),
+            session_user_id: false,
             requires_auth: false,
             permissions: Vec::new(),
         }],
@@ -4195,6 +4233,7 @@ fn a_slow_connection_does_not_block_another_http_connection() {
             search_columns: Vec::new(),
             filters: Vec::new(),
             data: Vec::new(),
+            session_user_id: false,
             requires_auth: false,
             permissions: Vec::new(),
         }],
@@ -6803,6 +6842,7 @@ fn database_capability_denies_page_data_before_database_access() {
             collection: false,
             optional: false,
         }],
+        session_user_id: false,
         requires_auth: false,
         permissions: Vec::new(),
     };
@@ -6864,6 +6904,7 @@ fn protects_routes_with_authentication_and_permissions() {
         search_columns: Vec::new(),
         filters: Vec::new(),
         data: Vec::new(),
+        session_user_id: false,
         requires_auth: true,
         permissions: vec!["admin.view".into()],
     };
@@ -6887,6 +6928,7 @@ fn protects_routes_with_authentication_and_permissions() {
             search_columns: Vec::new(),
             filters: Vec::new(),
             data: Vec::new(),
+            session_user_id: false,
             requires_auth: true,
             permissions: vec!["admin.delete".into()],
         }],

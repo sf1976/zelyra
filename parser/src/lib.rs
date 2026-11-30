@@ -2095,6 +2095,7 @@ impl<'a> Parser<'a> {
         let mut search = Vec::new();
         let mut filters = Vec::new();
         let mut data = Vec::new();
+        let mut session_user_id = false;
         let mut requires_auth = false;
         let mut permissions = Vec::new();
         self.skip_newlines();
@@ -2115,6 +2116,17 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.expect(TokenKind::RBrace, "`}` after page input")?;
+            } else if matches!(&self.current().kind, TokenKind::Ident(name) if name == "session") {
+                self.advance();
+                self.expect(TokenKind::LBrace, "`{` after page session")?;
+                let (identity, _) = self.ident("session identity")?;
+                if identity != "user_id" {
+                    return self.error("page session currently supports only `user_id`");
+                }
+                self.expect(TokenKind::RBrace, "`}` after page session")?;
+                if std::mem::replace(&mut session_user_id, true) {
+                    return self.error("page session `user_id` may only be declared once");
+                }
             } else if self.at(&TokenKind::View) {
                 self.advance();
                 self.expect(TokenKind::Colon, "`:` after `view`")?;
@@ -2250,6 +2262,7 @@ impl<'a> Parser<'a> {
             search,
             filters,
             data,
+            session_user_id,
             requires_auth,
             permissions,
             span: start.join(end),
@@ -6333,6 +6346,23 @@ mod tests {
         assert_eq!(program.pages.len(), 1);
         assert_eq!(program.pages[0].path, "/hello/{name}");
         assert!(program.pages[0].html.contains("{name}"));
+    }
+
+    #[test]
+    fn parses_authenticated_page_session_identity() {
+        let source = r#"
+            page "/tenants" {
+                requires auth
+                session { user_id }
+                load tenants = sql<Tenant[]> {
+                    SELECT id, name FROM tenants WHERE owner_id = :user_id
+                }
+                html { <h1>Tenants</h1> }
+            }
+        "#;
+        let program = parse(&lex(source).unwrap()).unwrap();
+        assert!(program.pages[0].requires_auth);
+        assert!(program.pages[0].session_user_id);
     }
 
     #[test]

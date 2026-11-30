@@ -817,6 +817,9 @@ pub struct PageDef {
     pub search: Vec<String>,
     pub filters: Vec<String>,
     pub data: Vec<PageDataDef>,
+    /// Injects the authenticated session's user id as the protected `:user_id`
+    /// SQL parameter for page data queries. The value is never request input.
+    pub session_user_id: bool,
     pub requires_auth: bool,
     pub permissions: Vec<String>,
     pub span: Span,

@@ -471,6 +471,9 @@ pub fn check_program(program: &zelyra_ast::Program, schema: &Schema) -> Result<(
         for input in &page.inputs {
             environment.insert(input.name.clone(), input.ty.clone());
         }
+        if page.session_user_id {
+            environment.insert("user_id".into(), Type::Int);
+        }
         for data in &page.data {
             if let Some(record_name) = result_record_name(&data.result_type) {
                 if let Some(record) = program
@@ -3420,6 +3423,221 @@ pub fn verify_tenant_scoped_sql(
     verify_tenant_scoped_inner(query, tenant_tables, param_types, true)
 }
 
+/// Verify the narrow page query used to list a signed-in user's active tenant
+/// memberships. It must join the configured membership table directly to its
+/// tenant table, bind the membership `user_id` to the server-injected
+/// `:user_id`, and require `active = true`. Aliases, extra tables, subqueries,
+/// and additional predicates are intentionally unsupported here.
+pub fn verify_session_membership_page_select(
+    query: &str,
+    membership_table: &str,
+    tenant_table: &str,
+) -> Result<(), String> {
+    let known_tables = vec![membership_table.to_owned(), tenant_table.to_owned()];
+    let (operation, accesses) = analyze_table_access(query, &known_tables);
+    if !operation
+        .as_deref()
+        .is_some_and(|operation| operation.eq_ignore_ascii_case("SELECT"))
+    {
+        return Err("session membership page data must be a read-only SELECT".into());
+    }
+    if accesses.len() != 2
+        || accesses.iter().any(|access| {
+            access.mode != SqlAccessMode::Read
+                || access.table.is_empty()
+                || !known_tables
+                    .iter()
+                    .any(|table| table.eq_ignore_ascii_case(&access.table))
+        })
+        || !accesses
+            .iter()
+            .any(|access| access.table.eq_ignore_ascii_case(membership_table))
+        || !accesses
+            .iter()
+            .any(|access| access.table.eq_ignore_ascii_case(tenant_table))
+    {
+        return Err(
+            "session membership page data may read only the membership and tenant tables".into(),
+        );
+    }
+    if has_quoted_identifier_outside_strings(query) {
+        return Err("quoted identifiers are not supported in session membership page data".into());
+    }
+
+    let tokens = tokenize(query);
+    reject_nested_subqueries_or_set_ops(&tokens, false)?;
+    let direct_inner_join = [
+        vec![
+            SqlToken::Word("FROM".into()),
+            SqlToken::Word(membership_table.into()),
+            SqlToken::Word("INNER".into()),
+            SqlToken::Word("JOIN".into()),
+            SqlToken::Word(tenant_table.into()),
+            SqlToken::Word("ON".into()),
+            SqlToken::Word(tenant_table.into()),
+            SqlToken::Dot,
+            SqlToken::Word("id".into()),
+            SqlToken::Operator("=".into()),
+            SqlToken::Word(membership_table.into()),
+            SqlToken::Dot,
+            SqlToken::Word("tenant_id".into()),
+        ],
+        vec![
+            SqlToken::Word("FROM".into()),
+            SqlToken::Word(membership_table.into()),
+            SqlToken::Word("JOIN".into()),
+            SqlToken::Word(tenant_table.into()),
+            SqlToken::Word("ON".into()),
+            SqlToken::Word(tenant_table.into()),
+            SqlToken::Dot,
+            SqlToken::Word("id".into()),
+            SqlToken::Operator("=".into()),
+            SqlToken::Word(membership_table.into()),
+            SqlToken::Dot,
+            SqlToken::Word("tenant_id".into()),
+        ],
+    ]
+    .iter()
+    .any(|sequence| {
+        tokens.windows(sequence.len()).any(|window| {
+            window
+                .iter()
+                .zip(sequence)
+                .all(|(found, expected)| match (found, expected) {
+                    (SqlToken::Word(found), SqlToken::Word(expected)) => {
+                        found.eq_ignore_ascii_case(expected)
+                    }
+                    _ => found == expected,
+                })
+        })
+    });
+    let reverse_join = [
+        vec![
+            SqlToken::Word("FROM".into()),
+            SqlToken::Word(membership_table.into()),
+            SqlToken::Word("INNER".into()),
+            SqlToken::Word("JOIN".into()),
+            SqlToken::Word(tenant_table.into()),
+            SqlToken::Word("ON".into()),
+            SqlToken::Word(membership_table.into()),
+            SqlToken::Dot,
+            SqlToken::Word("tenant_id".into()),
+            SqlToken::Operator("=".into()),
+            SqlToken::Word(tenant_table.into()),
+            SqlToken::Dot,
+            SqlToken::Word("id".into()),
+        ],
+        vec![
+            SqlToken::Word("FROM".into()),
+            SqlToken::Word(membership_table.into()),
+            SqlToken::Word("JOIN".into()),
+            SqlToken::Word(tenant_table.into()),
+            SqlToken::Word("ON".into()),
+            SqlToken::Word(membership_table.into()),
+            SqlToken::Dot,
+            SqlToken::Word("tenant_id".into()),
+            SqlToken::Operator("=".into()),
+            SqlToken::Word(tenant_table.into()),
+            SqlToken::Dot,
+            SqlToken::Word("id".into()),
+        ],
+    ]
+    .iter()
+    .any(|sequence| {
+        tokens.windows(sequence.len()).any(|window| {
+            window
+                .iter()
+                .zip(sequence)
+                .all(|(found, expected)| match (found, expected) {
+                    (SqlToken::Word(found), SqlToken::Word(expected)) => {
+                        found.eq_ignore_ascii_case(expected)
+                    }
+                    _ => found == expected,
+                })
+        })
+    });
+    if !direct_inner_join && !reverse_join {
+        return Err(format!(
+            "session membership query must join `{membership_table}.tenant_id` to `{tenant_table}.id`"
+        ));
+    }
+
+    let where_index = tokens
+        .iter()
+        .position(
+            |token| matches!(token, SqlToken::Word(word) if word.eq_ignore_ascii_case("WHERE")),
+        )
+        .ok_or_else(|| "session membership query requires a WHERE clause".to_owned())?;
+    let where_end = tokens[where_index + 1..]
+        .iter()
+        .position(|token| {
+            matches!(token, SqlToken::Word(word) if ["GROUP", "ORDER", "LIMIT", "OFFSET", "FOR", "LOCK"].iter().any(|clause| word.eq_ignore_ascii_case(clause)))
+        })
+        .map_or(tokens.len(), |offset| where_index + 1 + offset);
+    let predicate = &tokens[where_index + 1..where_end];
+    let mut conjuncts = Vec::new();
+    let mut start = 0;
+    for (index, token) in predicate.iter().enumerate() {
+        if matches!(token, SqlToken::Word(word) if word.eq_ignore_ascii_case("AND")) {
+            conjuncts.push(&predicate[start..index]);
+            start = index + 1;
+        }
+        if matches!(token, SqlToken::Word(word) if word.eq_ignore_ascii_case("OR") || word.eq_ignore_ascii_case("NOT"))
+            || matches!(token, SqlToken::OpenParen | SqlToken::CloseParen)
+        {
+            return Err("session membership filters must use simple conjunctive predicates".into());
+        }
+    }
+    conjuncts.push(&predicate[start..]);
+    let user_filter = |term: &[SqlToken]| {
+        matches!(term,
+            [SqlToken::Word(table), SqlToken::Dot, SqlToken::Word(column), SqlToken::Operator(op), SqlToken::Parameter(param)]
+                if table.eq_ignore_ascii_case(membership_table)
+                    && column.eq_ignore_ascii_case("user_id")
+                    && op == "="
+                    && param == "user_id")
+            || matches!(term,
+                [SqlToken::Parameter(param), SqlToken::Operator(op), SqlToken::Word(table), SqlToken::Dot, SqlToken::Word(column)]
+                    if table.eq_ignore_ascii_case(membership_table)
+                        && column.eq_ignore_ascii_case("user_id")
+                        && op == "="
+                        && param == "user_id")
+    };
+    let active_filter = |term: &[SqlToken]| {
+        matches!(term,
+            [SqlToken::Word(table), SqlToken::Dot, SqlToken::Word(column), SqlToken::Operator(op), SqlToken::Word(value)]
+                if table.eq_ignore_ascii_case(membership_table)
+                    && column.eq_ignore_ascii_case("active")
+                    && op == "="
+                    && value.eq_ignore_ascii_case("true"))
+            || matches!(term,
+                [SqlToken::Word(value), SqlToken::Operator(op), SqlToken::Word(table), SqlToken::Dot, SqlToken::Word(column)]
+                    if table.eq_ignore_ascii_case(membership_table)
+                        && column.eq_ignore_ascii_case("active")
+                        && op == "="
+                        && value.eq_ignore_ascii_case("true"))
+    };
+    if conjuncts.len() != 2
+        || !conjuncts.iter().any(|term| user_filter(term))
+        || !conjuncts.iter().any(|term| active_filter(term))
+    {
+        return Err(
+            "session membership query must require `user_id = :user_id` and `active = true`".into(),
+        );
+    }
+    let param_types = HashMap::from([("user_id".into(), Type::Int)]);
+    verify_tenant_scoped_select(
+        query,
+        &[TenantScopeRequirement {
+            table: membership_table.into(),
+            column: "user_id".into(),
+            tenant_type: Type::Int,
+        }],
+        Some(&param_types),
+    )?;
+    Ok(())
+}
+
 fn verify_tenant_scoped_inner(
     query: &str,
     tenant_tables: &[TenantScopeRequirement],
@@ -4707,6 +4925,64 @@ mod tests {
         .unwrap())
         .unwrap();
         assert!(check_program(&program, &source_schema()).is_ok());
+    }
+
+    #[test]
+    fn checks_authenticated_page_identity_as_a_typed_sql_parameter() {
+        let source = r#"
+            table tenants { id: Id primary auto name: String(100) required }
+            table tenant_memberships {
+                id: Id primary auto
+                user_id: Id required
+                tenant_id: Id required
+                active: Bool required
+            }
+            struct TenantOption { id: Id name: String }
+            page "/" {
+                requires auth
+                session { user_id }
+                load tenants = sql<TenantOption[]> {
+                    SELECT tenants.id, tenants.name
+                    FROM tenant_memberships
+                    INNER JOIN tenants ON tenants.id = tenant_memberships.tenant_id
+                    WHERE tenant_memberships.user_id = :user_id
+                      AND tenant_memberships.active = true
+                }
+                html { <h1>Tenants</h1> }
+            }
+        "#;
+        let program = parse(&lex(source).unwrap()).unwrap();
+        let schema = build_schema(&program).unwrap();
+        assert!(program.pages[0].session_user_id);
+        assert!(check_program(&program, &schema).is_ok());
+    }
+
+    #[test]
+    fn verifies_only_direct_active_membership_session_page_queries() {
+        let query = "SELECT tenants.id, tenants.name FROM tenant_memberships INNER JOIN tenants ON tenants.id = tenant_memberships.tenant_id WHERE tenant_memberships.user_id = :user_id AND tenant_memberships.active = true ORDER BY tenants.name";
+        assert!(
+            verify_session_membership_page_select(query, "tenant_memberships", "tenants").is_ok()
+        );
+
+        let unscoped = query.replace(
+            "tenant_memberships.user_id = :user_id AND ",
+            "tenant_memberships.user_id = 7 AND ",
+        );
+        assert!(
+            verify_session_membership_page_select(&unscoped, "tenant_memberships", "tenants")
+                .is_err()
+        );
+
+        let permissive = query.replace(
+            "AND tenant_memberships.active = true",
+            "OR tenant_memberships.active = true",
+        );
+        assert!(verify_session_membership_page_select(
+            &permissive,
+            "tenant_memberships",
+            "tenants"
+        )
+        .is_err());
     }
 
     #[test]
