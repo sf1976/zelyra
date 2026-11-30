@@ -7383,30 +7383,39 @@ fn dispatch_form_with_language(
     if errors.is_empty() {
         if let (Some(program), Some(table_name)) = (validation_program, form.form.table.as_deref())
         {
-            let mut validation_values = values.clone();
-            if let (Some(tenant_context), Some(table)) = (
-                tenant_context,
-                program.tables.iter().find(|table| table.name == table_name),
-            ) {
-                if let Some(scope) = &table.tenant_scope {
-                    validation_values
-                        .entry(scope.column.clone())
-                        .or_insert_with(|| tenant_context.tenant_id.to_string());
+            let defer_validation_to_transaction = form.table.as_ref().is_some_and(|table| {
+                !is_edit_form(form)
+                    && table
+                        .columns
+                        .iter()
+                        .any(|column| column.auto_sequence.is_some())
+            });
+            if !defer_validation_to_transaction {
+                let mut validation_values = values.clone();
+                if let (Some(tenant_context), Some(table)) = (
+                    tenant_context,
+                    program.tables.iter().find(|table| table.name == table_name),
+                ) {
+                    if let Some(scope) = &table.tenant_scope {
+                        validation_values
+                            .entry(scope.column.clone())
+                            .or_insert_with(|| tenant_context.tenant_id.to_string());
+                    }
                 }
-            }
-            match evaluate_table_validations(
-                program,
-                table_validation_functions,
-                table_name,
-                &validation_values,
-            ) {
-                Ok(validation_errors) => errors.extend(validation_errors),
-                Err(error) => {
-                    eprintln!("zelyra web: table validation could not be evaluated: {error}");
-                    return Response::html(
-                        500,
-                        "<h1>500 Internal Server Error</h1><p>Table validation could not be evaluated.</p>",
-                    );
+                match evaluate_table_validations(
+                    program,
+                    table_validation_functions,
+                    table_name,
+                    &validation_values,
+                ) {
+                    Ok(validation_errors) => errors.extend(validation_errors),
+                    Err(error) => {
+                        eprintln!("zelyra web: table validation could not be evaluated: {error}");
+                        return Response::html(
+                            500,
+                            "<h1>500 Internal Server Error</h1><p>Table validation could not be evaluated.</p>",
+                        );
+                    }
                 }
             }
         }
@@ -13598,6 +13607,7 @@ fn execute_form_action_with_children(
                 });
             }
         }
+        let mut generated_sequence_values = HashMap::new();
         if !is_edit_form(form) {
             if let Some(table) = &form.table {
                 for column in table.columns.iter().filter(|column| column.auto_sequence.is_some()) {
@@ -13645,6 +13655,7 @@ fn execute_form_action_with_children(
                         },
                         0,
                     )?;
+                    generated_sequence_values.insert(column.name.clone(), generated.clone());
                     let mut found_parameter = false;
                     for parameter in queries
                         .iter_mut()
@@ -13659,6 +13670,43 @@ fn execute_form_action_with_children(
                             message: format!("auto_sequence field `{}` is not present in the create query", column.name),
                         });
                     }
+                }
+            }
+        }
+        if !generated_sequence_values.is_empty() {
+            if let (Some(program), Some(table_name)) =
+                (validation_program, form.form.table.as_deref())
+            {
+                let mut validation_values = values.clone();
+                validation_values.extend(generated_sequence_values);
+                if let (Some(context), Some(table)) = (
+                    tenant_context,
+                    program.tables.iter().find(|table| table.name == table_name),
+                ) {
+                    if let Some(scope) = &table.tenant_scope {
+                        validation_values
+                            .entry(scope.column.clone())
+                            .or_insert_with(|| context.tenant_id.to_string());
+                    }
+                }
+                let errors = evaluate_table_validations(
+                    program,
+                    table_validation_functions,
+                    table_name,
+                    &validation_values,
+                )
+                .map_err(|message| zelyra_database::DatabaseError { message })?;
+                if !errors.is_empty() {
+                    return Err(zelyra_database::DatabaseError {
+                        message: format!(
+                            "ZELYRA_CHILD_VALIDATION: {}",
+                            errors
+                                .iter()
+                                .map(|error| error.message.as_str())
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        ),
+                    });
                 }
             }
         }

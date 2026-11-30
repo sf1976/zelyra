@@ -1,5 +1,13 @@
 ## Unreleased
 
+## 1.9.5 — Transactional Auto-Sequence Validation
+
+- Validate table rules against generated `auto_sequence` values inside the
+  create transaction; a rejected value rolls back its allocation. /
+  Tabellenregeln mit generierten `auto_sequence`-Werten innerhalb der
+  Erstelltransaktion prüfen; bei Ablehnung wird auch die Nummernvergabe
+  zurückgerollt.
+
 ## 1.9.4 — Typed CRUD Relationship Actions
 
 - Pass relationship keys as `Id` or `Id?` to typed CRUD actions and load action

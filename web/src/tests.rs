@@ -388,6 +388,33 @@ fn table_validation_predicate_runs_before_form_writes_and_returns_declared_messa
 }
 
 #[test]
+fn table_validation_accepts_a_generated_auto_sequence_value() {
+    let source = r#"
+        table invoices {
+            invoice_date: Date required
+            invoice_number: String(32) required auto_sequence("KD-{0001}")
+            validate {
+                invoice_number == "KD-0001": "Generated invoice number is invalid."
+            }
+        }
+        fn main() {}
+    "#;
+    let program = zelyra_parser::parse(&zelyra_lexer::lex(source).unwrap()).unwrap();
+    zelyra_runtime::check(&program).expect("the rule is statically checked");
+    let (lowered, mappings) = zelyra_ast::lower_table_validation_functions(&program);
+    let values = HashMap::from([
+        ("invoice_date".to_owned(), "2026-11-30".to_owned()),
+        ("invoice_number".to_owned(), "KD-0001".to_owned()),
+    ]);
+
+    assert!(
+        evaluate_table_validations(&lowered, &mappings, "invoices", &values)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn computed_table_columns_are_recalculated_and_replace_submitted_values() {
     let source = r#"
         table invoice_items {
