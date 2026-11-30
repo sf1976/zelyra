@@ -5066,6 +5066,7 @@ fn dispatch_auth_admin(
                     &data.users,
                     &data.assignments,
                     &data.permissions,
+                    &data.memberships,
                     &data.audit,
                     &data.sessions,
                     app.ui_language,
@@ -5091,8 +5092,38 @@ struct AuthAdminData {
     users: Vec<Vec<String>>,
     assignments: Vec<Vec<String>>,
     permissions: Vec<Vec<String>>,
+    memberships: Vec<Vec<String>>,
     audit: Vec<Vec<String>>,
     sessions: Vec<Vec<String>>,
+}
+
+fn auth_admin_membership_tables(
+    auth: &AuthRoute,
+) -> Result<Option<(&zelyra_database::Table, &zelyra_database::Table)>, String> {
+    let Some(membership_name) = auth.membership_table.as_deref() else {
+        return Ok(None);
+    };
+    let membership = auth
+        .schema
+        .tables
+        .iter()
+        .find(|table| table.name.eq_ignore_ascii_case(membership_name))
+        .ok_or_else(|| format!("membership table `{membership_name}` is missing from schema"))?;
+    let tenant_name = membership
+        .foreign_keys
+        .iter()
+        .find(|foreign_key| foreign_key.column.eq_ignore_ascii_case("tenant_id"))
+        .map(|foreign_key| foreign_key.referenced_table.as_str())
+        .ok_or_else(|| {
+            format!("membership table `{membership_name}` has no tenant_id foreign key")
+        })?;
+    let tenant = auth
+        .schema
+        .tables
+        .iter()
+        .find(|table| table.name.eq_ignore_ascii_case(tenant_name))
+        .ok_or_else(|| format!("tenant table `{tenant_name}` is missing from schema"))?;
+    Ok(Some((membership, tenant)))
 }
 
 fn execute_auth_admin_mutation(
@@ -5335,6 +5366,35 @@ fn load_auth_admin_data(auth: &AuthRoute, database_url: &str) -> Result<AuthAdmi
     )
     .map_err(|error| error.to_string())?
     .rows;
+    let memberships = if let Some((membership, tenant)) = auth_admin_membership_tables(auth)? {
+        let active = if membership
+            .columns
+            .iter()
+            .any(|column| column.name == "active")
+        {
+            "m.active"
+        } else {
+            "true"
+        };
+        let tenant_name = relation_display_column(tenant);
+        zelyra_database::execute_mariadb_query(
+            database_url,
+            &format!(
+                "SELECT m.user_id, u.email, m.tenant_id, t.{}, {} FROM {} AS m INNER JOIN {} AS u ON u.id = m.user_id INNER JOIN {} AS t ON t.id = m.tenant_id ORDER BY u.email, t.{}, m.tenant_id",
+                quote_identifier(tenant_name),
+                active,
+                quote_identifier(&membership.name),
+                quote_identifier(&auth.table),
+                quote_identifier(&tenant.name),
+                quote_identifier(tenant_name),
+            ),
+            Vec::new(),
+        )
+        .map_err(|error| error.to_string())?
+        .rows
+    } else {
+        Vec::new()
+    };
     let audit = if let Some(audit_table) = auth.audit_table.as_deref() {
         zelyra_database::execute_mariadb_query(
             database_url,
@@ -5369,6 +5429,7 @@ fn load_auth_admin_data(auth: &AuthRoute, database_url: &str) -> Result<AuthAdmi
         users,
         assignments,
         permissions,
+        memberships,
         audit,
         sessions,
     })
@@ -5402,6 +5463,9 @@ fn dispatch_auth_admin_post(
     let user_id = input
         .get("user_id")
         .and_then(|value| value.parse::<i64>().ok());
+    let tenant_id = input
+        .get("tenant_id")
+        .and_then(|value| value.parse::<i64>().ok());
     let Some(roles_table) = auth.roles_table.as_deref() else {
         return Response::html(500, "<h1>500 Internal Server Error</h1>");
     };
@@ -5415,6 +5479,105 @@ fn dispatch_auth_admin_post(
         .find(|table| table.name == auth.table)
         .is_some_and(|table| table.columns.iter().any(|column| column.name == "active"));
     let result = match operation {
+        "grant_membership" | "revoke_membership" => {
+            let Some(user_id) = user_id.filter(|id| *id > 0) else {
+                return Response::html(
+                    422,
+                    "<h1>422 Unprocessable Entity</h1><p>A valid user ID is required.</p>",
+                );
+            };
+            let Some(tenant_id) = tenant_id.filter(|id| *id > 0) else {
+                return Response::html(
+                    422,
+                    "<h1>422 Unprocessable Entity</h1><p>A valid tenant ID is required.</p>",
+                );
+            };
+            let Some((membership, tenant)) = (match auth_admin_membership_tables(auth) {
+                Ok(tables) => tables,
+                Err(error) => {
+                    eprintln!("zelyra web: membership administration schema failed: {error}");
+                    return Response::html(409, "<h1>409 Conflict</h1>");
+                }
+            }) else {
+                return Response::html(
+                    409,
+                    "<h1>409 Conflict</h1><p>Tenant membership administration is not configured.</p>",
+                );
+            };
+            let membership_name = quote_identifier(&membership.name);
+            let has_active = membership
+                .columns
+                .iter()
+                .any(|column| column.name == "active");
+            let params = || {
+                vec![
+                    ("user_id".into(), zelyra_database::QueryValue::Int(user_id)),
+                    (
+                        "tenant_id".into(),
+                        zelyra_database::QueryValue::Int(tenant_id),
+                    ),
+                ]
+            };
+            let (queries, event) = if operation == "grant_membership" {
+                let mut queries = Vec::new();
+                if has_active {
+                    queries.push(zelyra_database::Query {
+                        sql: format!(
+                            "UPDATE {membership_name} SET active = true WHERE user_id = :user_id AND tenant_id = :tenant_id"
+                        ),
+                        params: params(),
+                    });
+                }
+                let (columns, values) = if has_active {
+                    ("user_id, tenant_id, active", ":user_id, :tenant_id, true")
+                } else {
+                    ("user_id, tenant_id", ":user_id, :tenant_id")
+                };
+                let duplicate_update = if has_active {
+                    "active = true"
+                } else {
+                    "user_id = VALUES(user_id)"
+                };
+                queries.push(zelyra_database::Query {
+                    sql: format!(
+                        "INSERT INTO {membership_name} ({columns}) SELECT {values} FROM DUAL WHERE EXISTS (SELECT 1 FROM {} WHERE id = :user_id) AND EXISTS (SELECT 1 FROM {} WHERE id = :tenant_id) AND NOT EXISTS (SELECT 1 FROM {membership_name} WHERE user_id = :user_id AND tenant_id = :tenant_id) ON DUPLICATE KEY UPDATE {duplicate_update}",
+                        quote_identifier(&auth.table),
+                        quote_identifier(&tenant.name),
+                    ),
+                    params: params(),
+                });
+                (queries, "tenant.membership_grant")
+            } else if has_active {
+                (
+                    vec![zelyra_database::Query {
+                        sql: format!(
+                            "UPDATE {membership_name} SET active = false WHERE user_id = :user_id AND tenant_id = :tenant_id"
+                        ),
+                        params: params(),
+                    }],
+                    "tenant.membership_revoke",
+                )
+            } else {
+                (
+                    vec![zelyra_database::Query {
+                        sql: format!(
+                            "DELETE FROM {membership_name} WHERE user_id = :user_id AND tenant_id = :tenant_id"
+                        ),
+                        params: params(),
+                    }],
+                    "tenant.membership_revoke",
+                )
+            };
+            execute_auth_admin_mutation(
+                auth,
+                database_url,
+                queries,
+                actor_user_id,
+                event,
+                Some(user_id),
+                &format!("tenant_id={tenant_id}"),
+            )
+        }
         "revoke_session" => {
             let Some(session_table) = administrable_session_table(auth) else {
                 return Response::html(
@@ -5880,11 +6043,13 @@ fn dispatch_auth_admin_post(
     Response::redirect(auth.admin_path.as_deref().unwrap_or("/"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_auth_admin(
     auth: &AuthRoute,
     users: &[Vec<String>],
     assignments: &[Vec<String>],
     permissions: &[Vec<String>],
+    memberships: &[Vec<String>],
     audit: &[Vec<String>],
     sessions: &[Vec<String>],
     language: UiLanguage,
@@ -6008,6 +6173,33 @@ fn render_auth_admin(
                 tr(language, "auth.revoke"),
             ));
         }
+    }
+    if auth.membership_table.is_some() {
+        html.push_str("</table><h2>Tenant memberships</h2><form method=\"post\" action=\"");
+        html.push_str(&path);
+        html.push_str("\"><input type=\"hidden\" name=\"_zelyra_csrf\" value=\"");
+        html.push_str(&csrf);
+        html.push_str("\"><input type=\"hidden\" name=\"operation\" value=\"grant_membership\"><label>User ID</label><input name=\"user_id\" type=\"number\" min=\"1\" required><label>Tenant ID</label><input name=\"tenant_id\" type=\"number\" min=\"1\" required><button type=\"submit\">Grant membership</button></form><table><tr><th>User</th><th>Tenant</th><th>Status</th><th>Action</th></tr>");
+        for row in memberships {
+            if let (Some(user_id), Some(email), Some(tenant_id), Some(tenant_name), Some(active)) =
+                (row.first(), row.get(1), row.get(2), row.get(3), row.get(4))
+            {
+                let is_active = matches!(active.as_str(), "1" | "true" | "TRUE");
+                html.push_str(&format!(
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td><form method=\"post\" action=\"{}\"><input type=\"hidden\" name=\"_zelyra_csrf\" value=\"{}\"><input type=\"hidden\" name=\"operation\" value=\"{}\"><input type=\"hidden\" name=\"user_id\" value=\"{}\"><input type=\"hidden\" name=\"tenant_id\" value=\"{}\"><button type=\"submit\">{}</button></form></td></tr>",
+                    html_escape(email),
+                    html_escape(tenant_name),
+                    if is_active { "active" } else { "inactive" },
+                    path,
+                    csrf,
+                    if is_active { "revoke_membership" } else { "grant_membership" },
+                    html_escape(user_id),
+                    html_escape(tenant_id),
+                    if is_active { "Revoke" } else { "Activate" },
+                ));
+            }
+        }
+        html.push_str("</table>");
     }
     if auth.audit_table.is_some() {
         html.push_str("</table><h2>");

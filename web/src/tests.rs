@@ -5535,7 +5535,7 @@ fn session_administration_preserves_legacy_tables_and_escapes_rows() {
     };
     assert!(administrable_session_table(&auth).is_none());
     assert!(
-        !render_auth_admin(&auth, &[], &[], &[], &[], &[], UiLanguage::English)
+        !render_auth_admin(&auth, &[], &[], &[], &[], &[], &[], UiLanguage::English)
             .contains("revoke_session")
     );
     auth.schema.tables[0].columns.push(zelyra_database::Column {
