@@ -1248,7 +1248,7 @@ pub fn build_crud_action_functions(program: &Program) -> (Vec<Function>, Vec<Cru
                     type_params: Vec::new(),
                     params,
                     return_type: Some(Type::Bool),
-                    capabilities: Vec::new(),
+                    capabilities: action.capabilities.clone(),
                     requires: Vec::new(),
                     ensures: Vec::new(),
                     body: Block {

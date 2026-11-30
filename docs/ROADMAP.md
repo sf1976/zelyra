@@ -31,6 +31,8 @@ The current stable release is
 historical planning and evidence; they do not by themselves define current
 release targets. Longer-term ideas remain in the post-1.0 evolution section.
 
+- 🧪 Local unreleased correction: typed CRUD guards inherit explicit action capabilities; regression covers declared and missing database read effects. Disposable MariaDB HTTP suite passed for inactive/archived catalog items (409, unchanged totals).
+
 ## Binding Master Roadmap (`1.7.0 → 3.0.0`)
 
 This sequence is the authoritative, strategically closed schedule for all active
