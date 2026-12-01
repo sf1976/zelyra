@@ -5605,12 +5605,14 @@ fn dispatch_tenant_auth_admin_post(
             auth,
             database_url,
             queries,
-            actor_user_id,
-            event,
-            target,
-            details,
-            tenant_id,
-            None,
+            TenantAuthAdminMutation {
+                actor_user_id,
+                action: event,
+                target_user_id: target,
+                details,
+                tenant_id,
+                removal_guard: None,
+            },
         )
     };
     let audit_guarded = |queries,
@@ -5622,12 +5624,14 @@ fn dispatch_tenant_auth_admin_post(
             auth,
             database_url,
             queries,
-            actor_user_id,
-            event,
-            target,
-            details,
-            tenant_id,
-            Some(guard),
+            TenantAuthAdminMutation {
+                actor_user_id,
+                action: event,
+                target_user_id: target,
+                details,
+                tenant_id,
+                removal_guard: Some(guard),
+            },
         )
     };
     let result = match operation {
@@ -5886,7 +5890,7 @@ fn dispatch_tenant_auth_admin_post(
             "<h1>409 Conflict</h1><p>The change could not be applied.</p>",
         );
     }
-    Response::redirect(&append_tenant_selector(
+    Response::redirect(append_tenant_selector(
         auth.admin_path.as_deref().unwrap_or("/"),
         tenant_id,
     ))
@@ -5979,17 +5983,29 @@ enum TenantAdminRemovalGuard {
     Membership { user_id: i64 },
 }
 
+struct TenantAuthAdminMutation<'a> {
+    actor_user_id: i64,
+    action: &'a str,
+    target_user_id: Option<i64>,
+    details: &'a str,
+    tenant_id: i64,
+    removal_guard: Option<TenantAdminRemovalGuard>,
+}
+
 fn execute_tenant_auth_admin_mutation(
     auth: &AuthRoute,
     database_url: &str,
     mut queries: Vec<zelyra_database::Query>,
-    actor_user_id: i64,
-    action: &str,
-    target_user_id: Option<i64>,
-    details: &str,
-    tenant_id: i64,
-    removal_guard: Option<TenantAdminRemovalGuard>,
+    mutation: TenantAuthAdminMutation<'_>,
 ) -> Result<zelyra_database::QueryResult, zelyra_database::DatabaseError> {
+    let TenantAuthAdminMutation {
+        actor_user_id,
+        action,
+        target_user_id,
+        details,
+        tenant_id,
+        removal_guard,
+    } = mutation;
     let Some(audit_table) = auth.audit_table.as_deref() else {
         // The tenant lock and role checks still run when audit storage is not configured.
         return execute_tenant_auth_admin_transaction(
@@ -6551,12 +6567,14 @@ fn dispatch_auth_admin_post(
                     auth,
                     database_url,
                     queries,
-                    actor_user_id,
-                    event,
-                    Some(user_id),
-                    &format!("tenant_id={tenant_id}"),
-                    tenant_id,
-                    Some(TenantAdminRemovalGuard::Membership { user_id }),
+                    TenantAuthAdminMutation {
+                        actor_user_id,
+                        action: event,
+                        target_user_id: Some(user_id),
+                        details: &format!("tenant_id={tenant_id}"),
+                        tenant_id,
+                        removal_guard: Some(TenantAdminRemovalGuard::Membership { user_id }),
+                    },
                 )
             } else {
                 execute_auth_admin_mutation(
@@ -7323,10 +7341,11 @@ fn load_user_permissions(
             quote_ident(role_permissions_table, is_postgres),
         );
         let mut params = vec![("user_id".into(), zelyra_database::QueryValue::Int(user_id))];
-        if tenant_id.is_some() && (user_roles_scoped || role_permissions_scoped) {
+        if let Some(tenant_id) = tenant_id.filter(|_| user_roles_scoped || role_permissions_scoped)
+        {
             params.push((
                 "tenant_id".into(),
-                zelyra_database::QueryValue::Int(tenant_id.unwrap()),
+                zelyra_database::QueryValue::Int(tenant_id),
             ));
         }
         let result = zelyra_database::execute_query(database_url, &query, params)
@@ -14968,7 +14987,7 @@ fn execute_form_action_with_children(
                 form,
                 action,
                 values,
-                &path_params,
+                path_params,
                 database_url,
                 actor_user_id,
                 tenant_context,
@@ -14982,7 +15001,7 @@ fn execute_form_action_with_children(
             form,
             action,
             values,
-            &path_params,
+            path_params,
             database_url,
             actor_user_id,
             tenant_context,

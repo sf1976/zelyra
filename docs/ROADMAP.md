@@ -125,8 +125,27 @@ business applications at each stage:
 | 1.9.4 🧪 | **Typed CRUD Relationship Actions** | Actions receive relation keys as IDs and load row values using the checked storage schema. [Release notes](release-notes/1.9.4.en.md). |
 | 1.9.5 🧪 | **Transactional Auto-Sequence Validation** | Validate generated sequence values inside the creation transaction; broader Laravel runtime requirements remain follow-up work. [Release notes](release-notes/1.9.5.en.md). |
 | 1.9.6 🧪 | **Verified Production, Business Rules & Data Safety** | Thirty prioritized requests cover signed production starts, guarded updates, runtime and audit integrity, expiring permissions, idempotency, write/schema safety, cross-table invariants, workflow and rule analysis, privacy, resilience, isolation, backend parity, and proof requirements. The first bounded fix prevents users from having to enter required fields whose values are generated automatically. Existing support, gaps, and work status are itemized in the [1.9.6 assessment](release-plans/1.9.6-scope.en.md); the remaining requests are not yet delivered. |
-| 1.9.7 🗺️ | **Compiler Diagnostic Excellence and Tenant-scoped Roles** | Make compiler and runtime diagnostics exceptionally clear and actionable, with stable codes, exact source locations, plain-language causes, relevant rule context, and concrete fixes. English is the default; `--error-language en|de` selects the language. The requested [`E-BUSINESS-014` acceptance example](release-plans/1.9.7-diagnostics.en.md) describes a violated four-eyes rule. Also make authorization role- and permission-aware per tenant; the [acceptance criteria](release-plans/1.9.7-tenant-authorization.en.md) cover the data model, runtime paths, admin UI, migration, and end-to-end isolation. |
+| 1.9.7 🗺️ | **Compiler Diagnostics, SQL Dialect Correctness, and Tenant-scoped Roles** | Make compiler and runtime diagnostics exceptionally clear and actionable, with stable codes, exact source locations, plain-language causes, relevant rule context, and concrete fixes. English is the default; `--error-language en|de` selects the language. The requested [`E-BUSINESS-014` acceptance example](release-plans/1.9.7-diagnostics.en.md) describes a violated four-eyes rule. The SQL checker must also accept valid MariaDB clauses such as `GROUP_CONCAT(... ORDER BY ... SEPARATOR ...)` and `TIMESTAMPDIFF` units contextually, without allowing actual unknown columns through; the [SQL compatibility defects](release-plans/1.9.7-sql-compat.en.md) require regression coverage. Also evaluate `UNION`/`UNION ALL` only after independently tenant-verifying every SELECT branch. A restricted public-slug lookup for tenant-scoped records must prove global uniqueness and bind internal tenant/record IDs; see [security and acceptance criteria](release-plans/1.9.7-tenant-authorization.en.md). Until then, public appointment paths keep the tenant ID explicit and fail closed. The typed API must accept `text/calendar` as a non-executable string media type so standards-compliant iCalendar feeds can be served; [acceptance criteria](release-plans/1.9.7-content-types.en.md) cover compiler, runtime, and documentation parity. Also make authorization role- and permission-aware per tenant; the [acceptance criteria](release-plans/1.9.7-tenant-authorization.en.md) cover the data model, runtime paths, admin UI, migration, and end-to-end isolation. Calendars become a shared native business capability for resources, schedules, conflict checks, atomic booking, time zones/DST, views, and iCalendar; see [scope and acceptance](release-plans/1.9.7-calendar.en.md). Providers such as Google/Microsoft remain runtime adapters. |
 | 2.0.0 🗺️ | **The Proof-Carrying Business Language (LTS)** | Stable `1.0` language line (3-year LTS maintenance); **mandatory independent proof verification** via the standalone Proof Checker in the release and deployment pipeline; versioned contracts for `reflect`, `certify`, `diff-verify`, `lsp`, `zelyra.lock`, and Zelyra UI CSS; full MariaDB/PostgreSQL parity within defined scope; reproducible Mini-ERP reference with independently verified `zelyra-proof.json`; retain positive and negative regression gates for nested finite payload exhaustiveness (including bare `None`); plus the binding project-initialization and database-configuration gate below. |
+
+**1.9.7 storage:** A [shared storage module](release-plans/1.9.7-storage.en.md)
+is planned for local storage, S3-compatible stores, SFTP, HTTPS WebDAV and FTPS.
+Unencrypted FTP remains an explicit legacy option and `rclone` an optional
+adapter. Acceptance covers tenant-bound accounts, safe references, transfer
+states and backup/restore. Network adapters are not yet implemented.
+
+Storage scope also includes privacy defaults, encryption/key management,
+retention/deletion across versions and restore, subject exports and documented
+provider/location approval. [Privacy acceptance](release-plans/1.9.7-storage.en.md)
+remains open; no blanket GDPR compliance is claimed.
+
+**1.9.7 working status:** Permission-storage schema checking (`E-AUTH-043`)
+is implemented with positive and negative CLI tests. Production upgrades and
+transactional authorization remain open. A [shared email module](release-plans/1.9.7-email.en.md)
+is also planned for SMTP, relay adapters (including Mailjet/Mailchimp
+Transactional), tenant-bound delivery accounts, templates, attachments and
+delivery status. It builds on existing mail/outbox support and will be
+integrated before calendar notifications; the extension is not yet delivered.
 
 ### Additional Binding 2.0.0 Gate: Project Initialization & Database Configuration
 

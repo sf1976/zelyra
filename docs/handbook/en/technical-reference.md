@@ -1435,6 +1435,14 @@ all permissions inherited from the user's roles. In the built-in administration
 view, the permission revocation form transmits the valid CSRF token and
 reliably removes selected permissions.
 
+For 1.9.7, `E-AUTH-043` checks permission storage: `user_id` must be a
+non-null integer, while `role` and `permission` must be non-null strings.
+An optional `tenant_id` must be an integer; NULL denotes an explicitly global
+grant. Declared user foreign keys must target the configured user table, and
+tenant foreign keys must agree with the configured membership tenant target.
+Legacy tables without `tenant_id` remain supported. This compile-time check
+does not migrate stored grants or replace runtime membership checks.
+
 The same guards protect typed API handlers:
 
 ~~~zelyra

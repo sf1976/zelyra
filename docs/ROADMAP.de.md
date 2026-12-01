@@ -131,8 +131,30 @@ Anwendungen mit jedem Schritt konkret verbessert:
 | 1.9.4 🧪 | **Typisierte CRUD-Aktionen für Beziehungen** | Aktionen erhalten Beziehungsschlüssel als IDs und laden Felder über das geprüfte Datenbankschema. [Release-Notizen](release-notes/1.9.4.de.md). |
 | 1.9.5 🧪 | **Transaktionale Validierung automatischer Nummern** | Generierte Nummern innerhalb der Erstelltransaktion validieren; weitere Laravel-Runtime-Anforderungen bleiben Folgearbeit. [Release-Notizen](release-notes/1.9.5.de.md). |
 | 1.9.6 🧪 | **Geprüfter Produktivbetrieb, Geschäftsregeln & Datensicherheit** | Dreißig priorisierte Vorschläge betreffen signierte Produktionsstarts, abgesicherte Updates, Runtime- und Protokollintegrität, befristete Rechte, Idempotenz, Schreib-/Schemasicherheit, tabellenübergreifende Regeln, Prozess- und Widerspruchsanalyse, Datenschutz, Ausfallsicherheit, Isolation, Backend-Parität und Beweispflichten. Der erste begrenzte Fix verhindert, dass Pflichtfelder mit automatisch erzeugten Nummern im Formular vom Benutzer verlangt werden. Vorhandene Teile, offene Lücken und Arbeitsstand stehen in der [1.9.6-Bestandsaufnahme](release-plans/1.9.6-scope.de.md); die übrigen Vorschläge sind noch nicht geliefert. |
-| 1.9.7 🗺️ | **Hervorragende Compilerdiagnosen und mandantenspezifische Rollen** | Compiler- und Runtime-Fehler außergewöhnlich verständlich und handlungsorientiert machen: stabile Codes, genaue Quellorte, klare Ursachen, relevanter Regelkontext und konkrete Lösungen. Englisch ist Standard; `--error-language en|de` soll die Sprache wählen. Das gewünschte [Abnahmemuster für `E-BUSINESS-014`](release-plans/1.9.7-diagnostics.de.md) zeigt eine Verletzung des Vier-Augen-Prinzips. Zusätzlich muss die Autorisierung pro Mandant rollen- und berechtigungsabhängig funktionieren; [Abnahmekriterien](release-plans/1.9.7-tenant-authorization.de.md) decken Datenmodell, Laufzeitpfade, Admin-Oberfläche, Migration und Ende-zu-Ende-Isolation ab. |
+| 1.9.7 🗺️ | **Hervorragende Compilerdiagnosen, SQL-Dialektkorrektheit und mandantenspezifische Rollen** | Compiler- und Runtime-Fehler außergewöhnlich verständlich und handlungsorientiert machen: stabile Codes, genaue Quellorte, klare Ursachen, relevanter Regelkontext und konkrete Lösungen. Englisch ist Standard; `--error-language en|de` soll die Sprache wählen. Das gewünschte [Abnahmemuster für `E-BUSINESS-014`](release-plans/1.9.7-diagnostics.de.md) zeigt eine Verletzung des Vier-Augen-Prinzips. Die SQL-Prüfung muss außerdem gültige MariaDB-Klauseln wie `GROUP_CONCAT(... ORDER BY ... SEPARATOR ...)` und Einheiten in `TIMESTAMPDIFF` kontextuell erkennen, ohne echte unbekannte Spalten ungeprüft durchzulassen; die [SQL-Kompatibilitätsfehler](release-plans/1.9.7-sql-compat.de.md) sind durch Regressionstests abzusichern. Außerdem sollen `UNION`/`UNION ALL` nur nach separater Tenant-Prüfung jedes SELECT-Zweigs unterstützt werden. Eine eingeschränkte öffentliche Slug-Auflösung für tenant-scoped Datensätze soll eine globale Eindeutigkeit beweisen und interne Tenant-/Record-IDs binden; [Sicherheits- und Abnahmekriterien](release-plans/1.9.7-tenant-authorization.de.md). Bis dahin bleibt der öffentliche Terminpfad mit expliziter Mandanten-ID fail-closed. Die typisierte API muss `text/calendar` als nicht ausführbaren String-Medientyp annehmen, damit iCalendar-Feeds standardkonform ausgeliefert werden können; [Abnahmekriterien](release-plans/1.9.7-content-types.de.md) sichern Compiler-, Laufzeit- und Dokumentationsparität. Zusätzlich muss die Autorisierung pro Mandant rollen- und berechtigungsabhängig funktionieren; [Abnahmekriterien](release-plans/1.9.7-tenant-authorization.de.md) decken Datenmodell, Laufzeitpfade, Admin-Oberfläche, Migration und Ende-zu-Ende-Isolation ab. Kalender werden als gemeinsame native Business-Fähigkeit für Ressourcen, Zeitfenster, Konfliktprüfung, atomare Buchung, Zeitzonen/DST, Ansichten und iCalendar integriert; [Ziel und Abnahme](release-plans/1.9.7-calendar.de.md). Anbieter wie Google/Microsoft bleiben Runtime-Adapter. |
 | 2.0.0 🗺️ | **The Proof-Carrying Business Language (LTS)** | Stabile Sprachlinie `1.0` (3-Jahres-LTS-Pflege); **verbindliche unabhängige Beweisprüfung** über den eigenständigen Proof Checker im Release- und Deployment-Pfad; versionierte Verträge für `reflect`, `certify`, `diff-verify`, `lsp`, `zelyra.lock` und Zelyra-UI-CSS; vollständige MariaDB-/PostgreSQL-Parität im definierten Umfang; reproduzierbare Mini-ERP-Referenz mit unabhängig verifiziertem `zelyra-proof.json`; positive und negative Regression-Gates für endliche verschachtelte Payload-Exhaustivität (einschließlich einzelnem `None`) verbindlich erhalten; zusätzlich die verbindliche Projektinitialisierungs- und Datenbankkonfigurations-Gate im folgenden Abschnitt. |
+
+**1.9.7 Speicher:** Ein [gemeinsames Speichermodul](release-plans/1.9.7-storage.de.md)
+für lokale Ablage, S3-kompatible Speicher, SFTP, HTTPS-WebDAV und FTPS ist
+geplant. Unverschlüsseltes FTP bleibt eine explizite Legacy-Option, `rclone`
+ein optionaler Adapter. Mandantengebundene Konten, sichere Referenzen,
+Transferstatus und Backup/Restore gehören zur Abnahme. Die Netzwerkadapter
+sind noch nicht implementiert.
+
+Das Speicherziel umfasst außerdem Datenschutz durch Voreinstellungen,
+Verschlüsselung/Schlüsselverwaltung, Aufbewahrung/Löschung einschließlich
+Versionen und Restore, Auskunftsexport und dokumentierte Anbieter-/Standortfreigaben.
+Die [Datenschutz-Abnahme](release-plans/1.9.7-storage.de.md) ist offen;
+eine pauschale DSGVO-Konformität wird nicht zugesagt.
+
+**1.9.7 Arbeitsstand:** Die Schema-Prüfung für Rechtetabellen (`E-AUTH-043`)
+ist implementiert und durch positive sowie negative CLI-Tests abgesichert.
+Produktions-Upgrade und transaktionale Autorisierung bleiben offen. Zusätzlich
+ist ein [gemeinsames E-Mail-Modul](release-plans/1.9.7-email.de.md) für SMTP,
+Relay-Adapter (u. a. Mailjet/Mailchimp Transactional), mandantengebundene
+Versandkonten, Vorlagen, Anhänge und Versandstatus eingeplant. Es baut auf der
+bestehenden Mail-/Outbox-Funktion auf und wird vor Kalenderbenachrichtigungen
+integriert; die Erweiterung ist noch nicht geliefert.
 
 ### Zusätzliche verbindliche 2.0.0-Gate: Projektinitialisierung & Datenbankkonfiguration
 

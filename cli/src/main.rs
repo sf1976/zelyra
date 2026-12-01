@@ -54,6 +54,7 @@ static TEST_ENVIRONMENT_LOCK: Mutex<()> = Mutex::new(());
 
 mod account_cli;
 mod architecture;
+mod auth_permission_schema;
 mod auth_reset_limits;
 mod canonical_templates;
 mod command_dispatch;
@@ -9143,6 +9144,7 @@ fn validate_auth(path: &str, program: &zelyra_ast::Program, schema: &Schema) -> 
     let mut names = HashSet::new();
     for auth in &program.auth {
         valid &= auth_reset_limits::validate(path, auth, schema);
+        valid &= auth_permission_schema::validate(path, auth, schema);
         if !names.insert(auth.name.clone()) {
             diagnostic(
                 path,

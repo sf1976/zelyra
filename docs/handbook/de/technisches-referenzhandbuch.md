@@ -1551,6 +1551,15 @@ integrierten Administrationsansicht übermittelt auch das Formular zum Entziehen
 von Berechtigungen das korrekte CSRF-Token und entfernt Berechtigungen
 zuverlässig.
 
+Für 1.9.7 prüft `E-AUTH-043` die Rechtetabellen: `user_id` muss eine
+nicht-nullbare Ganzzahl sein, `role` und `permission` müssen nicht-nullbare
+Strings sein. Ein optionales `tenant_id` muss eine Ganzzahl sein; NULL
+bezeichnet eine ausdrücklich globale Rechtevergabe. Deklarierte
+Benutzer-Fremdschlüssel müssen auf die konfigurierte Benutzertabelle zeigen,
+Mandanten-Fremdschlüssel auf dasselbe Ziel wie die Mitgliedschaftstabelle.
+Bestehende Tabellen ohne `tenant_id` bleiben unterstützt. Diese Compilerprüfung
+migriert keine gespeicherten Rechte und ersetzt keine Laufzeit-Mitgliedschaftsprüfung.
+
 Dieselben Schutzregeln sichern typisierte API-Handler:
 
 ~~~zelyra
