@@ -147,12 +147,18 @@ and release locks; see [CLI configuration](auth-role-cli.en.md). Other global
 web administration, complete last-administrator protection and production
 upgrades remain open.
 
+**1.9.7 global role web actions:** Role and role-permission grant/revoke
+recheck the session and global admin right in the write transaction, preserve
+local rows and serialize per target table with the CLI. MariaDB/PostgreSQL HTTP
+live cases cover revocation, stale source and audit rollback. Global account/
+session paths and complete last-administrator protection remain open.
+
 **1.9.7 tenant-admin transactions:** The write path rereads and locks sessions,
 grants and tenant access; role assignment also rechecks target membership and
 role. MariaDB/PostgreSQL live cases verify denial after revocation, shared audit
 rollback and actual lock waits. The native [example and configuration](tenant-administration.en.md)
 are documented. Other global mutations, complete last-administrator protection,
-CLI scope and production upgrades remain open.
+production upgrades remain open.
 
 **1.9.7 permission queries:** The shared query builder is verified on an isolated
 MariaDB for global/local grants, same-named roles across two tenants and

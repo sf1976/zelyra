@@ -39,7 +39,8 @@ mod state_guards;
 mod ui;
 pub use auth_admin_security::global_auth_lock_scope;
 use auth_admin_security::{
-    execute_tenant_auth_admin_mutation, AdminActor, TenantAdminRemovalGuard,
+    execute_global_role_admin_mutation, execute_tenant_auth_admin_mutation,
+    global_role_table_scope, AdminActor, GlobalRoleMutation, TenantAdminRemovalGuard,
     TenantAuthAdminMutation,
 };
 #[cfg(test)]
@@ -6337,6 +6338,8 @@ fn dispatch_auth_admin_post(
         .iter()
         .find(|table| table.name == auth.table)
         .is_some_and(|table| table.columns.iter().any(|column| column.name == "active"));
+    let actor = actor_user_id.and_then(|id| AdminActor::from_request(id, request));
+    let postgres = zelyra_database::is_postgres_url(database_url);
     let result = match operation {
         "grant_membership" | "revoke_membership" => {
             let Some(user_id) = user_id.filter(|id| *id > 0) else {
@@ -6750,7 +6753,7 @@ fn dispatch_auth_admin_post(
             )
         }
         "grant_role" => {
-            let Some(user_id) = user_id else {
+            let Some(user_id) = user_id.filter(|id| *id > 0) else {
                 return Response::html(
                     422,
                     "<h1>422 Unprocessable Entity</h1><p>A valid user ID is required.</p>",
@@ -6762,12 +6765,24 @@ fn dispatch_auth_admin_post(
                     "<h1>422 Unprocessable Entity</h1><p>A role is required.</p>",
                 );
             }
+            let Some(actor) = actor.as_ref() else {
+                return Response::html(401, "<h1>401 Unauthorized</h1>");
+            };
+            let scoped = match global_role_table_scope(auth, roles_table) {
+                Ok(scoped) => scoped,
+                Err(_) => return Response::html(409, "<h1>409 Conflict</h1>"),
+            };
+            let (tenant_column, tenant_value, tenant_predicate) = if scoped {
+                (", tenant_id", ", NULL", " AND tenant_id IS NULL")
+            } else {
+                ("", "", "")
+            };
             let sql = format!(
-                "INSERT INTO {} (user_id, role) SELECT :user_id, :role FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM {} WHERE user_id = :user_id AND role = :role)",
-                quote_identifier(roles_table),
-                quote_identifier(roles_table),
+                "INSERT INTO {} (user_id, role{tenant_column}) SELECT :user_id, :role{tenant_value} WHERE NOT EXISTS (SELECT 1 FROM {} WHERE user_id = :user_id AND role = :role{tenant_predicate})",
+                quote_ident(roles_table, postgres),
+                quote_ident(roles_table, postgres),
             );
-            execute_auth_admin_mutation(
+            execute_global_role_admin_mutation(
                 auth,
                 database_url,
                 vec![zelyra_database::Query {
@@ -6780,14 +6795,17 @@ fn dispatch_auth_admin_post(
                         ),
                     ],
                 }],
-                actor_user_id,
-                "role.grant",
-                Some(user_id),
-                &format!("role={role}"),
+                GlobalRoleMutation {
+                    actor,
+                    table: roles_table,
+                    action: "role.grant",
+                    target_user_id: Some(user_id),
+                    details: &format!("role={role}"),
+                },
             )
         }
         "revoke_role" => {
-            let Some(user_id) = user_id else {
+            let Some(user_id) = user_id.filter(|id| *id > 0) else {
                 return Response::html(
                     422,
                     "<h1>422 Unprocessable Entity</h1><p>A valid user ID is required.</p>",
@@ -6799,12 +6817,20 @@ fn dispatch_auth_admin_post(
                     "<h1>422 Unprocessable Entity</h1><p>A role is required.</p>",
                 );
             }
+            let Some(actor) = actor.as_ref() else {
+                return Response::html(401, "<h1>401 Unauthorized</h1>");
+            };
+            let scoped = match global_role_table_scope(auth, roles_table) {
+                Ok(scoped) => scoped,
+                Err(_) => return Response::html(409, "<h1>409 Conflict</h1>"),
+            };
+            let tenant_predicate = if scoped { " AND tenant_id IS NULL" } else { "" };
             if auth.admin_role.as_deref() == Some(role.as_str()) {
                 let count_query = format!(
-                    "SELECT COUNT(*) FROM {} WHERE role = :role",
-                    quote_identifier(roles_table)
+                    "SELECT COUNT(*) FROM {} WHERE role = :role{tenant_predicate}",
+                    quote_ident(roles_table, postgres)
                 );
-                let count = match zelyra_database::execute_mariadb_query(
+                let count = match zelyra_database::execute_query(
                     database_url,
                     &count_query,
                     vec![(
@@ -6831,10 +6857,10 @@ fn dispatch_auth_admin_post(
                 }
             }
             let sql = format!(
-                "DELETE FROM {} WHERE user_id = :user_id AND role = :role",
-                quote_identifier(roles_table)
+                "DELETE FROM {} WHERE user_id = :user_id AND role = :role{tenant_predicate}",
+                quote_ident(roles_table, postgres)
             );
-            execute_auth_admin_mutation(
+            execute_global_role_admin_mutation(
                 auth,
                 database_url,
                 vec![zelyra_database::Query {
@@ -6847,10 +6873,13 @@ fn dispatch_auth_admin_post(
                         ),
                     ],
                 }],
-                actor_user_id,
-                "role.revoke",
-                Some(user_id),
-                &format!("role={role}"),
+                GlobalRoleMutation {
+                    actor,
+                    table: roles_table,
+                    action: "role.revoke",
+                    target_user_id: Some(user_id),
+                    details: &format!("role={role}"),
+                },
             )
         }
         "grant_permission" | "revoke_permission" => {
@@ -6860,13 +6889,25 @@ fn dispatch_auth_admin_post(
                     "<h1>422 Unprocessable Entity</h1><p>Role and permission are required.</p>",
                 );
             }
+            let Some(actor) = actor.as_ref() else {
+                return Response::html(401, "<h1>401 Unauthorized</h1>");
+            };
+            let scoped = match global_role_table_scope(auth, role_permissions_table) {
+                Ok(scoped) => scoped,
+                Err(_) => return Response::html(409, "<h1>409 Conflict</h1>"),
+            };
+            let (tenant_column, tenant_value, tenant_predicate) = if scoped {
+                (", tenant_id", ", NULL", " AND tenant_id IS NULL")
+            } else {
+                ("", "", "")
+            };
             if operation == "grant_permission" {
                 let sql = format!(
-                    "INSERT INTO {} (role, permission) SELECT :role, :permission FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM {} WHERE role = :role AND permission = :permission)",
-                    quote_identifier(role_permissions_table),
-                    quote_identifier(role_permissions_table),
+                    "INSERT INTO {} (role, permission{tenant_column}) SELECT :role, :permission{tenant_value} WHERE NOT EXISTS (SELECT 1 FROM {} WHERE role = :role AND permission = :permission{tenant_predicate})",
+                    quote_ident(role_permissions_table, postgres),
+                    quote_ident(role_permissions_table, postgres),
                 );
-                execute_auth_admin_mutation(
+                execute_global_role_admin_mutation(
                     auth,
                     database_url,
                     vec![zelyra_database::Query {
@@ -6882,17 +6923,20 @@ fn dispatch_auth_admin_post(
                             ),
                         ],
                     }],
-                    actor_user_id,
-                    "role_permission.grant",
-                    None,
-                    &format!("role={role};permission={permission}"),
+                    GlobalRoleMutation {
+                        actor,
+                        table: role_permissions_table,
+                        action: "role_permission.grant",
+                        target_user_id: None,
+                        details: &format!("role={role};permission={permission}"),
+                    },
                 )
             } else {
                 let sql = format!(
-                    "DELETE FROM {} WHERE role = :role AND permission = :permission",
-                    quote_identifier(role_permissions_table)
+                    "DELETE FROM {} WHERE role = :role AND permission = :permission{tenant_predicate}",
+                    quote_ident(role_permissions_table, postgres)
                 );
-                execute_auth_admin_mutation(
+                execute_global_role_admin_mutation(
                     auth,
                     database_url,
                     vec![zelyra_database::Query {
@@ -6908,10 +6952,13 @@ fn dispatch_auth_admin_post(
                             ),
                         ],
                     }],
-                    actor_user_id,
-                    "role_permission.revoke",
-                    None,
-                    &format!("role={role};permission={permission}"),
+                    GlobalRoleMutation {
+                        actor,
+                        table: role_permissions_table,
+                        action: "role_permission.revoke",
+                        target_user_id: None,
+                        details: &format!("role={role};permission={permission}"),
+                    },
                 )
             }
         }

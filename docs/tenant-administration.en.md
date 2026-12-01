@@ -2,7 +2,7 @@
 
 This guide describes the implemented write path for built-in tenant
 administration. The full 1.9.7 release remains in development. Other global
-administration operations and production-data upgrade acceptance are tracked
+account/session administration operations and production-data upgrade acceptance are tracked
 in the [release plan](release-plans/1.9.7-tenant-authorization.en.md).
 
 ## Complete example
@@ -71,6 +71,20 @@ keep their documented global meaning. An upgrade never automatically turns
 existing global grants into local ones or vice versa. Uniqueness of nullable
 global assignments needs separate upgrade/constraint review; the example alone
 does not establish acceptance of every legacy model.
+
+In 1.9.7, global role and role-permission writes through `/admin/access` use
+`tenant_id IS NULL` when that column is nullable. Grants explicitly insert NULL.
+Tenant-only, non-nullable role storage is rejected. Before writing, the path
+compares the physical column with the validated source model and rechecks the
+session, account state and global `auth.admin_permission` under locks. Mutation
+and audit share one transaction; concurrent web/CLI writers targeting the same
+role table share an advisory lock. No second pool connection is needed.
+MariaDB/MySQL and PostgreSQL are tested; chained audit remains MariaDB/MySQL-only.
+Role grants require an existing target user.
+
+This covers the four global role/permission operations so far. Global account,
+session and membership grants plus complete last-administrator protection
+remain separate work. SQL writers outside the lock protocol are not serialized.
 
 ## Check timing and failures
 

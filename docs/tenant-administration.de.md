@@ -2,7 +2,7 @@
 
 Diese Anleitung beschreibt den implementierten Schreibpfad der eingebauten
 Mandantenadministration. Der vollständige 1.9.7-Release ist noch in Arbeit.
-Die übrigen globalen Adminoperationen und die Produktionsdaten-Upgrade-Abnahme
+Die übrigen globalen Konto- und Sitzungsoperationen sowie die Produktionsdaten-Upgrade-Abnahme
 werden im [Releaseplan](release-plans/1.9.7-tenant-authorization.de.md) nachverfolgt.
 
 ## Vollständiges Beispiel
@@ -76,6 +76,23 @@ macht bestehende globale Vergaben nicht automatisch lokal oder umgekehrt.
 Die Eindeutigkeit nullable globaler Zuordnungen erfordert eine gesonderte
 Upgrade-/Constraint-Prüfung; diese Anleitung erklärt nicht alle Altmodelle
 allein durch das Beispiel für abgenommen.
+
+Globale Rollen- und Rollenrechteänderungen über `/admin/access` verwenden in
+1.9.7 ausdrücklich `tenant_id IS NULL`, falls die Spalte nullable ist. Grants
+schreiben ebenfalls ausdrücklich NULL. Eine rein lokale, nicht-nullbare
+Rollen-/Rechtetabelle wird abgewiesen. Vor dem Schreiben vergleicht der Pfad
+die tatsächliche Spalte mit dem geprüften Quellmodell und prüft Sitzung,
+Kontostatus und globales `auth.admin_permission` erneut unter Sperren.
+Änderung und Audit sind eine Transaktion; konkurrierende Web-/CLI-Schreiber
+derselben Rollentabelle teilen ihren Advisory Lock. Der Lock benötigt keine
+zweite Poolverbindung. MariaDB/MySQL und PostgreSQL sind geprüft; verkettetes
+Audit bleibt auf MariaDB/MySQL begrenzt. Ein gültiger Zielbenutzer ist für
+Rollen-Grants erforderlich.
+
+Diese Absicherung betrifft bislang die vier globalen Rollen-/Rechteaktionen.
+Globale Konto-, Sitzungs- und Mitgliedschafts-Grants sowie der vollständige
+Schutz des letzten Administrators werden gesondert abgeschlossen. Beliebige
+SQL-Schreiber außerhalb des Lock-Protokolls werden dadurch nicht serialisiert.
 
 ## Zeitpunkt der Prüfung und Fehler
 

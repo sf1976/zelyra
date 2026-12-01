@@ -17,6 +17,129 @@ pub fn global_auth_lock_scope(table: &str) -> String {
     format!("auth:global-table:{}:{table}", table.len())
 }
 
+pub(super) fn global_role_table_scope(
+    auth: &AuthRoute,
+    table: &str,
+) -> Result<bool, DatabaseError> {
+    let column = auth
+        .schema
+        .tables
+        .iter()
+        .find(|candidate| candidate.name == table)
+        .and_then(|candidate| {
+            candidate
+                .columns
+                .iter()
+                .find(|column| column.name == "tenant_id")
+        });
+    match column.map(|column| column.nullable) {
+        None => Ok(false),
+        Some(true) => Ok(true),
+        Some(false) => Err(DatabaseError {
+            message: format!("global administration requires nullable `{table}.tenant_id`"),
+        }),
+    }
+}
+
+fn verify_global_role_storage(
+    transaction: &mut DecisionTransaction<'_>,
+    table: &str,
+    expected: bool,
+    postgres: bool,
+) -> Result<(), DatabaseError> {
+    transaction.execute(&Query {
+        sql: format!("SELECT 1 FROM {} WHERE 1 = 0", quote_ident(table, postgres)),
+        params: vec![],
+    })?;
+    let query = if postgres {
+        Query {
+            sql: "SELECT CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END FROM pg_attribute AS a WHERE a.attrelid = to_regclass(:relation) AND lower(a.attname) = 'tenant_id' AND a.attnum > 0 AND NOT a.attisdropped".into(),
+            params: vec![("relation".into(), QueryValue::String(quote_ident(table, true)))],
+        }
+    } else {
+        Query {
+            sql: "SELECT IS_NULLABLE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table_name AND COLUMN_NAME = 'tenant_id'".into(),
+            params: vec![("table_name".into(), QueryValue::String(table.to_owned()))],
+        }
+    };
+    let result = transaction.execute(&query)?;
+    let actual = match result.rows.as_slice() {
+        [] => Some(false),
+        [row] if row.first().map(String::as_str) == Some("YES") => Some(true),
+        [row] if row.first().map(String::as_str) == Some("NO") => None,
+        _ => None,
+    };
+    if actual != Some(expected) {
+        return Err(DatabaseError {
+            message: format!(
+                "authentication table `{table}` tenant scope differs from the checked source"
+            ),
+        });
+    }
+    Ok(())
+}
+
+pub(super) struct GlobalRoleMutation<'a> {
+    pub actor: &'a AdminActor,
+    pub table: &'a str,
+    pub action: &'a str,
+    pub target_user_id: Option<i64>,
+    pub details: &'a str,
+}
+
+pub(super) fn execute_global_role_admin_mutation(
+    auth: &AuthRoute,
+    database_url: &str,
+    mut queries: Vec<Query>,
+    mutation: GlobalRoleMutation<'_>,
+) -> Result<zelyra_database::QueryResult, DatabaseError> {
+    let expected = global_role_table_scope(auth, mutation.table)?;
+    let postgres = zelyra_database::is_postgres_url(database_url);
+    if let Some(audit_table) = auth.audit_table.as_deref() {
+        queries.extend(
+            audit_insert_queries_for(
+                audit_table,
+                auth.audit_chain,
+                Some(mutation.actor.user_id),
+                mutation.action,
+                mutation.target_user_id,
+                mutation.details,
+                postgres,
+            )
+            .map_err(|message| DatabaseError { message })?,
+        );
+    }
+    zelyra_database::with_advisory_decision_transaction(
+        database_url,
+        &global_auth_lock_scope(mutation.table),
+        |transaction| {
+            verify_global_role_storage(transaction, mutation.table, expected, postgres)?;
+            authorize_admin_transaction(auth, transaction, mutation.actor, None, postgres)?;
+            if mutation.action == "role.grant" {
+                let target = mutation.target_user_id.ok_or_else(|| DatabaseError {
+                    message: "role grant requires a target user".into(),
+                })?;
+                let user = transaction.execute(&Query {
+                    sql: format!(
+                        "SELECT id FROM {} WHERE id = :target_user_id FOR UPDATE",
+                        quote_ident(&auth.table, postgres)
+                    ),
+                    params: vec![("target_user_id".into(), QueryValue::Int(target))],
+                })?;
+                if user.rows.is_empty() {
+                    return Err(DatabaseError {
+                        message: "role grant requires an existing user".into(),
+                    });
+                }
+            }
+            for query in &queries {
+                transaction.execute(query)?;
+            }
+            Ok(zelyra_database::QueryResult::default())
+        },
+    )
+}
+
 pub(super) struct AdminActor {
     pub user_id: i64,
     session_hash: String,

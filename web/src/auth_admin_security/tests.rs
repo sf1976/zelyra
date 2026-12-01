@@ -166,6 +166,7 @@ fn live_admin_mutations_revalidate_session_membership_and_permissions() {
     db.deny_without_writes(&ordinary, 11, false);
     db.deny_without_writes(&local, 11, true);
     db.attempt(&global, 22, true).unwrap(); // Global administration does not require membership.
+    prove_global_role_mutations_recheck_actor_and_preserve_local_rows(&db);
 
     // Reproduce a successful request preflight followed by permission revocation.
     let old_permissions =
@@ -308,6 +309,111 @@ fn live_admin_mutations_revalidate_session_membership_and_permissions() {
         );
     }
     prove_session_lock_serializes_revocation(&db);
+    prove_global_audit_failure_rolls_back(&db);
+}
+
+fn prove_global_audit_failure_rolls_back(db: &TestDatabase) {
+    let body = "_zelyra_csrf=sessions-csrf&operation=grant_role&user_id=3&role=rollback_worker";
+    let request = parse_request(&format!("POST /admin/access HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nCookie: zelyra_session=global-token\r\nContent-Length: {}\r\n\r\n{body}", body.len())).unwrap();
+    db.apply("DROP TABLE auth_audit_log;");
+    let response = crate::dispatch_auth_admin_post(&db.auth, &request, &db.url, Some(2));
+    assert_eq!(response.status, 500);
+    assert!(db
+        .query(
+            "SELECT user_id FROM user_roles WHERE role = 'rollback_worker'",
+            vec![]
+        )
+        .rows
+        .is_empty());
+}
+
+fn prove_global_role_mutations_recheck_actor_and_preserve_local_rows(db: &TestDatabase) {
+    db.apply("INSERT INTO user_roles (user_id, tenant_id, role) VALUES (3, 11, 'global_worker'); INSERT INTO role_permissions (tenant_id, role, permission) VALUES (11, 'global_worker', 'exports.view');");
+    let post = |operation: &str, cookie: &str| {
+        let body = format!("_zelyra_csrf=sessions-csrf&operation={operation}&user_id=3&role=global_worker&permission=exports.view");
+        let request = parse_request(&format!("POST /admin/access HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nCookie: zelyra_session={cookie}\r\nContent-Length: {}\r\n\r\n{body}", body.len())).unwrap();
+        crate::dispatch_auth_admin_post(&db.auth, &request, &db.url, Some(2))
+    };
+    let before_audit = db.count("auth_audit_log");
+    assert_eq!(post("grant_role", "global-token").status, 303);
+    assert_eq!(post("grant_permission", "global-token").status, 303);
+    for (table, field, value) in [
+        ("user_roles", "role", "global_worker"),
+        ("role_permissions", "permission", "exports.view"),
+    ] {
+        for predicate in ["tenant_id IS NULL", "tenant_id = 11"] {
+            let rows = db.query(
+                &format!("SELECT COUNT(*) FROM {table} WHERE {field} = '{value}' AND {predicate}"),
+                vec![],
+            );
+            assert_eq!(rows.rows, [vec!["1".to_owned()]]);
+        }
+    }
+    let mut stale = db.auth.clone();
+    stale
+        .schema
+        .tables
+        .iter_mut()
+        .find(|table| table.name == "user_roles")
+        .unwrap()
+        .columns
+        .retain(|column| column.name != "tenant_id");
+    let actor = AdminActor {
+        user_id: 2,
+        session_hash: session_token_hash("global-token"),
+    };
+    let audit_after_grants = db.count("auth_audit_log");
+    let error = execute_global_role_admin_mutation(
+        &stale,
+        &db.url,
+        vec![Query {
+            sql: "DELETE FROM user_roles WHERE role = 'global_worker'".into(),
+            params: vec![],
+        }],
+        GlobalRoleMutation {
+            actor: &actor,
+            table: "user_roles",
+            action: "role.revoke",
+            target_user_id: Some(3),
+            details: "stale source",
+        },
+    )
+    .unwrap_err();
+    assert!(error.message.contains("tenant scope differs"));
+    assert_eq!(db.count("auth_audit_log"), audit_after_grants);
+    assert_eq!(post("revoke_role", "global-token").status, 303);
+    assert_eq!(post("revoke_permission", "global-token").status, 303);
+    assert_eq!(
+        db.query(
+            "SELECT tenant_id FROM user_roles WHERE role = 'global_worker'",
+            vec![]
+        )
+        .rows,
+        [vec!["11".to_owned()]]
+    );
+    assert_eq!(
+        db.query(
+            "SELECT tenant_id FROM role_permissions WHERE permission = 'exports.view'",
+            vec![]
+        )
+        .rows,
+        [vec!["11".to_owned()]]
+    );
+    assert_eq!(db.count("auth_audit_log"), before_audit + 4);
+    db.apply("DELETE FROM user_permissions WHERE user_id = 2 AND tenant_id IS NULL;");
+    let before_audit = db.count("auth_audit_log");
+    assert_eq!(post("grant_role", "global-token").status, 403);
+    assert_eq!(post("grant_permission", "global-token").status, 403);
+    assert_eq!(post("grant_role", "local-token").status, 403);
+    assert_eq!(db.count("auth_audit_log"), before_audit);
+    assert!(db
+        .query(
+            "SELECT user_id FROM user_roles WHERE role = 'global_worker' AND tenant_id IS NULL",
+            vec![]
+        )
+        .rows
+        .is_empty());
+    db.apply("INSERT INTO user_permissions (user_id, tenant_id, permission) VALUES (2, NULL, 'auth.manage'); DELETE FROM user_roles WHERE role = 'global_worker' AND tenant_id = 11; DELETE FROM role_permissions WHERE role = 'global_worker' AND tenant_id = 11;");
 }
 
 /// Observe a real backend lock wait, rather than relying on thread timing.

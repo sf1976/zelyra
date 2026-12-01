@@ -155,13 +155,19 @@ Budgetablauf lösen Rollback und Sperrfreigabe aus; siehe [CLI-Konfiguration](au
 Die übrige globale Webadministration, vollständiger Letzter-Admin-Schutz und
 Produktionsdaten-Upgrades bleiben offen.
 
+**1.9.7 globale Rollen-Webaktionen:** Grant/Revoke von Rollen und Rollenrechten
+prüfen Sitzung und globales Adminrecht in der Schreibtransaktion erneut, erhalten
+lokale Einträge und serialisieren pro Zieltabelle mit der CLI. HTTP-Livefälle
+auf MariaDB/PostgreSQL prüfen Entzug, veraltetes Modell und Audit-Rollback.
+Globale Konto-/Sitzungspfade und vollständiger Letzter-Admin-Schutz bleiben offen.
+
 **1.9.7 Mandantenadmin-Transaktionen:** Sitzung, Rechte und Mandantenzugang
 werden im Schreibpfad erneut unter Sperren geprüft; Rollenvergabe prüft auch
 Zielmitgliedschaft und Rolle. MariaDB-/PostgreSQL-Livefälle belegen Ablehnung
 nach Entzug, gemeinsamen Audit-Rollback und echte Lock-Waits. Das native
 [Beispiel und die Konfiguration](tenant-administration.de.md) sind dokumentiert.
-Andere globale Adminmutationen, vollständiger Letzter-Admin-Schutz,
-CLI-Scope und Produktions-Upgrade bleiben offen.
+Andere globale Adminmutationen, vollständiger Letzter-Admin-Schutz und
+Produktions-Upgrade bleiben offen.
 
 **1.9.7 Rechteabfrage:** Der gemeinsame Query-Builder ist mit einer isolierten
 MariaDB für globale/lokale Rechte, gleichnamige Rollen zweier Mandanten und
