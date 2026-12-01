@@ -2,8 +2,8 @@
 
 Diese Anleitung beschreibt den implementierten Schreibpfad der eingebauten
 Mandantenadministration. Der vollständige 1.9.7-Release ist noch in Arbeit.
-Die übrigen globalen Konto- und Sitzungsoperationen sowie die Produktionsdaten-Upgrade-Abnahme
-werden im [Releaseplan](release-plans/1.9.7-tenant-authorization.de.md) nachverfolgt.
+Offene Grenzfälle und die Produktionsdaten-Upgrade-Abnahme werden im
+[Releaseplan](release-plans/1.9.7-tenant-authorization.de.md) nachverfolgt.
 
 ## Vollständiges Beispiel
 
@@ -103,16 +103,25 @@ wirksamen Zustand nach dem Schreiben. Mindestens ein aktives, freigegebenes
 Konto mit globalem `auth.admin_permission` muss verbleiben, wenn vor der
 Änderung eines vorhanden war. Ein Entzug des letzten globalen Admins liefert
 HTTP 409 und wird mit dem Audit zurückgerollt. Direkte Rechte und andere
-Rollen zählen als Ersatz; inaktive Konten zählen nicht. Globale
-Kontodeaktivierung und Betreiber-CLI-Entzüge sind noch nicht in diese
-Endzustandsprüfung eingebunden.
+Rollen zählen als Ersatz; inaktive Konten zählen nicht. Betreiber-CLI-Entzüge
+sind noch nicht in diese Endzustandsprüfung eingebunden.
 Der globale Entzug sperrt derzeit alle aktiven Konten für die Endzustandsprüfung;
 die Last bei großen Benutzerbeständen ist vor der Release-Abnahme zu messen.
 
-Diese Absicherung betrifft bislang die vier globalen Rollen-/Rechteaktionen.
-Globale Konto-, Sitzungs- und Mitgliedschafts-Grants sowie der vollständige
-Schutz des letzten Administrators werden gesondert abgeschlossen. Beliebige
-SQL-Schreiber außerhalb des Lock-Protokolls werden dadurch nicht serialisiert.
+Globale Kontoanlage, Passwortzurücksetzung, Aktivierung/Deaktivierung und
+Sitzungsentzug prüfen die handelnde Sitzung und das globale Adminrecht nun
+ebenfalls in ihrer Schreibtransaktion; Änderung und Audit werden gemeinsam
+abgeschlossen. Passwortzurücksetzung und Deaktivierung löschen die betroffenen
+Sitzungen in derselben Transaktion. Eine Deaktivierung des letzten aktiven
+globalen Administrators liefert HTTP 409 und wird zurückgerollt. Ein unbekanntes
+Zielkonto wird vor Änderung/Audit abgewiesen. Die globale Mitgliedschaftsvergabe
+benutzt die gesperrte Mandantentransaktion; sie prüft Mandant und Zielkonto.
+Diese Pfade sind auf MariaDB/PostgreSQL getestet. Die Kontoanlage erteilt keine
+Mitgliedschaft oder Rolle automatisch.
+
+Die Deaktivierung kann noch den letzten **Mandanten**administrator entfernen;
+dieser übergreifende Schutz und Betreiber-CLI-Entzüge bleiben Release-Arbeit.
+Beliebige SQL-Schreiber außerhalb des Lock-Protokolls werden nicht serialisiert.
 
 ## Zeitpunkt der Prüfung und Fehler
 
@@ -146,7 +155,7 @@ den verketteten Auditpfad. Die Tests akzeptieren ausschließlich die
 Wegwerf-Datenbank `zelyra_admin197_test` über `ZELYRA_TEST_DATABASE_URL`.
 Sie senden keine E-Mail und verwenden keine produktiven Konten.
 
-Vor Release bleiben die übrigen globalen Adminoperationen, das vollständige
-Letzter-Admin-Verhalten, Upgrade bestehender Produktionsdaten und die gesamte
+Vor Release bleiben das vollständige Letzter-Admin-Verhalten einschließlich
+Kontodeaktivierung im Mandanten, Upgrade bestehender Produktionsdaten und die gesamte
 HTTP-/Browser-Abnahme offen. Die oben beschriebenen Teilnachweise ersetzen
 keine vollständige Freigabe von 1.9.7.

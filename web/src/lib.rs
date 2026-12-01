@@ -39,9 +39,9 @@ mod state_guards;
 mod ui;
 pub use auth_admin_security::global_auth_lock_scope;
 use auth_admin_security::{
-    execute_global_role_admin_mutation, execute_tenant_auth_admin_mutation,
-    global_role_table_scope, AdminActor, GlobalRoleMutation, TenantAdminRemovalGuard,
-    TenantAuthAdminMutation,
+    execute_global_account_admin_mutation, execute_global_role_admin_mutation,
+    execute_tenant_auth_admin_mutation, global_role_table_scope, AdminActor, GlobalAccountMutation,
+    GlobalRoleMutation, TenantAdminRemovalGuard, TenantAuthAdminMutation,
 };
 #[cfg(test)]
 use auth_permissions::delegated_access_permissions_query;
@@ -6335,6 +6335,23 @@ fn dispatch_auth_admin_post(
         .is_some_and(|table| table.columns.iter().any(|column| column.name == "active"));
     let actor = actor_user_id.and_then(|id| AdminActor::from_request(id, request));
     let postgres = zelyra_database::is_postgres_url(database_url);
+    let global_account_write = |queries, action, target_user_id, details, protect_last_admin| {
+        let actor = actor
+            .as_ref()
+            .ok_or_else(auth_admin_security::authorization_denied)?;
+        execute_global_account_admin_mutation(
+            auth,
+            database_url,
+            queries,
+            GlobalAccountMutation {
+                actor,
+                action,
+                target_user_id,
+                details,
+                protect_last_admin,
+            },
+        )
+    };
     let result = match operation {
         "grant_membership" | "revoke_membership" => {
             let Some(user_id) = user_id.filter(|id| *id > 0) else {
@@ -6361,10 +6378,7 @@ fn dispatch_auth_admin_post(
                     "<h1>409 Conflict</h1><p>Tenant membership administration is not configured.</p>",
                 );
             };
-            let membership_name = quote_ident(
-                &membership.name,
-                zelyra_database::is_postgres_url(database_url),
-            );
+            let membership_name = quote_ident(&membership.name, postgres);
             let has_active = membership
                 .columns
                 .iter()
@@ -6393,16 +6407,11 @@ fn dispatch_auth_admin_post(
                 } else {
                     ("user_id, tenant_id", ":user_id, :tenant_id")
                 };
-                let duplicate_update = if has_active {
-                    "active = true"
-                } else {
-                    "user_id = VALUES(user_id)"
-                };
                 queries.push(zelyra_database::Query {
                     sql: format!(
-                        "INSERT INTO {membership_name} ({columns}) SELECT {values} FROM DUAL WHERE EXISTS (SELECT 1 FROM {} WHERE id = :user_id) AND EXISTS (SELECT 1 FROM {} WHERE id = :tenant_id) AND NOT EXISTS (SELECT 1 FROM {membership_name} WHERE user_id = :user_id AND tenant_id = :tenant_id) ON DUPLICATE KEY UPDATE {duplicate_update}",
-                        quote_identifier(&auth.table),
-                        quote_identifier(&tenant.name),
+                        "INSERT INTO {membership_name} ({columns}) SELECT {values} WHERE EXISTS (SELECT 1 FROM {} WHERE id = :user_id) AND EXISTS (SELECT 1 FROM {} WHERE id = :tenant_id) AND NOT EXISTS (SELECT 1 FROM {membership_name} WHERE user_id = :user_id AND tenant_id = :tenant_id)",
+                        quote_ident(&auth.table, postgres),
+                        quote_ident(&tenant.name, postgres),
                     ),
                     params: params(),
                 });
@@ -6428,39 +6437,25 @@ fn dispatch_auth_admin_post(
                     "tenant.membership_revoke",
                 )
             };
-            if operation == "revoke_membership" {
-                let Some(actor_user_id) = actor_user_id else {
-                    return Response::html(401, "<h1>401 Unauthorized</h1>");
-                };
-                let Some(actor) = AdminActor::from_request(actor_user_id, request) else {
-                    return Response::html(401, "<h1>401 Unauthorized</h1>");
-                };
-                execute_tenant_auth_admin_mutation(
-                    auth,
-                    database_url,
-                    queries,
-                    TenantAuthAdminMutation {
-                        actor: &actor,
-                        global_only: true,
-                        action: event,
-                        target_user_id: Some(user_id),
-                        target_role: None,
-                        details: &format!("tenant_id={tenant_id}"),
-                        tenant_id,
-                        removal_guard: Some(TenantAdminRemovalGuard::Membership),
-                    },
-                )
-            } else {
-                execute_auth_admin_mutation(
-                    auth,
-                    database_url,
-                    queries,
-                    actor_user_id,
-                    event,
-                    Some(user_id),
-                    &format!("tenant_id={tenant_id}"),
-                )
-            }
+            let Some(actor) = actor.as_ref() else {
+                return Response::html(401, "<h1>401 Unauthorized</h1>");
+            };
+            execute_tenant_auth_admin_mutation(
+                auth,
+                database_url,
+                queries,
+                TenantAuthAdminMutation {
+                    actor,
+                    global_only: true,
+                    action: event,
+                    target_user_id: Some(user_id),
+                    target_role: None,
+                    details: &format!("tenant_id={tenant_id}"),
+                    tenant_id,
+                    removal_guard: (operation == "revoke_membership")
+                        .then_some(TenantAdminRemovalGuard::Membership),
+                },
+            )
         }
         "revoke_session" => {
             let Some(session_table) = administrable_session_table(auth) else {
@@ -6485,13 +6480,11 @@ fn dispatch_auth_admin_post(
                     "<h1>422 Unprocessable Entity</h1><p>A valid user ID is required.</p>",
                 );
             };
-            execute_auth_admin_mutation(
-                auth,
-                database_url,
+            global_account_write(
                 vec![zelyra_database::Query {
                     sql: format!(
                         "DELETE FROM {} WHERE id = :session_id AND user_id = :user_id",
-                        quote_identifier(session_table)
+                        quote_ident(session_table, postgres)
                     ),
                     params: vec![
                         (
@@ -6501,10 +6494,10 @@ fn dispatch_auth_admin_post(
                         ("user_id".into(), zelyra_database::QueryValue::Int(user_id)),
                     ],
                 }],
-                actor_user_id,
                 "auth.session_revoke_requested",
                 Some(user_id),
                 &format!("session_id={session_id}"),
+                false,
             )
         }
         "create_user" => {
@@ -6539,7 +6532,7 @@ fn dispatch_auth_admin_post(
                 (
                     format!(
                         "INSERT INTO {} (email, password_hash, active) VALUES (:email, :password_hash, true)",
-                        quote_identifier(&auth.table)
+                        quote_ident(&auth.table, postgres)
                     ),
                     vec![
                         ("email".into(), zelyra_database::QueryValue::String(email.into())),
@@ -6553,7 +6546,7 @@ fn dispatch_auth_admin_post(
                 (
                     format!(
                         "INSERT INTO {} (email, password_hash) VALUES (:email, :password_hash)",
-                        quote_identifier(&auth.table)
+                        quote_ident(&auth.table, postgres)
                     ),
                     vec![
                         (
@@ -6567,14 +6560,12 @@ fn dispatch_auth_admin_post(
                     ],
                 )
             };
-            execute_auth_admin_mutation(
-                auth,
-                database_url,
+            global_account_write(
                 vec![zelyra_database::Query { sql, params }],
-                actor_user_id,
                 "user.create",
                 None,
                 &format!("email={email}"),
+                false,
             )
         }
         "reset_password" => {
@@ -6604,7 +6595,7 @@ fn dispatch_auth_admin_post(
             let update = zelyra_database::Query {
                 sql: format!(
                     "UPDATE {} SET password_hash = :password_hash WHERE id = :user_id",
-                    quote_identifier(&auth.table)
+                    quote_ident(&auth.table, postgres)
                 ),
                 params: vec![
                     (
@@ -6619,23 +6610,15 @@ fn dispatch_auth_admin_post(
                 queries.push(zelyra_database::Query {
                     sql: format!(
                         "DELETE FROM {} WHERE user_id = :user_id",
-                        quote_identifier(session_table)
+                        quote_ident(session_table, postgres)
                     ),
                     params: vec![("user_id".into(), zelyra_database::QueryValue::Int(user_id))],
                 });
             }
-            execute_auth_admin_mutation(
-                auth,
-                database_url,
-                queries,
-                actor_user_id,
-                "user.password_reset",
-                Some(user_id),
-                "",
-            )
+            global_account_write(queries, "user.password_reset", Some(user_id), "", false)
         }
         "activate_user" | "deactivate_user" => {
-            let Some(user_id) = user_id else {
+            let Some(user_id) = user_id.filter(|id| *id > 0) else {
                 return Response::html(
                     422,
                     "<h1>422 Unprocessable Entity</h1><p>A valid user ID is required.</p>",
@@ -6648,75 +6631,11 @@ fn dispatch_auth_admin_post(
                 );
             }
             let activating = operation == "activate_user";
-            if !activating {
-                if let (Some(admin_role), Some(roles_table)) =
-                    (auth.admin_role.as_deref(), auth.roles_table.as_deref())
-                {
-                    let target_query = format!(
-                        "SELECT COUNT(*) FROM {} WHERE user_id = :user_id AND role = :role",
-                        quote_identifier(roles_table)
-                    );
-                    let target_is_admin = match zelyra_database::execute_mariadb_query(
-                        database_url,
-                        &target_query,
-                        vec![
-                            ("user_id".into(), zelyra_database::QueryValue::Int(user_id)),
-                            (
-                                "role".into(),
-                                zelyra_database::QueryValue::String(admin_role.into()),
-                            ),
-                        ],
-                    ) {
-                        Ok(result) => result
-                            .rows
-                            .first()
-                            .and_then(|row| row.first())
-                            .and_then(|value| value.parse::<u64>().ok())
-                            .is_some_and(|count| count > 0),
-                        Err(error) => {
-                            eprintln!("zelyra web: admin role lookup failed: {error}");
-                            return Response::html(500, "<h1>500 Internal Server Error</h1>");
-                        }
-                    };
-                    if target_is_admin {
-                        let active_admin_query = format!(
-                            "SELECT COUNT(*) FROM {} AS ur INNER JOIN {} AS u ON u.id = ur.user_id WHERE ur.role = :role AND u.active = true",
-                            quote_identifier(roles_table),
-                            quote_identifier(&auth.table),
-                        );
-                        let active_admins = match zelyra_database::execute_mariadb_query(
-                            database_url,
-                            &active_admin_query,
-                            vec![(
-                                "role".into(),
-                                zelyra_database::QueryValue::String(admin_role.into()),
-                            )],
-                        ) {
-                            Ok(result) => result
-                                .rows
-                                .first()
-                                .and_then(|row| row.first())
-                                .and_then(|value| value.parse::<u64>().ok())
-                                .unwrap_or(0),
-                            Err(error) => {
-                                eprintln!("zelyra web: active admin count failed: {error}");
-                                return Response::html(500, "<h1>500 Internal Server Error</h1>");
-                            }
-                        };
-                        if active_admins <= 1 {
-                            return Response::html(
-                                409,
-                                "<h1>409 Conflict</h1><p>The last active administrator cannot be deactivated.</p>",
-                            );
-                        }
-                    }
-                }
-            }
             let value = if activating { "true" } else { "false" };
             let update = zelyra_database::Query {
                 sql: format!(
                     "UPDATE {} SET active = {} WHERE id = :user_id",
-                    quote_identifier(&auth.table),
+                    quote_ident(&auth.table, postgres),
                     value
                 ),
                 params: vec![("user_id".into(), zelyra_database::QueryValue::Int(user_id))],
@@ -6727,17 +6646,14 @@ fn dispatch_auth_admin_post(
                     queries.push(zelyra_database::Query {
                         sql: format!(
                             "DELETE FROM {} WHERE user_id = :user_id",
-                            quote_identifier(session_table)
+                            quote_ident(session_table, postgres)
                         ),
                         params: vec![("user_id".into(), zelyra_database::QueryValue::Int(user_id))],
                     });
                 }
             }
-            execute_auth_admin_mutation(
-                auth,
-                database_url,
+            global_account_write(
                 queries,
-                actor_user_id,
                 if activating {
                     "user.activate"
                 } else {
@@ -6745,6 +6661,7 @@ fn dispatch_auth_admin_post(
                 },
                 Some(user_id),
                 "",
+                !activating,
             )
         }
         "grant_role" => {
@@ -6943,8 +6860,14 @@ fn dispatch_auth_admin_post(
                 "<h1>409 Conflict</h1><p>The last active administrator cannot be removed.</p>",
             );
         }
+        if auth_admin_security::is_missing_admin_target(&error) {
+            return Response::html(
+                409,
+                "<h1>409 Conflict</h1><p>The target user no longer exists.</p>",
+            );
+        }
         eprintln!("zelyra web: auth administration write failed: {error}");
-        if operation == "revoke_membership" {
+        if matches!(operation, "grant_membership" | "revoke_membership") {
             return Response::html(
                 409,
                 "<h1>409 Conflict</h1><p>The membership change could not be applied.</p>",

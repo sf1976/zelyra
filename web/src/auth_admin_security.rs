@@ -88,6 +88,74 @@ pub(super) struct GlobalRoleMutation<'a> {
     pub details: &'a str,
 }
 
+pub(super) struct GlobalAccountMutation<'a> {
+    pub actor: &'a AdminActor,
+    pub action: &'a str,
+    pub target_user_id: Option<i64>,
+    pub details: &'a str,
+    pub protect_last_admin: bool,
+}
+
+pub(super) fn execute_global_account_admin_mutation(
+    auth: &AuthRoute,
+    database_url: &str,
+    mut queries: Vec<Query>,
+    mutation: GlobalAccountMutation<'_>,
+) -> Result<zelyra_database::QueryResult, DatabaseError> {
+    let postgres = zelyra_database::is_postgres_url(database_url);
+    if let Some(audit_table) = auth.audit_table.as_deref() {
+        queries.extend(
+            audit_insert_queries_for(
+                audit_table,
+                auth.audit_chain,
+                Some(mutation.actor.user_id),
+                mutation.action,
+                mutation.target_user_id,
+                mutation.details,
+                postgres,
+            )
+            .map_err(|message| DatabaseError { message })?,
+        );
+    }
+    zelyra_database::with_decision_transaction(database_url, |transaction| {
+        authorize_admin_transaction(auth, transaction, mutation.actor, None, postgres)?;
+        let admin_before = if mutation.protect_last_admin {
+            global_has_active_admin(auth, transaction, postgres)?
+        } else {
+            false
+        };
+        if matches!(
+            mutation.action,
+            "user.password_reset" | "user.activate" | "user.deactivate"
+        ) {
+            let target = mutation.target_user_id.ok_or_else(|| DatabaseError {
+                message: "account mutation requires a target user".into(),
+            })?;
+            let user = transaction.execute(&Query {
+                sql: format!(
+                    "SELECT id FROM {} WHERE id = :target_user_id FOR UPDATE",
+                    quote_ident(&auth.table, postgres)
+                ),
+                params: vec![("target_user_id".into(), QueryValue::Int(target))],
+            })?;
+            if user.rows.is_empty() {
+                return Err(DatabaseError {
+                    message: "account mutation requires an existing user".into(),
+                });
+            }
+        }
+        for query in &queries {
+            transaction.execute(query)?;
+        }
+        if admin_before && !global_has_active_admin(auth, transaction, postgres)? {
+            return Err(DatabaseError {
+                message: LAST_GLOBAL_ADMIN_DENIED.into(),
+            });
+        }
+        Ok(zelyra_database::QueryResult::default())
+    })
+}
+
 pub(super) fn execute_global_role_admin_mutation(
     auth: &AuthRoute,
     database_url: &str,
@@ -179,6 +247,15 @@ pub(super) fn is_authorization_denial(error: &DatabaseError) -> bool {
 
 pub(super) fn is_last_global_admin_denial(error: &DatabaseError) -> bool {
     error.message == LAST_GLOBAL_ADMIN_DENIED
+}
+
+pub(super) fn is_missing_admin_target(error: &DatabaseError) -> bool {
+    matches!(
+        error.message.as_str(),
+        "role grant requires an existing user"
+            | "membership grant requires an existing user"
+            | "account mutation requires an existing user"
+    )
 }
 
 fn global_has_active_admin(
@@ -497,6 +574,23 @@ fn execute_tenant_auth_admin_transaction(
             },
             is_postgres,
         )?;
+        if mutation.action == "tenant.membership_grant" {
+            let target = mutation.target_user_id.ok_or_else(|| DatabaseError {
+                message: "membership grant requires a target user".into(),
+            })?;
+            let user = transaction.execute(&Query {
+                sql: format!(
+                    "SELECT id FROM {} WHERE id = :target_user_id FOR UPDATE",
+                    quote_ident(&auth.table, is_postgres)
+                ),
+                params: vec![("target_user_id".into(), QueryValue::Int(target))],
+            })?;
+            if user.rows.is_empty() {
+                return Err(DatabaseError {
+                    message: "membership grant requires an existing user".into(),
+                });
+            }
+        }
         if let Some(role) = mutation.target_role {
             let role_rows = transaction.execute(&zelyra_database::Query {
                 sql: format!(

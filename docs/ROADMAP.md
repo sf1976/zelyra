@@ -143,29 +143,30 @@ remains open; no blanket GDPR compliance is claimed.
 verified on MariaDB/PostgreSQL and serialized per target table through commit.
 Live cases cover eight parallel processes, shared targets across different
 project mappings and audit rollback. Errors/panic/deadline expiry roll back
-and release locks; see [CLI configuration](auth-role-cli.en.md). Other global
-web administration, complete last-administrator protection and production
-upgrades remain open.
+and release locks; see [CLI configuration](auth-role-cli.en.md). Complete
+last-administrator protection and production upgrades remain open.
 
 **1.9.7 global role web actions:** Role and role-permission grant/revoke
 recheck the session and global admin right in the write transaction, preserve
 local rows and serialize per target table with the CLI. MariaDB/PostgreSQL HTTP
 live cases cover revocation, stale source and audit rollback. Role/permission
 revocation now protects the last active global administrator using poststate.
-Global account/session paths and complete last-administrator protection remain open.
+Global account, session and membership-grant writes now reauthorize in their
+write transaction; deactivation protects the last global admin. Protecting the
+last tenant admin during deactivation and operator CLI revocation remains open.
 
 **1.9.7 tenant-admin poststate:** Role, role-permission and membership
 revocation check active accounts/memberships and direct plus role-based admin
 rights after mutation in the same transaction. MariaDB/PostgreSQL cases cover
-replacement rights, a second role and an inactive backup. Account deactivation
-and other paths remain open.
+replacement rights, a second role and an inactive backup. Tenant protection
+during global account deactivation remains open.
 
 **1.9.7 tenant-admin transactions:** The write path rereads and locks sessions,
 grants and tenant access; role assignment also rechecks target membership and
 role. MariaDB/PostgreSQL live cases verify denial after revocation, shared audit
 rollback and actual lock waits. The native [example and configuration](tenant-administration.en.md)
-are documented. Other global mutations, complete last-administrator protection,
-production upgrades remain open.
+are documented. Complete last-administrator protection and production upgrades
+remain open.
 
 **1.9.7 permission queries:** The shared query builder is verified on an isolated
 MariaDB for global/local grants, same-named roles across two tenants and

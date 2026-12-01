@@ -59,6 +59,10 @@ impl TestDatabase {
             INSERT INTO user_roles (user_id, tenant_id, role) VALUES (1, 11, 'admin'), (4, 11, 'admin');
             INSERT INTO role_permissions (tenant_id, role, permission) VALUES (11, 'admin', 'auth.tenant.manage'), (22, 'admin', 'auth.tenant.manage');
             INSERT INTO user_permissions (user_id, tenant_id, permission) VALUES (2, NULL, 'auth.manage');");
+        if postgres {
+            // Explicit fixture IDs do not advance PostgreSQL sequences.
+            db.apply("SELECT setval(pg_get_serial_sequence('users', 'id'), (SELECT MAX(id) FROM users));");
+        }
         for (id, token) in [
             (1, "local-token"),
             (2, "global-token"),
@@ -168,6 +172,7 @@ fn live_admin_mutations_revalidate_session_membership_and_permissions() {
     db.attempt(&global, 22, true).unwrap(); // Global administration does not require membership.
     prove_global_role_mutations_recheck_actor_and_preserve_local_rows(&db);
     prove_global_last_admin_poststate(&db);
+    prove_global_account_mutations(&db);
     prove_tenant_admin_poststate(&db, &global);
 
     // Reproduce a successful request preflight followed by permission revocation.
@@ -327,6 +332,20 @@ fn prove_global_audit_failure_rolls_back(db: &TestDatabase) {
         )
         .rows
         .is_empty());
+    let body = "_zelyra_csrf=sessions-csrf&operation=deactivate_user&user_id=4";
+    let request = parse_request(&format!("POST /admin/access HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nCookie: zelyra_session=global-token\r\nContent-Length: {}\r\n\r\n{body}", body.len())).unwrap();
+    assert_eq!(
+        crate::dispatch_auth_admin_post(&db.auth, &request, &db.url, Some(2)).status,
+        500
+    );
+    assert_eq!(
+        db.query(
+            "SELECT COUNT(*) FROM users WHERE id = 4 AND active = true",
+            vec![]
+        )
+        .rows[0][0],
+        "1"
+    );
 }
 
 fn prove_tenant_admin_poststate(db: &TestDatabase, actor: &AdminActor) {
@@ -496,6 +515,140 @@ fn prove_global_last_admin_poststate(db: &TestDatabase) {
     db.apply("UPDATE users SET active = true WHERE id = 2;");
     assert_eq!(post("revoke_permission").status, 303);
     db.apply("DELETE FROM user_roles WHERE role = 'sole_global_admin'; DELETE FROM role_permissions WHERE role = 'sole_global_admin';");
+}
+
+fn prove_global_account_mutations(db: &TestDatabase) {
+    let post = |actor_id: i64, cookie: &str, body: &str| {
+        let body = format!("_zelyra_csrf=sessions-csrf&{body}");
+        let request = parse_request(&format!("POST /admin/access HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nCookie: zelyra_session={cookie}\r\nContent-Length: {}\r\n\r\n{body}", body.len())).unwrap();
+        crate::dispatch_auth_admin_post(&db.auth, &request, &db.url, Some(actor_id))
+    };
+    assert_eq!(
+        post(
+            2,
+            "global-token",
+            "operation=grant_membership&user_id=3&tenant_id=22"
+        )
+        .status,
+        303
+    );
+    assert_eq!(db.query("SELECT COUNT(*) FROM tenant_memberships WHERE user_id = 3 AND tenant_id = 22 AND active = true", vec![]).rows[0][0], "1");
+    let before_audit = db.count("auth_audit_log");
+    assert_eq!(
+        post(
+            2,
+            "global-token",
+            "operation=grant_membership&user_id=999&tenant_id=22"
+        )
+        .status,
+        409
+    );
+    assert_eq!(db.count("auth_audit_log"), before_audit);
+    assert_eq!(
+        post(
+            2,
+            "global-token",
+            "operation=create_user&email=new%40example.test&password=abcdefgh"
+        )
+        .status,
+        303
+    );
+    assert_eq!(
+        db.query(
+            "SELECT COUNT(*) FROM users WHERE email = 'new@example.test'",
+            vec![]
+        )
+        .rows[0][0],
+        "1"
+    );
+    assert_eq!(db.query("SELECT COUNT(*) FROM tenant_memberships WHERE user_id = (SELECT id FROM users WHERE email = 'new@example.test')", vec![]).rows[0][0], "0");
+    let before_audit = db.count("auth_audit_log");
+    assert_eq!(
+        post(2, "global-token", "operation=activate_user&user_id=999").status,
+        409
+    );
+    assert_eq!(db.count("auth_audit_log"), before_audit);
+    assert_eq!(
+        post(
+            2,
+            "global-token",
+            "operation=reset_password&user_id=3&password=changed-password"
+        )
+        .status,
+        303
+    );
+    assert_eq!(
+        db.query(
+            "SELECT COUNT(*) FROM auth_sessions WHERE user_id = 3",
+            vec![]
+        )
+        .rows[0][0],
+        "0"
+    );
+    db.query("INSERT INTO auth_sessions (user_id, token_hash, expires_at) VALUES (3, :hash, '2099-01-01 00:00:00')", vec![("hash".into(), QueryValue::String(session_token_hash("ordinary-token")))]);
+    let session_id: i64 = db
+        .query("SELECT id FROM auth_sessions WHERE user_id = 3", vec![])
+        .rows[0][0]
+        .parse()
+        .unwrap();
+    assert_eq!(
+        post(
+            2,
+            "global-token",
+            &format!("operation=revoke_session&user_id=3&session_id={session_id}")
+        )
+        .status,
+        303
+    );
+    assert_eq!(
+        db.query(
+            "SELECT COUNT(*) FROM auth_sessions WHERE user_id = 3",
+            vec![]
+        )
+        .rows[0][0],
+        "0"
+    );
+    db.query("INSERT INTO auth_sessions (user_id, token_hash, expires_at) VALUES (3, :hash, '2099-01-01 00:00:00')", vec![("hash".into(), QueryValue::String(session_token_hash("ordinary-token")))]);
+
+    db.apply("INSERT INTO user_roles (user_id, tenant_id, role) VALUES (3, NULL, 'account_admin'); INSERT INTO role_permissions (tenant_id, role, permission) VALUES (NULL, 'account_admin', 'auth.manage'); DELETE FROM user_permissions WHERE user_id = 2 AND tenant_id IS NULL;");
+    let before_audit = db.count("auth_audit_log");
+    assert_eq!(
+        post(2, "global-token", "operation=deactivate_user&user_id=4").status,
+        403
+    );
+    assert_eq!(db.count("auth_audit_log"), before_audit);
+    assert_eq!(
+        post(3, "ordinary-token", "operation=deactivate_user&user_id=3").status,
+        409
+    );
+    assert_eq!(db.count("auth_audit_log"), before_audit);
+    assert_eq!(
+        db.query(
+            "SELECT COUNT(*) FROM users WHERE id = 3 AND active = true",
+            vec![]
+        )
+        .rows[0][0],
+        "1"
+    );
+    db.apply("INSERT INTO user_permissions (user_id, tenant_id, permission) VALUES (2, NULL, 'auth.manage');");
+    assert_eq!(
+        post(3, "ordinary-token", "operation=deactivate_user&user_id=3").status,
+        303
+    );
+    assert_eq!(
+        db.query(
+            "SELECT COUNT(*) FROM users WHERE id = 3 AND active = true",
+            vec![]
+        )
+        .rows[0][0],
+        "0"
+    );
+    assert_eq!(
+        post(2, "global-token", "operation=activate_user&user_id=3").status,
+        303
+    );
+    db.query("INSERT INTO auth_sessions (user_id, token_hash, expires_at) VALUES (3, :hash, '2099-01-01 00:00:00')", vec![("hash".into(), QueryValue::String(session_token_hash("ordinary-token")))]);
+    db.apply("DELETE FROM user_roles WHERE role = 'account_admin'; DELETE FROM role_permissions WHERE role = 'account_admin'; DELETE FROM tenant_memberships WHERE user_id = 3 AND tenant_id = 22; DELETE FROM users WHERE email = 'new@example.test';");
 }
 
 /// Observe a real backend lock wait, rather than relying on thread timing.

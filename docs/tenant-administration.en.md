@@ -2,8 +2,8 @@
 
 This guide describes the implemented write path for built-in tenant
 administration. The full 1.9.7 release remains in development. Other global
-account/session administration operations and production-data upgrade acceptance are tracked
-in the [release plan](release-plans/1.9.7-tenant-authorization.en.md).
+Remaining edge cases and production-data upgrade acceptance are tracked in the
+[release plan](release-plans/1.9.7-tenant-authorization.en.md).
 
 ## Complete example
 
@@ -95,14 +95,23 @@ locks. At least one active, approved account with global
 `auth.admin_permission` must remain when one existed before the change.
 Removing the last global administrator returns HTTP 409 and rolls back audit.
 Direct grants and other roles count as replacements; inactive accounts do not.
-Global account deactivation and operator CLI revocation do not yet participate
-in this poststate check.
+Operator CLI revocation does not yet participate in this poststate check.
 Global revocation currently locks all active accounts for the poststate check;
 its cost on large user sets needs measurement before release acceptance.
 
-This covers the four global role/permission operations so far. Global account,
-session and membership grants plus complete last-administrator protection
-remain separate work. SQL writers outside the lock protocol are not serialized.
+Global account creation, password reset, activation/deactivation and session
+revocation now recheck the actor session and global admin right in their write
+transaction too; mutation and audit commit together. Password reset and
+deactivation remove the target's sessions in the same transaction. Deactivating
+the last active global administrator returns HTTP 409 and rolls back. An
+unknown target account is rejected before mutation/audit. Global membership
+grants use the locked tenant transaction, which verifies the tenant and target
+account. These paths are tested on MariaDB/PostgreSQL. Account creation grants
+no membership or role automatically.
+
+Deactivation can still remove the last **tenant** administrator; that
+cross-path safeguard and operator CLI revocation remain release work. SQL
+writers outside the lock protocol are not serialized.
 
 ## Check timing and failures
 
@@ -134,6 +143,6 @@ session revocation. MariaDB also covers chained audit. Tests accept only the
 disposable `zelyra_admin197_test` database through `ZELYRA_TEST_DATABASE_URL`.
 They send no email and use no production accounts.
 
-Other global administration mutations, complete last-administrator behavior,
-production-data upgrades and full HTTP/browser acceptance remain open before
+Complete last-administrator behavior, including tenant protection during
+account deactivation, production-data upgrades and full HTTP/browser acceptance remain open before
 release. These bounded results do not constitute full 1.9.7 release acceptance.

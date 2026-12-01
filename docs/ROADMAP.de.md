@@ -152,30 +152,30 @@ Zuordnungen getrennt, auf MariaDB/PostgreSQL geprüft und pro Zieltabelle bis
 zum Commit serialisiert. Livefälle decken acht parallele Prozesse, gemeinsame
 Ziele verschiedener Projektzuordnungen und Audit-Rollback ab. Fehler/Panic/
 Budgetablauf lösen Rollback und Sperrfreigabe aus; siehe [CLI-Konfiguration](auth-role-cli.de.md).
-Die übrige globale Webadministration, vollständiger Letzter-Admin-Schutz und
-Produktionsdaten-Upgrades bleiben offen.
+Vollständiger Letzter-Admin-Schutz und Produktionsdaten-Upgrades bleiben offen.
 
 **1.9.7 globale Rollen-Webaktionen:** Grant/Revoke von Rollen und Rollenrechten
 prüfen Sitzung und globales Adminrecht in der Schreibtransaktion erneut, erhalten
 lokale Einträge und serialisieren pro Zieltabelle mit der CLI. HTTP-Livefälle
 auf MariaDB/PostgreSQL prüfen Entzug, veraltetes Modell und Audit-Rollback.
 Rollen-/Rechteentzüge schützen jetzt den letzten aktiven globalen Admin anhand
-des Endzustands. Globale Konto-/Sitzungspfade und vollständiger
-Letzter-Admin-Schutz bleiben offen.
+des Endzustands. Globale Konto-, Sitzungs- und Mitgliedschafts-Grants werden
+jetzt in der Schreibtransaktion erneut autorisiert; Kontodeaktivierung schützt
+den letzten globalen Admin. Mandantenadmin-Schutz bei Kontodeaktivierung und
+CLI-Operatorentzüge bleiben offen.
 
 **1.9.7 Mandantenadmin-Endzustand:** Rollen-, Rollenrechte- und
 Mitgliedschaftsentzug prüfen nach der Änderung aktive Konten/Mitgliedschaften
 und direkte wie rollenbasierte Adminrechte in derselben Transaktion.
 MariaDB-/PostgreSQL-Fälle decken Ersatzrecht, zweite Rolle und inaktives Backup
-ab. Kontodeaktivierung und weitere Pfade sind noch offen.
+ab. Mandantenadmin-Schutz bei globaler Kontodeaktivierung bleibt offen.
 
 **1.9.7 Mandantenadmin-Transaktionen:** Sitzung, Rechte und Mandantenzugang
 werden im Schreibpfad erneut unter Sperren geprüft; Rollenvergabe prüft auch
 Zielmitgliedschaft und Rolle. MariaDB-/PostgreSQL-Livefälle belegen Ablehnung
 nach Entzug, gemeinsamen Audit-Rollback und echte Lock-Waits. Das native
 [Beispiel und die Konfiguration](tenant-administration.de.md) sind dokumentiert.
-Andere globale Adminmutationen, vollständiger Letzter-Admin-Schutz und
-Produktions-Upgrade bleiben offen.
+Vollständiger Letzter-Admin-Schutz und Produktions-Upgrade bleiben offen.
 
 **1.9.7 Rechteabfrage:** Der gemeinsame Query-Builder ist mit einer isolierten
 MariaDB für globale/lokale Rechte, gleichnamige Rollen zweier Mandanten und
