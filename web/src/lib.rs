@@ -5841,10 +5841,7 @@ fn dispatch_tenant_auth_admin_post(
                     "tenant.role_revoke",
                     Some(user_id),
                     &format!("tenant_id={tenant_id};role={role}"),
-                    TenantAdminRemovalGuard::UserRole {
-                        role: role.to_owned(),
-                        user_id,
-                    },
+                    TenantAdminRemovalGuard::UserRole,
                 )
             }
         }
@@ -5897,9 +5894,7 @@ fn dispatch_tenant_auth_admin_post(
                         "tenant.role_permission_revoke",
                         None,
                         &details,
-                        TenantAdminRemovalGuard::RolePermission {
-                            role: role.to_owned(),
-                        },
+                        TenantAdminRemovalGuard::RolePermission,
                     )
                 } else {
                     audit(queries, "tenant.role_permission_revoke", None, &details)
@@ -6452,7 +6447,7 @@ fn dispatch_auth_admin_post(
                         target_role: None,
                         details: &format!("tenant_id={tenant_id}"),
                         tenant_id,
-                        removal_guard: Some(TenantAdminRemovalGuard::Membership { user_id }),
+                        removal_guard: Some(TenantAdminRemovalGuard::Membership),
                     },
                 )
             } else {

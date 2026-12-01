@@ -77,6 +77,15 @@ Die Eindeutigkeit nullable globaler Zuordnungen erfordert eine gesonderte
 Upgrade-/Constraint-Prüfung; diese Anleitung erklärt nicht alle Altmodelle
 allein durch das Beispiel für abgenommen.
 
+Bei mandantengebundenem Rollen-, Rollenrechte- und Mitgliedschaftsentzug prüft
+die Transaktion jetzt den gültigen Administratorzustand **nach** der Änderung.
+Aktive Konten und Mitgliedschaften sowie direkte und rollenbasierte Rechte
+zählen. Ein zusätzliches Recht oder eine zweite Rolle derselben Person
+verhindert keine zulässige Änderung; der Entzug des tatsächlich letzten
+Mandantenadministrators wird zurückgerollt. Kandidatenkonten und
+Mitgliedschaften werden vor der Prüfung gesperrt. Globale Kontodeaktivierung
+und andere Adminpfade müssen noch in denselben Schutz aufgenommen werden.
+
 Globale Rollen- und Rollenrechteänderungen über `/admin/access` verwenden in
 1.9.7 ausdrücklich `tenant_id IS NULL`, falls die Spalte nullable ist. Grants
 schreiben ebenfalls ausdrücklich NULL. Eine rein lokale, nicht-nullbare

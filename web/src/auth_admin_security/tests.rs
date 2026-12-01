@@ -167,6 +167,7 @@ fn live_admin_mutations_revalidate_session_membership_and_permissions() {
     db.deny_without_writes(&local, 11, true);
     db.attempt(&global, 22, true).unwrap(); // Global administration does not require membership.
     prove_global_role_mutations_recheck_actor_and_preserve_local_rows(&db);
+    prove_tenant_admin_poststate(&db, &global);
 
     // Reproduce a successful request preflight followed by permission revocation.
     let old_permissions =
@@ -325,6 +326,66 @@ fn prove_global_audit_failure_rolls_back(db: &TestDatabase) {
         )
         .rows
         .is_empty());
+}
+
+fn prove_tenant_admin_poststate(db: &TestDatabase, actor: &AdminActor) {
+    let attempt = |sql: &str, guard: TenantAdminRemovalGuard| {
+        execute_tenant_auth_admin_mutation(
+            &db.auth,
+            &db.url,
+            vec![Query {
+                sql: sql.into(),
+                params: vec![],
+            }],
+            TenantAuthAdminMutation {
+                actor,
+                global_only: false,
+                action: "tenant.test_revoke",
+                target_user_id: Some(1),
+                target_role: None,
+                details: "poststate test",
+                tenant_id: 11,
+                removal_guard: Some(guard),
+            },
+        )
+    };
+    let role_revoke =
+        "DELETE FROM user_roles WHERE user_id = 1 AND tenant_id = 11 AND role = 'admin'";
+    db.apply("UPDATE tenant_memberships SET active = false WHERE user_id = 4;");
+    let before_audit = db.count("auth_audit_log");
+    assert!(attempt(role_revoke, TenantAdminRemovalGuard::UserRole)
+        .unwrap_err()
+        .message
+        .contains("last tenant administrator"));
+    assert_eq!(db.count("auth_audit_log"), before_audit);
+    assert_eq!(db.query("SELECT COUNT(*) FROM user_roles WHERE user_id = 1 AND tenant_id = 11 AND role = 'admin'", vec![]).rows[0][0], "1");
+
+    // A direct grant keeps the tenant administered after the role is removed.
+    db.apply("INSERT INTO user_permissions (user_id, tenant_id, permission) VALUES (1, 11, 'auth.tenant.manage');");
+    attempt(role_revoke, TenantAdminRemovalGuard::UserRole).unwrap();
+    db.apply("INSERT INTO user_roles (user_id, tenant_id, role) VALUES (1, 11, 'admin');");
+    attempt("DELETE FROM role_permissions WHERE tenant_id = 11 AND role = 'admin' AND permission = 'auth.tenant.manage'", TenantAdminRemovalGuard::RolePermission).unwrap();
+    db.apply("INSERT INTO role_permissions (tenant_id, role, permission) VALUES (11, 'admin', 'auth.tenant.manage'); DELETE FROM user_permissions WHERE user_id = 1 AND tenant_id = 11 AND permission = 'auth.tenant.manage';");
+
+    // A second role on the same account also preserves administration.
+    db.apply("INSERT INTO user_roles (user_id, tenant_id, role) VALUES (1, 11, 'alternate_admin'); INSERT INTO role_permissions (tenant_id, role, permission) VALUES (11, 'alternate_admin', 'auth.tenant.manage');");
+    attempt(role_revoke, TenantAdminRemovalGuard::UserRole).unwrap();
+    db.apply("INSERT INTO user_roles (user_id, tenant_id, role) VALUES (1, 11, 'admin'); DELETE FROM user_roles WHERE user_id = 1 AND tenant_id = 11 AND role = 'alternate_admin'; DELETE FROM role_permissions WHERE tenant_id = 11 AND role = 'alternate_admin'; UPDATE tenant_memberships SET active = true WHERE user_id = 4;");
+
+    // An inactive backup account cannot satisfy the poststate invariant.
+    db.apply("UPDATE users SET active = false WHERE id = 4;");
+    assert!(attempt(role_revoke, TenantAdminRemovalGuard::UserRole)
+        .unwrap_err()
+        .message
+        .contains("last tenant administrator"));
+    assert!(attempt(
+        "UPDATE tenant_memberships SET active = false WHERE user_id = 1 AND tenant_id = 11",
+        TenantAdminRemovalGuard::Membership
+    )
+    .unwrap_err()
+    .message
+    .contains("last tenant administrator"));
+    db.apply("UPDATE users SET active = true WHERE id = 4;");
 }
 
 fn prove_global_role_mutations_recheck_actor_and_preserve_local_rows(db: &TestDatabase) {

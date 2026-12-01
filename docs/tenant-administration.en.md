@@ -72,6 +72,14 @@ existing global grants into local ones or vice versa. Uniqueness of nullable
 global assignments needs separate upgrade/constraint review; the example alone
 does not establish acceptance of every legacy model.
 
+Tenant role, role-permission and membership revocation now check the effective
+administrator state **after** the mutation in the same transaction. Active
+accounts and memberships, direct grants and role grants all count. An extra
+grant or second role for the same person no longer blocks a valid change; a
+revocation that removes the actual last tenant administrator rolls back.
+Candidate accounts and memberships are locked before checking. Global account
+deactivation and other administration paths still need this protection.
+
 In 1.9.7, global role and role-permission writes through `/admin/access` use
 `tenant_id IS NULL` when that column is nullable. Grants explicitly insert NULL.
 Tenant-only, non-nullable role storage is rejected. Before writing, the path

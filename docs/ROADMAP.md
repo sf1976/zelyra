@@ -153,6 +153,12 @@ local rows and serialize per target table with the CLI. MariaDB/PostgreSQL HTTP
 live cases cover revocation, stale source and audit rollback. Global account/
 session paths and complete last-administrator protection remain open.
 
+**1.9.7 tenant-admin poststate:** Role, role-permission and membership
+revocation check active accounts/memberships and direct plus role-based admin
+rights after mutation in the same transaction. MariaDB/PostgreSQL cases cover
+replacement rights, a second role and an inactive backup. Account deactivation
+and other paths remain open.
+
 **1.9.7 tenant-admin transactions:** The write path rereads and locks sessions,
 grants and tenant access; role assignment also rechecks target membership and
 role. MariaDB/PostgreSQL live cases verify denial after revocation, shared audit

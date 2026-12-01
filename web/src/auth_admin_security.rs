@@ -298,9 +298,63 @@ fn has_permission(
 
 #[derive(Clone, Debug)]
 pub(super) enum TenantAdminRemovalGuard {
-    RolePermission { role: String },
-    UserRole { role: String, user_id: i64 },
-    Membership { user_id: i64 },
+    RolePermission,
+    UserRole,
+    Membership,
+}
+
+fn tenant_has_active_admin(
+    auth: &AuthRoute,
+    transaction: &mut DecisionTransaction<'_>,
+    membership: &str,
+    tenant_id: i64,
+    postgres: bool,
+) -> Result<bool, DatabaseError> {
+    let active_member = if auth_table_has_column(auth, membership, "active") {
+        " AND m.active = true"
+    } else {
+        ""
+    };
+    let active_user = if auth_table_has_column(auth, &auth.table, "active") {
+        " AND u.active = true"
+    } else {
+        ""
+    };
+    let enabled = auth
+        .login_enabled_column
+        .as_deref()
+        .map_or(String::new(), |column| {
+            format!(" AND u.{} = true", quote_ident(column, postgres))
+        });
+    // Lock every eligible membership and account before checking rights.
+    // Concurrent status writes cannot interleave with this transaction; their
+    // own last-admin check remains a separate release requirement.
+    let candidates = transaction.execute(&Query {
+        sql: format!(
+            "SELECT m.user_id FROM {} AS m INNER JOIN {} AS u ON u.id = m.user_id WHERE m.tenant_id = :tenant_id{active_member}{active_user}{enabled} ORDER BY m.user_id FOR UPDATE",
+            quote_ident(membership, postgres),
+            quote_ident(&auth.table, postgres),
+        ),
+        params: vec![("tenant_id".into(), QueryValue::Int(tenant_id))],
+    })?;
+    let mut has_admin = false;
+    for row in candidates.rows {
+        let id = row
+            .first()
+            .and_then(|id| id.parse::<i64>().ok())
+            .ok_or_else(|| DatabaseError {
+                message: "tenant administrator candidate ID is invalid".into(),
+            })?;
+        has_admin |= has_permission(
+            auth,
+            transaction,
+            id,
+            Some(tenant_id),
+            TENANT_ADMIN_PERMISSION,
+            postgres,
+        )?;
+    }
+    Ok(has_admin)
 }
 
 pub(super) struct TenantAuthAdminMutation<'a> {
@@ -344,7 +398,7 @@ fn execute_tenant_auth_admin_transaction(
     mutation: &TenantAuthAdminMutation<'_>,
 ) -> Result<zelyra_database::QueryResult, zelyra_database::DatabaseError> {
     let tenant_id = mutation.tenant_id;
-    let (Some(roles_table), Some(role_permissions_table), Some((membership, tenant))) = (
+    let (Some(_roles_table), Some(role_permissions_table), Some((membership, tenant))) = (
         auth.roles_table.as_deref(),
         auth.role_permissions_table.as_deref(),
         auth_admin_membership_tables(auth)
@@ -415,88 +469,26 @@ fn execute_tenant_auth_admin_transaction(
                 });
             }
         }
-        if let Some(removal_guard) = &mutation.removal_guard {
-            let active = if auth_table_has_column(auth, &membership.name, "active") {
-                " AND m.active = true"
-            } else {
-                ""
-            };
-            let count = |transaction: &mut zelyra_database::DecisionTransaction<'_>,
-                         affected: bool|
-             -> Result<i64, zelyra_database::DatabaseError> {
-                let needs_role = affected
-                    && matches!(
-                        &removal_guard,
-                        TenantAdminRemovalGuard::RolePermission { .. }
-                            | TenantAdminRemovalGuard::UserRole { .. }
-                    );
-                let needs_user = affected
-                    && matches!(
-                        &removal_guard,
-                        TenantAdminRemovalGuard::UserRole { .. }
-                            | TenantAdminRemovalGuard::Membership { .. }
-                    );
-                let role_predicate = if needs_role {
-                    " AND ur.role = :role"
-                } else {
-                    ""
-                };
-                let user_predicate = if needs_user {
-                    " AND ur.user_id = :target_user_id"
-                } else {
-                    ""
-                };
-                let mut params = vec![
-                    ("tenant_id".into(), QueryValue::Int(tenant_id)),
-                    (
-                        "permission".into(),
-                        QueryValue::String(TENANT_ADMIN_PERMISSION.to_owned()),
-                    ),
-                ];
-                if needs_role {
-                    let role = match &removal_guard {
-                        TenantAdminRemovalGuard::RolePermission { role }
-                        | TenantAdminRemovalGuard::UserRole { role, .. } => role,
-                        TenantAdminRemovalGuard::Membership { .. } => unreachable!(),
-                    };
-                    params.push(("role".into(), QueryValue::String(role.clone())));
-                }
-                if needs_user {
-                    let user_id = match &removal_guard {
-                        TenantAdminRemovalGuard::UserRole { user_id, .. }
-                        | TenantAdminRemovalGuard::Membership { user_id } => user_id,
-                        TenantAdminRemovalGuard::RolePermission { .. } => unreachable!(),
-                    };
-                    params.push(("target_user_id".into(), QueryValue::Int(*user_id)));
-                }
-                let result = transaction.execute(&zelyra_database::Query {
-                    sql: format!(
-                        "SELECT COUNT(DISTINCT ur.user_id) FROM {} AS ur INNER JOIN {} AS rp ON rp.tenant_id = ur.tenant_id AND rp.role = ur.role INNER JOIN {} AS m ON m.user_id = ur.user_id AND m.tenant_id = ur.tenant_id WHERE ur.tenant_id = :tenant_id AND rp.permission = :permission{active}{role_predicate}{user_predicate}",
-                        quote_ident(roles_table, is_postgres),
-                        quote_ident(role_permissions_table, is_postgres),
-                        quote_ident(&membership.name, is_postgres),
-                    ),
-                    params,
-                })?;
-                result
-                    .rows
-                    .first()
-                    .and_then(|row| row.first())
-                    .and_then(|value| value.parse::<i64>().ok())
-                    .ok_or_else(|| zelyra_database::DatabaseError {
-                        message: "tenant administrator count is missing".into(),
-                    })
-            };
-            let total_admins = count(transaction, false)?;
-            let affected_admins = count(transaction, true)?;
-            if affected_admins > 0 && total_admins <= affected_admins {
-                return Err(zelyra_database::DatabaseError {
-                    message: "the last tenant administrator cannot be removed".into(),
-                });
-            }
-        }
+        let admin_before = if mutation.removal_guard.is_some() {
+            tenant_has_active_admin(auth, transaction, &membership.name, tenant_id, is_postgres)?
+        } else {
+            false
+        };
         for query in &queries {
             transaction.execute(query)?;
+        }
+        if admin_before
+            && !tenant_has_active_admin(
+                auth,
+                transaction,
+                &membership.name,
+                tenant_id,
+                is_postgres,
+            )?
+        {
+            return Err(DatabaseError {
+                message: "the last tenant administrator cannot be removed".into(),
+            });
         }
         Ok(zelyra_database::QueryResult::default())
     })
