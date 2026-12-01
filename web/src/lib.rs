@@ -23,6 +23,7 @@ use zelyra_database::{QueryValue, Schema};
 use zelyra_forms::validate;
 use zelyra_forms::FieldError;
 use zelyra_runtime::Value as RuntimeValue;
+mod auth_admin_security;
 mod auth_permissions;
 mod edit_snapshot;
 pub mod file_storage;
@@ -36,6 +37,10 @@ mod password_reset;
 mod server;
 mod state_guards;
 mod ui;
+use auth_admin_security::{
+    execute_tenant_auth_admin_mutation, AdminActor, TenantAdminRemovalGuard,
+    TenantAuthAdminMutation,
+};
 #[cfg(test)]
 use auth_permissions::delegated_access_permissions_query;
 use auth_permissions::user_permission_queries;
@@ -5533,6 +5538,9 @@ fn dispatch_tenant_auth_admin_post(
     ) {
         return Response::html(403, "<h1>403 Forbidden</h1><p>Invalid CSRF token.</p>");
     }
+    let Some(actor) = AdminActor::from_request(actor_user_id, request) else {
+        return Response::html(401, "<h1>401 Unauthorized</h1>");
+    };
     let Some((membership, _tenant)) = (match auth_admin_membership_tables(auth) {
         Ok(tables) => tables,
         Err(error) => {
@@ -5610,9 +5618,17 @@ fn dispatch_tenant_auth_admin_post(
             database_url,
             queries,
             TenantAuthAdminMutation {
-                actor_user_id,
+                actor: &actor,
+                global_only: false,
                 action: event,
                 target_user_id: target,
+                target_role: if matches!(event, "tenant.role_grant" | "tenant.user_create")
+                    && !role.is_empty()
+                {
+                    Some(role)
+                } else {
+                    None
+                },
                 details,
                 tenant_id,
                 removal_guard: None,
@@ -5629,9 +5645,17 @@ fn dispatch_tenant_auth_admin_post(
             database_url,
             queries,
             TenantAuthAdminMutation {
-                actor_user_id,
+                actor: &actor,
+                global_only: false,
                 action: event,
                 target_user_id: target,
+                target_role: if matches!(event, "tenant.role_grant" | "tenant.user_create")
+                    && !role.is_empty()
+                {
+                    Some(role)
+                } else {
+                    None
+                },
                 details,
                 tenant_id,
                 removal_guard: Some(guard),
@@ -5888,6 +5912,9 @@ fn dispatch_tenant_auth_admin_post(
         }
     };
     if let Err(error) = result {
+        if auth_admin_security::is_authorization_denial(&error) {
+            return Response::html(403, "<h1>403 Forbidden</h1>");
+        }
         eprintln!("zelyra web: tenant administration write failed: {error}");
         return Response::html(
             409,
@@ -5978,170 +6005,6 @@ fn execute_auth_admin_mutation(
     }
     zelyra_database::execute_mariadb_queries(database_url, &queries, true)
         .map(|_| zelyra_database::QueryResult::default())
-}
-
-#[derive(Clone, Debug)]
-enum TenantAdminRemovalGuard {
-    RolePermission { role: String },
-    UserRole { role: String, user_id: i64 },
-    Membership { user_id: i64 },
-}
-
-struct TenantAuthAdminMutation<'a> {
-    actor_user_id: i64,
-    action: &'a str,
-    target_user_id: Option<i64>,
-    details: &'a str,
-    tenant_id: i64,
-    removal_guard: Option<TenantAdminRemovalGuard>,
-}
-
-fn execute_tenant_auth_admin_mutation(
-    auth: &AuthRoute,
-    database_url: &str,
-    mut queries: Vec<zelyra_database::Query>,
-    mutation: TenantAuthAdminMutation<'_>,
-) -> Result<zelyra_database::QueryResult, zelyra_database::DatabaseError> {
-    let TenantAuthAdminMutation {
-        actor_user_id,
-        action,
-        target_user_id,
-        details,
-        tenant_id,
-        removal_guard,
-    } = mutation;
-    let Some(audit_table) = auth.audit_table.as_deref() else {
-        // The tenant lock and role checks still run when audit storage is not configured.
-        return execute_tenant_auth_admin_transaction(
-            auth,
-            database_url,
-            queries,
-            tenant_id,
-            removal_guard,
-        );
-    };
-    queries.extend(audit_insert_queries(
-        audit_table,
-        auth.audit_chain,
-        Some(actor_user_id),
-        action,
-        target_user_id,
-        details,
-    ));
-    execute_tenant_auth_admin_transaction(auth, database_url, queries, tenant_id, removal_guard)
-}
-
-fn execute_tenant_auth_admin_transaction(
-    auth: &AuthRoute,
-    database_url: &str,
-    queries: Vec<zelyra_database::Query>,
-    tenant_id: i64,
-    removal_guard: Option<TenantAdminRemovalGuard>,
-) -> Result<zelyra_database::QueryResult, zelyra_database::DatabaseError> {
-    let (Some(roles_table), Some(role_permissions_table), Some((membership, tenant))) = (
-        auth.roles_table.as_deref(),
-        auth.role_permissions_table.as_deref(),
-        auth_admin_membership_tables(auth)
-            .map_err(|message| zelyra_database::DatabaseError { message })?,
-    ) else {
-        return Err(zelyra_database::DatabaseError {
-            message: "tenant role administration is not configured".into(),
-        });
-    };
-    let is_postgres = zelyra_database::is_postgres_url(database_url);
-    zelyra_database::with_mariadb_transaction(database_url, |transaction| {
-        transaction.execute(&zelyra_database::Query {
-            sql: format!(
-                "SELECT id FROM {} WHERE id = :tenant_id FOR UPDATE",
-                quote_ident(&tenant.name, is_postgres),
-            ),
-            params: vec![("tenant_id".into(), QueryValue::Int(tenant_id))],
-        })?;
-        if let Some(removal_guard) = removal_guard {
-            let active = if auth_table_has_column(auth, &membership.name, "active") {
-                " AND m.active = true"
-            } else {
-                ""
-            };
-            let count = |transaction: &mut zelyra_database::MariaDbTransaction<'_>,
-                         affected: bool|
-             -> Result<i64, zelyra_database::DatabaseError> {
-                let needs_role = affected
-                    && matches!(
-                        &removal_guard,
-                        TenantAdminRemovalGuard::RolePermission { .. }
-                            | TenantAdminRemovalGuard::UserRole { .. }
-                    );
-                let needs_user = affected
-                    && matches!(
-                        &removal_guard,
-                        TenantAdminRemovalGuard::UserRole { .. }
-                            | TenantAdminRemovalGuard::Membership { .. }
-                    );
-                let role_predicate = if needs_role {
-                    " AND ur.role = :role"
-                } else {
-                    ""
-                };
-                let user_predicate = if needs_user {
-                    " AND ur.user_id = :target_user_id"
-                } else {
-                    ""
-                };
-                let mut params = vec![
-                    ("tenant_id".into(), QueryValue::Int(tenant_id)),
-                    (
-                        "permission".into(),
-                        QueryValue::String(TENANT_ADMIN_PERMISSION.to_owned()),
-                    ),
-                ];
-                if needs_role {
-                    let role = match &removal_guard {
-                        TenantAdminRemovalGuard::RolePermission { role }
-                        | TenantAdminRemovalGuard::UserRole { role, .. } => role,
-                        TenantAdminRemovalGuard::Membership { .. } => unreachable!(),
-                    };
-                    params.push(("role".into(), QueryValue::String(role.clone())));
-                }
-                if needs_user {
-                    let user_id = match &removal_guard {
-                        TenantAdminRemovalGuard::UserRole { user_id, .. }
-                        | TenantAdminRemovalGuard::Membership { user_id } => user_id,
-                        TenantAdminRemovalGuard::RolePermission { .. } => unreachable!(),
-                    };
-                    params.push(("target_user_id".into(), QueryValue::Int(*user_id)));
-                }
-                let result = transaction.execute(&zelyra_database::Query {
-                    sql: format!(
-                        "SELECT COUNT(DISTINCT ur.user_id) FROM {} AS ur INNER JOIN {} AS rp ON rp.tenant_id = ur.tenant_id AND rp.role = ur.role INNER JOIN {} AS m ON m.user_id = ur.user_id AND m.tenant_id = ur.tenant_id WHERE ur.tenant_id = :tenant_id AND rp.permission = :permission{active}{role_predicate}{user_predicate}",
-                        quote_ident(roles_table, is_postgres),
-                        quote_ident(role_permissions_table, is_postgres),
-                        quote_ident(&membership.name, is_postgres),
-                    ),
-                    params,
-                })?;
-                result
-                    .rows
-                    .first()
-                    .and_then(|row| row.first())
-                    .and_then(|value| value.parse::<i64>().ok())
-                    .ok_or_else(|| zelyra_database::DatabaseError {
-                        message: "tenant administrator count is missing".into(),
-                    })
-            };
-            let total_admins = count(transaction, false)?;
-            let affected_admins = count(transaction, true)?;
-            if affected_admins > 0 && total_admins <= affected_admins {
-                return Err(zelyra_database::DatabaseError {
-                    message: "the last tenant administrator cannot be removed".into(),
-                });
-            }
-        }
-        for query in &queries {
-            transaction.execute(query)?;
-        }
-        Ok(zelyra_database::QueryResult::default())
-    })
 }
 
 pub fn audit_insert_queries_for(
@@ -6499,7 +6362,10 @@ fn dispatch_auth_admin_post(
                     "<h1>409 Conflict</h1><p>Tenant membership administration is not configured.</p>",
                 );
             };
-            let membership_name = quote_identifier(&membership.name);
+            let membership_name = quote_ident(
+                &membership.name,
+                zelyra_database::is_postgres_url(database_url),
+            );
             let has_active = membership
                 .columns
                 .iter()
@@ -6567,14 +6433,19 @@ fn dispatch_auth_admin_post(
                 let Some(actor_user_id) = actor_user_id else {
                     return Response::html(401, "<h1>401 Unauthorized</h1>");
                 };
+                let Some(actor) = AdminActor::from_request(actor_user_id, request) else {
+                    return Response::html(401, "<h1>401 Unauthorized</h1>");
+                };
                 execute_tenant_auth_admin_mutation(
                     auth,
                     database_url,
                     queries,
                     TenantAuthAdminMutation {
-                        actor_user_id,
+                        actor: &actor,
+                        global_only: true,
                         action: event,
                         target_user_id: Some(user_id),
+                        target_role: None,
                         details: &format!("tenant_id={tenant_id}"),
                         tenant_id,
                         removal_guard: Some(TenantAdminRemovalGuard::Membership { user_id }),
@@ -7051,6 +6922,9 @@ fn dispatch_auth_admin_post(
         }
     };
     if let Err(error) = result {
+        if auth_admin_security::is_authorization_denial(&error) {
+            return Response::html(403, "<h1>403 Forbidden</h1>");
+        }
         eprintln!("zelyra web: auth administration write failed: {error}");
         if operation == "revoke_membership" {
             return Response::html(

@@ -739,3 +739,17 @@ the scheduler: Zelyra also verifies that the systemd unit for this exact
 project is active. Without the marker, or outside that service, `serve` does
 not execute schedules. Affected commands are `zelyra service install|change`
 and `zelyra serve`; the Linux scheduler integration test verifies this gate.
+
+## Tenant administration and persistent sessions (1.9.7)
+
+The [configuration guide](tenant-administration.en.md) explains `auth` source
+declarations, grant/session storage, active membership, global versus local
+grants and HTTP failures in transactional tenant-administration writes. No
+environment switch disables reauthorization. This path requires persistent
+database sessions; process settings and `.env` never replace `auth` table mappings.
+
+The live test uses the existing `ZELYRA_TEST_DATABASE_URL` test variable
+(process environment only, no default, confidential connection data, not a
+production feature). It accepts only database `zelyra_admin197_test`; CI creates
+it separately on MariaDB/PostgreSQL. See test
+`live_admin_mutations_revalidate_session_membership_and_permissions`.

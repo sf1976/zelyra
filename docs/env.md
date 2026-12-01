@@ -820,3 +820,18 @@ nie Variablennamen oder Werte. Die Datei wird auf Symlinks, Typen und eine
 Größe von höchstens 1 MiB geprüft und ist weder Bestandteil des Paket-Lockfiles
 noch derzeit eine Runtime-Einstellung. Geprüft durch Paket- und CLI-
 Integrationstests.
+
+## Mandantenadministration und persistente Sitzungen (1.9.7)
+
+Die [Konfigurationsanleitung](tenant-administration.de.md) beschreibt die
+`auth`-Quelldeklarationen, Rechte-/Sitzungstabellen, aktive Mitgliedschaften,
+globale gegenüber lokalen Vergaben und HTTP-Fehler im transaktionalen
+Mandantenadmin-Schreibpfad. Es gibt keinen Umgebungs-Schalter zum Abschalten
+der erneuten Autorisierung. Der Pfad benötigt persistente Datenbanksitzungen;
+Prozessumgebung und `.env` ändern keine `auth`-Tabellenzuordnung.
+
+Der Live-Test verwendet die vorhandene Testvariable `ZELYRA_TEST_DATABASE_URL`
+(nur Prozessumgebung, kein Default, vertrauliche Verbindungsdaten, keine
+Produktionsfunktion). Er akzeptiert ausschließlich die Datenbank
+`zelyra_admin197_test`; die CI legt sie getrennt auf MariaDB/PostgreSQL an.
+Siehe den Test `live_admin_mutations_revalidate_session_membership_and_permissions`.

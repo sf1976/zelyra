@@ -1,0 +1,87 @@
+// A native tenant administration example. Configure DATABASE_URL externally.
+// This example declares schema; it does not create accounts or grant access.
+auth users {
+    table: users
+    sessions: auth_sessions
+    login_enabled: enabled
+    memberships: tenant_memberships
+    permissions: user_permissions
+    roles: user_roles
+    role_permissions: role_permissions
+    audit: auth_audit_log
+    admin_path: "/admin/access"
+    admin_permission: "auth.manage"
+    admin_role: admin
+}
+
+table users {
+    id: Id primary auto
+    email: Email required unique
+    password_hash: String(255) required
+    active: Bool required default true
+    enabled: Bool required default true
+}
+
+table tenants {
+    id: Id primary auto
+    name: String(100) required
+}
+
+table tenant_memberships {
+    id: Id primary auto
+    user: User required
+    tenant: Tenant required
+    active: Bool required default true
+    unique { user tenant }
+}
+
+table auth_sessions {
+    id: Id primary auto
+    user: User required
+    token_hash: String(64) required unique
+    expires_at: Timestamp required
+    mfa_verified: Bool required default false
+}
+
+table user_permissions {
+    id: Id primary auto
+    user: User required
+    tenant: Tenant?
+    permission: String(100) required
+    unique { user tenant permission }
+}
+
+table user_roles {
+    id: Id primary auto
+    user: User required
+    tenant: Tenant?
+    role: String(100) required
+    unique { user tenant role }
+}
+
+table role_permissions {
+    id: Id primary auto
+    tenant: Tenant?
+    role: String(100) required
+    permission: String(100) required
+    unique { tenant role permission }
+}
+
+table auth_audit_log {
+    id: Id primary auto
+    actor_user_id: Int?
+    event: String(100) required
+    target_user_id: Int?
+    details: String(1000) required
+    created_at: Timestamp default now
+}
+
+page "/" {
+    html {
+        <h1>Tenant administration</h1>
+        <p>Sign in, then open the administration URL with your tenant context.</p>
+        <a href="/login">Sign in</a>
+    }
+}
+
+fn main() {}

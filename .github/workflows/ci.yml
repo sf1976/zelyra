@@ -224,6 +224,15 @@ jobs:
           MYSQL_PWD=root mariadb --host=127.0.0.1 --user=root --execute='CREATE DATABASE zelyra_auth197_test'
           ZELYRA_TEST_DATABASE_URL=mariadb://root:root@127.0.0.1:3306/zelyra_auth197_test \
             cargo test --locked -p zelyra-web live_permission_queries_isolate_same_named_tenant_roles_and_revocations -- --ignored --nocapture
+      - name: Verify transactional tenant administration on MariaDB and PostgreSQL
+        run: |
+          target/debug/zelyra check examples/tenant_administration/main.zyl
+          MYSQL_PWD=root mariadb --host=127.0.0.1 --user=root --execute='CREATE DATABASE zelyra_admin197_test'
+          PGPASSWORD=zelyra_ci psql --host=127.0.0.1 --username=zelyra_ci --dbname=zelyra_ci --command='CREATE DATABASE zelyra_admin197_test'
+          ZELYRA_TEST_DATABASE_URL=mariadb://root:root@127.0.0.1:3306/zelyra_admin197_test \
+            cargo test --locked -p zelyra-web live_admin_mutations_revalidate_session_membership_and_permissions -- --ignored --nocapture
+          ZELYRA_TEST_DATABASE_URL=postgresql://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_admin197_test \
+            cargo test --locked -p zelyra-web live_admin_mutations_revalidate_session_membership_and_permissions -- --ignored --nocapture
       - name: Verify scoped SQL on MariaDB and PostgreSQL
         run: |
           MYSQL_PWD=root mariadb --host=127.0.0.1 --user=root --execute='CREATE DATABASE zelyra_tenant_sql_ci'

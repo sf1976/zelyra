@@ -139,6 +139,13 @@ retention/deletion across versions and restore, subject exports and documented
 provider/location approval. [Privacy acceptance](release-plans/1.9.7-storage.en.md)
 remains open; no blanket GDPR compliance is claimed.
 
+**1.9.7 tenant-admin transactions:** The write path rereads and locks sessions,
+grants and tenant access; role assignment also rechecks target membership and
+role. MariaDB/PostgreSQL live cases verify denial after revocation, shared audit
+rollback and actual lock waits. The native [example and configuration](tenant-administration.en.md)
+are documented. Other global mutations, complete last-administrator protection,
+CLI scope and production upgrades remain open.
+
 **1.9.7 permission queries:** The shared query builder is verified on an isolated
 MariaDB for global/local grants, same-named roles across two tenants and
 revocation, and included in CI. Integrating reauthorization into all critical
@@ -146,7 +153,7 @@ administration transactions remains open.
 
 **1.9.7 working status:** Permission-storage schema checking (`E-AUTH-043`)
 is implemented with positive and negative CLI tests. Production upgrades and
-transactional authorization remain open. A [shared email module](release-plans/1.9.7-email.en.md)
+transactional authorization of other global mutations remain open. A [shared email module](release-plans/1.9.7-email.en.md)
 is also planned for SMTP, relay adapters (including Mailjet/Mailchimp
 Transactional), tenant-bound delivery accounts, templates, attachments and
 delivery status. It builds on existing mail/outbox support and will be
