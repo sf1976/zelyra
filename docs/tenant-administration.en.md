@@ -29,9 +29,9 @@ zelyra db plan examples/tenant_administration/main.zyl
 Generate a first account's hash using `zelyra auth hash-password --stdin`,
 then provision the account and its explicitly chosen global or tenant-local scope
 through a reviewed operator procedure. There is no default password or
-automatically privileged first user. Existing CLI role commands still need scope
-review for tables containing `tenant_id` before 1.9.7 release; this guide does
-not yet recommend CLI bootstrap as accepted for that mixed model.
+automatically privileged first user. [CLI role commands](auth-role-cli.en.md) now constrain operations to global
+NULL assignments and are verified with real MariaDB/PostgreSQL processes;
+manage local grants through tenant administration.
 
 ## Declarations and safe starting values
 

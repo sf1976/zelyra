@@ -8,6 +8,15 @@ use zelyra_database::{DatabaseError, DecisionTransaction, Query, QueryValue};
 
 const AUTHORIZATION_DENIED: &str = "ZELYRA_ADMIN_AUTHORIZATION_REVOKED";
 
+/// Shared database lock scope for a trusted global mutation's physical table.
+/// Other auth mappings must not split the lock for a shared target table.
+pub fn global_auth_lock_scope(table: &str) -> String {
+    // Case-insensitive database identifiers must not split one physical lock.
+    // On case-sensitive backends, this can only serialize extra distinct tables.
+    let table = table.to_lowercase();
+    format!("auth:global-table:{}:{table}", table.len())
+}
+
 pub(super) struct AdminActor {
     pub user_id: i64,
     session_hash: String,

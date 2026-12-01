@@ -83,6 +83,52 @@ pub fn with_decision_transaction<T>(
             Ok(value)
         });
     }
+    with_postgres_decision_transaction(database_url, false, operation)
+}
+
+/// Serialize a trusted application mutation in one database scope. The lock
+/// covers commit/rollback and needs no lock table or additional connection.
+/// PostgreSQL uses READ COMMITTED so reads after a contended lock see commits
+/// from the previous holder even if the server default is REPEATABLE READ.
+pub fn with_advisory_decision_transaction<T>(
+    database_url: &str,
+    scope: &str,
+    operation: impl FnOnce(&mut DecisionTransaction<'_>) -> Result<T, DatabaseError>,
+) -> Result<T, DatabaseError> {
+    if scope.is_empty() || scope.len() > 4096 || scope.chars().any(char::is_control) {
+        return Err(DatabaseError {
+            message: "advisory transaction scope must contain 1 to 4096 non-control bytes".into(),
+        });
+    }
+    remaining_query_budget()?;
+    if !is_postgres_url(database_url) {
+        let name = mariadb_advisory_lock_name(database_url, scope)?;
+        let wait_seconds = MariaDbTimeouts::from_env()?.query_seconds;
+        return with_mariadb_advisory_transaction(
+            database_url,
+            &name,
+            wait_seconds,
+            |transaction| run_operation(transaction, operation),
+        );
+    }
+    let digest = Sha256::digest(scope.as_bytes());
+    let mut key = [0; 8];
+    key.copy_from_slice(&digest[..8]);
+    let key = i64::from_be_bytes(key);
+    with_postgres_decision_transaction(database_url, true, |transaction| {
+        transaction.execute(&Query {
+            sql: "SELECT 1 AS locked FROM pg_advisory_xact_lock(:zelyra_lock_key)".into(),
+            params: vec![("zelyra_lock_key".into(), QueryValue::Int(key))],
+        })?;
+        operation(transaction)
+    })
+}
+
+fn with_postgres_decision_transaction<T>(
+    database_url: &str,
+    read_committed: bool,
+    operation: impl FnOnce(&mut DecisionTransaction<'_>) -> Result<T, DatabaseError>,
+) -> Result<T, DatabaseError> {
     let settings = MariaDbTimeouts::from_env()?;
     let tls = MariaDbTlsSettings::from_env()?;
     let pool = postgres_pool(database_url, settings, tls)?;
@@ -90,11 +136,11 @@ pub fn with_decision_transaction<T>(
     match &pool {
         PostgresPool::Plain(pool) => {
             let mut client = pool.get_timeout(wait).map_err(postgres_pool_error)?;
-            on_postgres_client(&mut client, settings, operation)
+            on_postgres_client(&mut client, settings, read_committed, operation)
         }
         PostgresPool::Tls(pool) => {
             let mut client = pool.get_timeout(wait).map_err(postgres_pool_error)?;
-            on_postgres_client(&mut client, settings, operation)
+            on_postgres_client(&mut client, settings, read_committed, operation)
         }
     }
 }
@@ -189,11 +235,20 @@ impl Executor for PostgresDecision<'_> {
 fn on_postgres_client<T>(
     client: &mut PostgresClient,
     settings: MariaDbTimeouts,
+    read_committed: bool,
     operation: impl FnOnce(&mut DecisionTransaction<'_>) -> Result<T, DatabaseError>,
 ) -> Result<T, DatabaseError> {
     remaining_query_budget()?;
     let mut executor = PostgresDecision {
-        transaction: client.transaction().map_err(postgres_driver_error)?,
+        transaction: if read_committed {
+            client
+                .build_transaction()
+                .isolation_level(postgres::IsolationLevel::ReadCommitted)
+                .start()
+        } else {
+            client.transaction()
+        }
+        .map_err(postgres_driver_error)?,
         settings,
     };
     let value = run_operation(&mut executor, operation)?;

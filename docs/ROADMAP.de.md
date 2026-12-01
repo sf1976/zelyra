@@ -147,6 +147,14 @@ Versionen und Restore, Auskunftsexport und dokumentierte Anbieter-/Standortfreig
 Die [Datenschutz-Abnahme](release-plans/1.9.7-storage.de.md) ist offen;
 eine pauschale DSGVO-Konformität wird nicht zugesagt.
 
+**1.9.7 globale CLI-Rollen:** Globale NULL-Vergaben sind von lokalen
+Zuordnungen getrennt, auf MariaDB/PostgreSQL geprüft und pro Zieltabelle bis
+zum Commit serialisiert. Livefälle decken acht parallele Prozesse, gemeinsame
+Ziele verschiedener Projektzuordnungen und Audit-Rollback ab. Fehler/Panic/
+Budgetablauf lösen Rollback und Sperrfreigabe aus; siehe [CLI-Konfiguration](auth-role-cli.de.md).
+Die übrige globale Webadministration, vollständiger Letzter-Admin-Schutz und
+Produktionsdaten-Upgrades bleiben offen.
+
 **1.9.7 Mandantenadmin-Transaktionen:** Sitzung, Rechte und Mandantenzugang
 werden im Schreibpfad erneut unter Sperren geprüft; Rollenvergabe prüft auch
 Zielmitgliedschaft und Rolle. MariaDB-/PostgreSQL-Livefälle belegen Ablehnung

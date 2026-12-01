@@ -835,3 +835,20 @@ Der Live-Test verwendet die vorhandene Testvariable `ZELYRA_TEST_DATABASE_URL`
 Produktionsfunktion). Er akzeptiert ausschließlich die Datenbank
 `zelyra_admin197_test`; die CI legt sie getrennt auf MariaDB/PostgreSQL an.
 Siehe den Test `live_admin_mutations_revalidate_session_membership_and_permissions`.
+
+## Globale CLI-Rollen und Sperren (1.9.7)
+
+[CLI-Konfiguration](auth-role-cli.de.md) erklärt die erste Auth-Deklaration,
+globale NULL-Vergaben, unveränderte lokale Rechte und `E-AUTH-044` bei
+nicht-nullbarem Mandantenkontext. Die Befehle unterstützen MariaDB/MySQL und
+PostgreSQL. Es gibt keinen Schalter zum Aufheben der Scope-Prüfung oder Sperre.
+`ZELYRA_DB_QUERY_TIMEOUT_SECS` (Standard 30 Sekunden, Prozessumgebung) begrenzt
+auch die Advisory-Lock-Akquisition; ein vorhandenes Anfragebudget kann strenger
+sein. PostgreSQL verwendet für diesen CLI-Schreibpfad READ COMMITTED unabhängig
+vom Serverstandard, ohne die normale DecisionTransaction-Isolation zu ändern.
+Die Sperre benötigt keine zusätzliche Tabelle und keine zweite Poolverbindung.
+
+Die Live-Tests verwenden ausschließlich `zelyra_auth_cli197_test` über die
+vorhandene Prozess-Testvariable `ZELYRA_TEST_DATABASE_URL` (kein Default,
+vertrauliche Verbindungsdaten). Sie prüfen echte CLI-Prozesse und die
+Transaktionsbereinigung, auch mit `ZELYRA_DB_POOL_MAX_SIZE=1`.

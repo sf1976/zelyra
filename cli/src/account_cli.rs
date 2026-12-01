@@ -2,14 +2,18 @@ use super::*;
 
 fn auth_usage() {
     eprintln!(
-        "Usage:\n  zelyra auth hash-password\n  zelyra auth hash-password --stdin\n  zelyra auth role grant <file.zyl> <user-id> <role>\n  zelyra auth role revoke <file.zyl> <user-id> <role>\n  zelyra auth role-permission grant <file.zyl> <role> <permission>\n  zelyra auth role-permission revoke <file.zyl> <role> <permission>\n\nRole commands use ZELYRA_DATABASE_<NAME>_URL (with DATABASE_URL as compatibility fallback) and the role tables declared in the first auth definition.\nThe interactive password form does not echo passwords. Use --stdin for automation."
+        "Usage:\n  zelyra auth hash-password\n  zelyra auth hash-password --stdin\n  zelyra auth role grant <file.zyl> <user-id> <role>\n  zelyra auth role revoke <file.zyl> <user-id> <role>\n  zelyra auth role-permission grant <file.zyl> <role> <permission>\n  zelyra auth role-permission revoke <file.zyl> <role> <permission>\n\nRole commands use ZELYRA_DATABASE_<NAME>_URL (with DATABASE_URL as compatibility fallback) and the role tables declared in the first auth definition.\nRole commands operate on global grants only; when tenant_id exists, they explicitly use NULL and preserve tenant-local rows.\nThe interactive password form does not echo passwords. Use --stdin for automation."
     );
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct AuthRoleTables {
+    users: String,
+    database_url: String,
     assignments: String,
+    assignments_tenant: Option<bool>,
     permissions: String,
+    permissions_tenant: Option<bool>,
     audit: Option<String>,
     audit_chain: bool,
 }
@@ -32,7 +36,30 @@ fn auth_role_tables(path: &str) -> Result<AuthRoleTables, ExitCode> {
         );
         return Err(ExitCode::from(1));
     };
+    let schema = build_schema(&program).map_err(|errors| {
+        for error in errors {
+            eprintln!("error[E-AUTH-043]: {error}");
+        }
+        ExitCode::from(1)
+    })?;
+    let tenant_nullable = |name: &str| {
+        schema
+            .tables
+            .iter()
+            .find(|table| table.name == name)
+            .and_then(|table| {
+                table
+                    .columns
+                    .iter()
+                    .find(|column| column.name == "tenant_id")
+            })
+            .map(|column| column.nullable)
+    };
     Ok(AuthRoleTables {
+        users: auth.table.clone(),
+        database_url: auth_role_database_url(path, &program)?,
+        assignments_tenant: tenant_nullable(&assignments),
+        permissions_tenant: tenant_nullable(&permissions),
         assignments,
         permissions,
         audit: auth.audit_table.clone(),
@@ -56,12 +83,8 @@ pub(super) fn project_database_url(
         .map(|url| url.or_else(|| database_url_from_program(program)))
 }
 
-fn auth_role_database_url(path: &str) -> Result<String, ExitCode> {
-    let program = match validate(path) {
-        Ok(program) => program,
-        Err(()) => return Err(ExitCode::from(1)),
-    };
-    let project_url = match project_database_url(path, &program) {
+fn auth_role_database_url(path: &str, program: &zelyra_ast::Program) -> Result<String, ExitCode> {
+    let project_url = match project_database_url(path, program) {
         Ok(url) => url,
         Err(error) => {
             eprintln!("error[E-ENV-001]: {error}");
@@ -69,9 +92,17 @@ fn auth_role_database_url(path: &str) -> Result<String, ExitCode> {
         }
     };
     match project_url {
-        Some(url) if url.starts_with("mariadb://") || url.starts_with("mysql://") => Ok(url),
+        Some(url)
+            if url.starts_with("mariadb://")
+                || url.starts_with("mysql://")
+                || zelyra_database::is_postgres_url(&url) =>
+        {
+            Ok(url)
+        }
         Some(_) => {
-            eprintln!("error[E-AUTH-016]: role commands require a MariaDB database URL");
+            eprintln!(
+                "error[E-AUTH-016]: role commands require a MariaDB or PostgreSQL database URL"
+            );
             Err(ExitCode::from(1))
         }
         None => {
@@ -82,26 +113,122 @@ fn auth_role_database_url(path: &str) -> Result<String, ExitCode> {
 }
 
 fn execute_auth_role_mutation(
-    database_url: &str,
-    sql: String,
-    params: Vec<(String, QueryValue)>,
-    audit: Option<(&str, bool)>,
+    tables: &AuthRoleTables,
+    query: Query,
     event: &str,
     target_user_id: Option<i64>,
     details: String,
 ) -> Result<(), zelyra_database::DatabaseError> {
-    let mut queries = vec![Query { sql, params }];
-    if let Some((audit_table, audit_chain)) = audit {
-        queries.extend(audit_insert_queries(
-            audit_table,
-            audit_chain,
-            None,
-            event,
-            target_user_id,
-            &details,
-        ));
+    let database_url = &tables.database_url;
+    let postgres = zelyra_database::is_postgres_url(database_url);
+    let mut queries = vec![query];
+    if let Some(audit_table) = tables.audit.as_deref() {
+        queries.extend(
+            zelyra_web::audit_insert_queries_for(
+                audit_table,
+                tables.audit_chain,
+                None,
+                event,
+                target_user_id,
+                &details,
+                postgres,
+            )
+            .map_err(|message| zelyra_database::DatabaseError { message })?,
+        );
     }
-    zelyra_database::execute_mariadb_queries(database_url, &queries, true).map(|_| ())
+    let target_table = if event.starts_with("role_permission.") {
+        &tables.permissions
+    } else {
+        &tables.assignments
+    };
+    let scope = zelyra_web::global_auth_lock_scope(target_table);
+    zelyra_database::with_advisory_decision_transaction(database_url, &scope, |transaction| {
+        let expected = if event.starts_with("role_permission.") {
+            tables.permissions_tenant
+        } else {
+            tables.assignments_tenant
+        };
+        verify_global_role_storage(transaction, target_table, expected, postgres)?;
+        if event == "role.grant" {
+            let user = transaction.execute(&Query {
+                sql: format!(
+                    "SELECT id FROM {} WHERE id = :user_id FOR UPDATE",
+                    quote_ident(&tables.users, postgres)
+                ),
+                params: vec![(
+                    "user_id".into(),
+                    QueryValue::Int(target_user_id.unwrap_or(0)),
+                )],
+            })?;
+            if user.rows.is_empty() {
+                return Err(zelyra_database::DatabaseError {
+                    message: "role grant requires an existing user".into(),
+                });
+            }
+        }
+        for query in &queries {
+            transaction.execute(query)?;
+        }
+        Ok(())
+    })
+}
+
+fn verify_global_role_storage(
+    transaction: &mut zelyra_database::DecisionTransaction<'_>,
+    table: &str,
+    expected: Option<bool>,
+    postgres: bool,
+) -> Result<(), DatabaseError> {
+    // Opening the physical relation under the transaction also blocks concurrent
+    // DDL from changing its tenant meaning between catalog validation and write.
+    transaction.execute(&Query {
+        sql: format!("SELECT 1 FROM {} WHERE 1 = 0", quote_ident(table, postgres)),
+        params: vec![],
+    })?;
+    let query = if postgres {
+        Query {
+            sql: "SELECT CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END FROM pg_attribute AS a WHERE a.attrelid = to_regclass(:relation) AND lower(a.attname) = 'tenant_id' AND a.attnum > 0 AND NOT a.attisdropped".into(),
+            params: vec![("relation".into(), QueryValue::String(quote_ident(table, true)))],
+        }
+    } else {
+        Query {
+            sql: "SELECT IS_NULLABLE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table_name AND COLUMN_NAME = 'tenant_id'".into(),
+            params: vec![("table_name".into(), QueryValue::String(table.to_owned()))],
+        }
+    };
+    let result = transaction.execute(&query)?;
+    let actual = match result.rows.as_slice() {
+        [] => None,
+        [row] => match row.first().map(String::as_str) {
+            Some("YES") => Some(true),
+            Some("NO") => Some(false),
+            _ => {
+                return Err(DatabaseError {
+                    message: "cannot verify authentication table tenant scope".into(),
+                })
+            }
+        },
+        _ => {
+            return Err(DatabaseError {
+                message: "authentication table tenant scope is ambiguous".into(),
+            })
+        }
+    };
+    if actual != expected {
+        return Err(DatabaseError { message: format!("authentication table `{table}` tenant scope differs from the checked source; synchronize the schema/model before changing global grants") });
+    }
+    Ok(())
+}
+
+fn global_role_table_scope(table: &str, tenant_nullable: Option<bool>) -> Result<bool, ExitCode> {
+    match tenant_nullable {
+        Some(false) => {
+            eprintln!("error[E-AUTH-044]: global role commands require nullable `{table}.tenant_id`; use tenant administration for tenant-only tables");
+            Err(ExitCode::from(1))
+        }
+        Some(true) => Ok(true),
+        None => Ok(false),
+    }
 }
 
 fn auth_role_command(mut args: impl Iterator<Item = String>) -> ExitCode {
@@ -113,8 +240,12 @@ fn auth_role_command(mut args: impl Iterator<Item = String>) -> ExitCode {
         auth_usage();
         return ExitCode::from(2);
     };
-    let Some(user_id) = args.next().and_then(|value| value.parse::<i64>().ok()) else {
-        eprintln!("error[E-AUTH-018]: user-id must be an integer");
+    let Some(user_id) = args
+        .next()
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|id| *id > 0)
+    else {
+        eprintln!("error[E-AUTH-018]: user-id must be a positive integer");
         return ExitCode::from(2);
     };
     let Some(role) = args.next() else {
@@ -130,24 +261,28 @@ fn auth_role_command(mut args: impl Iterator<Item = String>) -> ExitCode {
         Ok(tables) => tables,
         Err(code) => return code,
     };
-    let database_url = match auth_role_database_url(&path) {
-        Ok(url) => url,
+    let postgres = zelyra_database::is_postgres_url(&tables.database_url);
+    let scoped = match global_role_table_scope(&tables.assignments, tables.assignments_tenant) {
+        Ok(scoped) => scoped,
         Err(code) => return code,
     };
+    let predicate = if scoped { " AND tenant_id IS NULL" } else { "" };
+    let tenant_column = if scoped { ", tenant_id" } else { "" };
+    let tenant_value = if scoped { ", NULL" } else { "" };
     let (sql, message) = if operation == "grant" {
         (
             format!(
-                "INSERT INTO {} (user_id, role) SELECT :user_id, :role FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM {} WHERE user_id = :user_id AND role = :role)",
-                quote_identifier(&tables.assignments),
-                quote_identifier(&tables.assignments),
+                "INSERT INTO {} (user_id, role{tenant_column}) SELECT :user_id, :role{tenant_value} WHERE NOT EXISTS (SELECT 1 FROM {} WHERE user_id = :user_id AND role = :role{predicate})",
+                quote_ident(&tables.assignments, postgres),
+                quote_ident(&tables.assignments, postgres),
             ),
             "role granted",
         )
     } else {
         (
             format!(
-                "DELETE FROM {} WHERE user_id = :user_id AND role = :role",
-                quote_identifier(&tables.assignments),
+                "DELETE FROM {} WHERE user_id = :user_id AND role = :role{predicate}",
+                quote_ident(&tables.assignments, postgres),
             ),
             "role revoked",
         )
@@ -155,16 +290,14 @@ fn auth_role_command(mut args: impl Iterator<Item = String>) -> ExitCode {
     let event = format!("role.{operation}");
     let details = format!("source=cli;role={role}");
     match execute_auth_role_mutation(
-        &database_url,
-        sql,
-        vec![
-            ("user_id".into(), QueryValue::Int(user_id)),
-            ("role".into(), QueryValue::String(role.clone())),
-        ],
-        tables
-            .audit
-            .as_deref()
-            .map(|table| (table, tables.audit_chain)),
+        &tables,
+        Query {
+            sql,
+            params: vec![
+                ("user_id".into(), QueryValue::Int(user_id)),
+                ("role".into(), QueryValue::String(role.clone())),
+            ],
+        },
         &event,
         Some(user_id),
         details,
@@ -209,24 +342,28 @@ fn auth_role_permission_command(mut args: impl Iterator<Item = String>) -> ExitC
         Ok(tables) => tables,
         Err(code) => return code,
     };
-    let database_url = match auth_role_database_url(&path) {
-        Ok(url) => url,
+    let postgres = zelyra_database::is_postgres_url(&tables.database_url);
+    let scoped = match global_role_table_scope(&tables.permissions, tables.permissions_tenant) {
+        Ok(scoped) => scoped,
         Err(code) => return code,
     };
+    let predicate = if scoped { " AND tenant_id IS NULL" } else { "" };
+    let tenant_column = if scoped { ", tenant_id" } else { "" };
+    let tenant_value = if scoped { ", NULL" } else { "" };
     let (sql, message) = if operation == "grant" {
         (
             format!(
-                "INSERT INTO {} (role, permission) SELECT :role, :permission FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM {} WHERE role = :role AND permission = :permission)",
-                quote_identifier(&tables.permissions),
-                quote_identifier(&tables.permissions),
+                "INSERT INTO {} (role, permission{tenant_column}) SELECT :role, :permission{tenant_value} WHERE NOT EXISTS (SELECT 1 FROM {} WHERE role = :role AND permission = :permission{predicate})",
+                quote_ident(&tables.permissions, postgres),
+                quote_ident(&tables.permissions, postgres),
             ),
             "permission granted",
         )
     } else {
         (
             format!(
-                "DELETE FROM {} WHERE role = :role AND permission = :permission",
-                quote_identifier(&tables.permissions),
+                "DELETE FROM {} WHERE role = :role AND permission = :permission{predicate}",
+                quote_ident(&tables.permissions, postgres),
             ),
             "permission revoked",
         )
@@ -234,16 +371,14 @@ fn auth_role_permission_command(mut args: impl Iterator<Item = String>) -> ExitC
     let event = format!("role_permission.{operation}");
     let details = format!("source=cli;role={role};permission={permission}");
     match execute_auth_role_mutation(
-        &database_url,
-        sql,
-        vec![
-            ("role".into(), QueryValue::String(role.clone())),
-            ("permission".into(), QueryValue::String(permission.clone())),
-        ],
-        tables
-            .audit
-            .as_deref()
-            .map(|table| (table, tables.audit_chain)),
+        &tables,
+        Query {
+            sql,
+            params: vec![
+                ("role".into(), QueryValue::String(role.clone())),
+                ("permission".into(), QueryValue::String(permission.clone())),
+            ],
+        },
         &event,
         None,
         details,

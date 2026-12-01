@@ -29,10 +29,9 @@ zelyra db plan examples/tenant_administration/main.zyl
 Für das erste Konto einen Hash mit `zelyra auth hash-password --stdin` erzeugen
 und das Konto samt ausdrücklich gewähltem globalem oder lokalem Geltungsbereich
 über eine geprüfte Betreiber-Provisionierung anlegen. Es gibt kein voreingestelltes
-Passwort und keinen automatisch berechtigten Erstbenutzer. Die bestehenden CLI-
-Rollenbefehle brauchen vor der 1.9.7-Freigabe noch eine gesonderte Prüfung ihres
-Geltungsbereichs bei Tabellen mit `tenant_id`; für dieses Mischmodell wird hier
-noch kein CLI-Bootstrap als freigegeben empfohlen.
+Passwort und keinen automatisch berechtigten Erstbenutzer. Die [CLI-Rollenbefehle](auth-role-cli.de.md) sind jetzt auf globale
+NULL-Zuordnungen begrenzt und mit echten MariaDB-/PostgreSQL-Prozessen geprüft;
+lokale Vergaben werden über die Mandantenadministration verwaltet.
 
 ## Deklarationen und sichere Ausgangswerte
 

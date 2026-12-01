@@ -139,6 +139,14 @@ retention/deletion across versions and restore, subject exports and documented
 provider/location approval. [Privacy acceptance](release-plans/1.9.7-storage.en.md)
 remains open; no blanket GDPR compliance is claimed.
 
+**1.9.7 global CLI roles:** Global NULL grants are isolated from local rows,
+verified on MariaDB/PostgreSQL and serialized per target table through commit.
+Live cases cover eight parallel processes, shared targets across different
+project mappings and audit rollback. Errors/panic/deadline expiry roll back
+and release locks; see [CLI configuration](auth-role-cli.en.md). Other global
+web administration, complete last-administrator protection and production
+upgrades remain open.
+
 **1.9.7 tenant-admin transactions:** The write path rereads and locks sessions,
 grants and tenant access; role assignment also rechecks target membership and
 role. MariaDB/PostgreSQL live cases verify denial after revocation, shared audit

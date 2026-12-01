@@ -233,6 +233,19 @@ jobs:
             cargo test --locked -p zelyra-web live_admin_mutations_revalidate_session_membership_and_permissions -- --ignored --nocapture
           ZELYRA_TEST_DATABASE_URL=postgresql://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_admin197_test \
             cargo test --locked -p zelyra-web live_admin_mutations_revalidate_session_membership_and_permissions -- --ignored --nocapture
+      - name: Verify global role CLI scope and advisory transaction recovery
+        run: |
+          MYSQL_PWD=root mariadb --host=127.0.0.1 --user=root --execute='CREATE DATABASE zelyra_auth_cli197_test'
+          PGPASSWORD=zelyra_ci psql --host=127.0.0.1 --username=zelyra_ci --dbname=zelyra_ci --command='CREATE DATABASE zelyra_auth_cli197_test'
+          PGPASSWORD=zelyra_ci psql --host=127.0.0.1 --username=zelyra_ci --dbname=zelyra_ci --command="ALTER DATABASE zelyra_auth_cli197_test SET default_transaction_isolation = 'repeatable read'"
+          for zelyra_auth_test_url in \
+            mariadb://root:root@127.0.0.1:3306/zelyra_auth_cli197_test \
+            postgresql://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_auth_cli197_test; do
+            ZELYRA_TEST_DATABASE_URL="$zelyra_auth_test_url" \
+              cargo test --locked -p zelyra-cli --test auth_roles -- --ignored --nocapture
+            ZELYRA_TEST_DATABASE_URL="$zelyra_auth_test_url" ZELYRA_DB_POOL_MAX_SIZE=1 \
+              cargo test --locked -p zelyra-database advisory_decisions_release_locks_and_rollback_on_failure_unwind_and_deadline -- --ignored --nocapture
+          done
       - name: Verify scoped SQL on MariaDB and PostgreSQL
         run: |
           MYSQL_PWD=root mariadb --host=127.0.0.1 --user=root --execute='CREATE DATABASE zelyra_tenant_sql_ci'

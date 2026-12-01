@@ -43,10 +43,10 @@ use zelyra_runtime::{
     VerificationStatus, KNOWN_CAPABILITIES, MAX_CONFIGURED_FUNCTION_CALL_DEPTH,
 };
 use zelyra_web::{
-    audit_insert_queries, html_escape, parse_urlencoded, serve_app, serve_app_listener, ApiRoute,
-    AuthRoute, CorsPolicy, CrudActionRoute, CrudRoute, CsrfProtection, FormRoute,
-    ProjectUiCatalogs, Response, Route, RouteData, RouteQuery, TableViewFilter,
-    TableViewFilterKind, TableViewRoute, UiLanguage, UiLevel, WebApp, PROJECT_THEME_CSS_PATH,
+    html_escape, parse_urlencoded, serve_app, serve_app_listener, ApiRoute, AuthRoute, CorsPolicy,
+    CrudActionRoute, CrudRoute, CsrfProtection, FormRoute, ProjectUiCatalogs, Response, Route,
+    RouteData, RouteQuery, TableViewFilter, TableViewFilterKind, TableViewRoute, UiLanguage,
+    UiLevel, WebApp, PROJECT_THEME_CSS_PATH,
 };
 
 #[cfg(test)]

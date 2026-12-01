@@ -753,3 +753,19 @@ The live test uses the existing `ZELYRA_TEST_DATABASE_URL` test variable
 production feature). It accepts only database `zelyra_admin197_test`; CI creates
 it separately on MariaDB/PostgreSQL. See test
 `live_admin_mutations_revalidate_session_membership_and_permissions`.
+
+## Global CLI roles and locks (1.9.7)
+
+The [CLI guide](auth-role-cli.en.md) explains the first auth declaration, global
+NULL grants, unchanged local rights and `E-AUTH-044` for non-nullable tenant
+context. Commands support MariaDB/MySQL and PostgreSQL. No setting disables
+scope checks or locks. `ZELYRA_DB_QUERY_TIMEOUT_SECS` (default 30 seconds,
+process environment) also bounds advisory-lock acquisition; existing request
+budgets can be stricter. PostgreSQL uses READ COMMITTED for these CLI writes
+regardless of the server default, without changing ordinary DecisionTransaction
+isolation. Locks require neither extra tables nor a second pool connection.
+
+Live tests use only `zelyra_auth_cli197_test` through the existing process-test
+variable `ZELYRA_TEST_DATABASE_URL` (no default; confidential connection data).
+They cover real CLI processes and transaction cleanup, including
+`ZELYRA_DB_POOL_MAX_SIZE=1`.

@@ -37,6 +37,7 @@ mod password_reset;
 mod server;
 mod state_guards;
 mod ui;
+pub use auth_admin_security::global_auth_lock_scope;
 use auth_admin_security::{
     execute_tenant_auth_admin_mutation, AdminActor, TenantAdminRemovalGuard,
     TenantAuthAdminMutation,
