@@ -98,6 +98,17 @@ zweite Poolverbindung. MariaDB/MySQL und PostgreSQL sind geprüft; verkettetes
 Audit bleibt auf MariaDB/MySQL begrenzt. Ein gültiger Zielbenutzer ist für
 Rollen-Grants erforderlich.
 
+Globale Rollen- und Rollenrechteentzüge prüfen zusätzlich unter Sperren den
+wirksamen Zustand nach dem Schreiben. Mindestens ein aktives, freigegebenes
+Konto mit globalem `auth.admin_permission` muss verbleiben, wenn vor der
+Änderung eines vorhanden war. Ein Entzug des letzten globalen Admins liefert
+HTTP 409 und wird mit dem Audit zurückgerollt. Direkte Rechte und andere
+Rollen zählen als Ersatz; inaktive Konten zählen nicht. Globale
+Kontodeaktivierung und Betreiber-CLI-Entzüge sind noch nicht in diese
+Endzustandsprüfung eingebunden.
+Der globale Entzug sperrt derzeit alle aktiven Konten für die Endzustandsprüfung;
+die Last bei großen Benutzerbeständen ist vor der Release-Abnahme zu messen.
+
 Diese Absicherung betrifft bislang die vier globalen Rollen-/Rechteaktionen.
 Globale Konto-, Sitzungs- und Mitgliedschafts-Grants sowie der vollständige
 Schutz des letzten Administrators werden gesondert abgeschlossen. Beliebige

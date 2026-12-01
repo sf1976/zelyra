@@ -7,6 +7,7 @@ use super::{
 use zelyra_database::{DatabaseError, DecisionTransaction, Query, QueryValue};
 
 const AUTHORIZATION_DENIED: &str = "ZELYRA_ADMIN_AUTHORIZATION_REVOKED";
+const LAST_GLOBAL_ADMIN_DENIED: &str = "ZELYRA_LAST_GLOBAL_ADMIN";
 
 /// Shared database lock scope for a trusted global mutation's physical table.
 /// Other auth mappings must not split the lock for a shared target table.
@@ -115,6 +116,12 @@ pub(super) fn execute_global_role_admin_mutation(
         |transaction| {
             verify_global_role_storage(transaction, mutation.table, expected, postgres)?;
             authorize_admin_transaction(auth, transaction, mutation.actor, None, postgres)?;
+            let admin_before =
+                if matches!(mutation.action, "role.revoke" | "role_permission.revoke") {
+                    global_has_active_admin(auth, transaction, postgres)?
+                } else {
+                    false
+                };
             if mutation.action == "role.grant" {
                 let target = mutation.target_user_id.ok_or_else(|| DatabaseError {
                     message: "role grant requires a target user".into(),
@@ -134,6 +141,11 @@ pub(super) fn execute_global_role_admin_mutation(
             }
             for query in &queries {
                 transaction.execute(query)?;
+            }
+            if admin_before && !global_has_active_admin(auth, transaction, postgres)? {
+                return Err(DatabaseError {
+                    message: LAST_GLOBAL_ADMIN_DENIED.into(),
+                });
             }
             Ok(zelyra_database::QueryResult::default())
         },
@@ -163,6 +175,60 @@ pub(super) fn authorization_denied() -> DatabaseError {
 
 pub(super) fn is_authorization_denial(error: &DatabaseError) -> bool {
     error.message == AUTHORIZATION_DENIED
+}
+
+pub(super) fn is_last_global_admin_denial(error: &DatabaseError) -> bool {
+    error.message == LAST_GLOBAL_ADMIN_DENIED
+}
+
+fn global_has_active_admin(
+    auth: &AuthRoute,
+    transaction: &mut DecisionTransaction<'_>,
+    postgres: bool,
+) -> Result<bool, DatabaseError> {
+    let permission = auth
+        .admin_permission
+        .as_deref()
+        .ok_or_else(authorization_denied)?;
+    let active = if auth_table_has_column(auth, &auth.table, "active") {
+        " WHERE active = true"
+    } else {
+        ""
+    };
+    let enabled = auth
+        .login_enabled_column
+        .as_deref()
+        .map_or_else(String::new, |column| {
+            format!(
+                "{}{} = true",
+                if active.is_empty() {
+                    " WHERE "
+                } else {
+                    " AND "
+                },
+                quote_ident(column, postgres)
+            )
+        });
+    // The row locks serialize concurrent web revocations even when the
+    // mutations target different permission tables.
+    let candidates = transaction.execute(&Query {
+        sql: format!(
+            "SELECT id FROM {}{active}{enabled} ORDER BY id FOR UPDATE",
+            quote_ident(&auth.table, postgres)
+        ),
+        params: vec![],
+    })?;
+    let mut has_admin = false;
+    for row in candidates.rows {
+        let id = row
+            .first()
+            .and_then(|id| id.parse::<i64>().ok())
+            .ok_or_else(|| DatabaseError {
+                message: "global administrator candidate ID is invalid".into(),
+            })?;
+        has_admin |= has_permission(auth, transaction, id, None, permission, postgres)?;
+    }
+    Ok(has_admin)
 }
 
 /// The caller locks the affected tenant before entering. Every authorization

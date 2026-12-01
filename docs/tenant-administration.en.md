@@ -90,6 +90,16 @@ role table share an advisory lock. No second pool connection is needed.
 MariaDB/MySQL and PostgreSQL are tested; chained audit remains MariaDB/MySQL-only.
 Role grants require an existing target user.
 
+Global role and role-permission revocation also check effective poststate under
+locks. At least one active, approved account with global
+`auth.admin_permission` must remain when one existed before the change.
+Removing the last global administrator returns HTTP 409 and rolls back audit.
+Direct grants and other roles count as replacements; inactive accounts do not.
+Global account deactivation and operator CLI revocation do not yet participate
+in this poststate check.
+Global revocation currently locks all active accounts for the poststate check;
+its cost on large user sets needs measurement before release acceptance.
+
 This covers the four global role/permission operations so far. Global account,
 session and membership grants plus complete last-administrator protection
 remain separate work. SQL writers outside the lock protocol are not serialized.

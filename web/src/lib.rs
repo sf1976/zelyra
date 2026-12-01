@@ -6820,37 +6820,6 @@ fn dispatch_auth_admin_post(
                 Err(_) => return Response::html(409, "<h1>409 Conflict</h1>"),
             };
             let tenant_predicate = if scoped { " AND tenant_id IS NULL" } else { "" };
-            if auth.admin_role.as_deref() == Some(role.as_str()) {
-                let count_query = format!(
-                    "SELECT COUNT(*) FROM {} WHERE role = :role{tenant_predicate}",
-                    quote_ident(roles_table, postgres)
-                );
-                let count = match zelyra_database::execute_query(
-                    database_url,
-                    &count_query,
-                    vec![(
-                        "role".into(),
-                        zelyra_database::QueryValue::String(role.clone()),
-                    )],
-                ) {
-                    Ok(result) => result
-                        .rows
-                        .first()
-                        .and_then(|row| row.first())
-                        .and_then(|value| value.parse::<u64>().ok())
-                        .unwrap_or(0),
-                    Err(error) => {
-                        eprintln!("zelyra web: admin role count failed: {error}");
-                        return Response::html(500, "<h1>500 Internal Server Error</h1>");
-                    }
-                };
-                if count <= 1 {
-                    return Response::html(
-                        409,
-                        "<h1>409 Conflict</h1><p>The last administrator role assignment cannot be removed.</p>",
-                    );
-                }
-            }
             let sql = format!(
                 "DELETE FROM {} WHERE user_id = :user_id AND role = :role{tenant_predicate}",
                 quote_ident(roles_table, postgres)
@@ -6967,6 +6936,12 @@ fn dispatch_auth_admin_post(
     if let Err(error) = result {
         if auth_admin_security::is_authorization_denial(&error) {
             return Response::html(403, "<h1>403 Forbidden</h1>");
+        }
+        if auth_admin_security::is_last_global_admin_denial(&error) {
+            return Response::html(
+                409,
+                "<h1>409 Conflict</h1><p>The last active administrator cannot be removed.</p>",
+            );
         }
         eprintln!("zelyra web: auth administration write failed: {error}");
         if operation == "revoke_membership" {

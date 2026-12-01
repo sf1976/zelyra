@@ -167,6 +167,7 @@ fn live_admin_mutations_revalidate_session_membership_and_permissions() {
     db.deny_without_writes(&local, 11, true);
     db.attempt(&global, 22, true).unwrap(); // Global administration does not require membership.
     prove_global_role_mutations_recheck_actor_and_preserve_local_rows(&db);
+    prove_global_last_admin_poststate(&db);
     prove_tenant_admin_poststate(&db, &global);
 
     // Reproduce a successful request preflight followed by permission revocation.
@@ -475,6 +476,26 @@ fn prove_global_role_mutations_recheck_actor_and_preserve_local_rows(db: &TestDa
         .rows
         .is_empty());
     db.apply("INSERT INTO user_permissions (user_id, tenant_id, permission) VALUES (2, NULL, 'auth.manage'); DELETE FROM user_roles WHERE role = 'global_worker' AND tenant_id = 11; DELETE FROM role_permissions WHERE role = 'global_worker' AND tenant_id = 11;");
+}
+
+fn prove_global_last_admin_poststate(db: &TestDatabase) {
+    db.apply("INSERT INTO user_roles (user_id, tenant_id, role) VALUES (3, NULL, 'sole_global_admin'); INSERT INTO role_permissions (tenant_id, role, permission) VALUES (NULL, 'sole_global_admin', 'auth.manage'); DELETE FROM user_permissions WHERE user_id = 2 AND tenant_id IS NULL;");
+    let post = |operation: &str| {
+        let body = format!("_zelyra_csrf=sessions-csrf&operation={operation}&user_id=3&role=sole_global_admin&permission=auth.manage");
+        let request = parse_request(&format!("POST /admin/access HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nCookie: zelyra_session=ordinary-token\r\nContent-Length: {}\r\n\r\n{body}", body.len())).unwrap();
+        crate::dispatch_auth_admin_post(&db.auth, &request, &db.url, Some(3))
+    };
+    let audit_before = db.count("auth_audit_log");
+    assert_eq!(post("revoke_role").status, 409);
+    assert_eq!(post("revoke_permission").status, 409);
+    assert_eq!(db.count("auth_audit_log"), audit_before);
+    assert_eq!(db.query("SELECT COUNT(*) FROM user_roles WHERE user_id = 3 AND tenant_id IS NULL AND role = 'sole_global_admin'", vec![]).rows[0][0], "1");
+    assert_eq!(db.query("SELECT COUNT(*) FROM role_permissions WHERE tenant_id IS NULL AND role = 'sole_global_admin' AND permission = 'auth.manage'", vec![]).rows[0][0], "1");
+    db.apply("INSERT INTO user_permissions (user_id, tenant_id, permission) VALUES (2, NULL, 'auth.manage'); UPDATE users SET active = false WHERE id = 2;");
+    assert_eq!(post("revoke_role").status, 409);
+    db.apply("UPDATE users SET active = true WHERE id = 2;");
+    assert_eq!(post("revoke_permission").status, 303);
+    db.apply("DELETE FROM user_roles WHERE role = 'sole_global_admin'; DELETE FROM role_permissions WHERE role = 'sole_global_admin';");
 }
 
 /// Observe a real backend lock wait, rather than relying on thread timing.

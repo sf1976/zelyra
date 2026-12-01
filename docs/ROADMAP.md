@@ -150,8 +150,9 @@ upgrades remain open.
 **1.9.7 global role web actions:** Role and role-permission grant/revoke
 recheck the session and global admin right in the write transaction, preserve
 local rows and serialize per target table with the CLI. MariaDB/PostgreSQL HTTP
-live cases cover revocation, stale source and audit rollback. Global account/
-session paths and complete last-administrator protection remain open.
+live cases cover revocation, stale source and audit rollback. Role/permission
+revocation now protects the last active global administrator using poststate.
+Global account/session paths and complete last-administrator protection remain open.
 
 **1.9.7 tenant-admin poststate:** Role, role-permission and membership
 revocation check active accounts/memberships and direct plus role-based admin

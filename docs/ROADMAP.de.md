@@ -159,7 +159,9 @@ Produktionsdaten-Upgrades bleiben offen.
 prüfen Sitzung und globales Adminrecht in der Schreibtransaktion erneut, erhalten
 lokale Einträge und serialisieren pro Zieltabelle mit der CLI. HTTP-Livefälle
 auf MariaDB/PostgreSQL prüfen Entzug, veraltetes Modell und Audit-Rollback.
-Globale Konto-/Sitzungspfade und vollständiger Letzter-Admin-Schutz bleiben offen.
+Rollen-/Rechteentzüge schützen jetzt den letzten aktiven globalen Admin anhand
+des Endzustands. Globale Konto-/Sitzungspfade und vollständiger
+Letzter-Admin-Schutz bleiben offen.
 
 **1.9.7 Mandantenadmin-Endzustand:** Rollen-, Rollenrechte- und
 Mitgliedschaftsentzug prüfen nach der Änderung aktive Konten/Mitgliedschaften
