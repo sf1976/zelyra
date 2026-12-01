@@ -3445,6 +3445,7 @@ fn performs_http_get_with_network_policy() {
 fn injected_network_host_receives_only_policy_checked_requests() {
     struct NetworkHost {
         calls: AtomicUsize,
+        public_calls: AtomicUsize,
         response_body: Vec<u8>,
         response_headers: Vec<(String, String)>,
     }
@@ -3481,6 +3482,29 @@ fn injected_network_host_receives_only_policy_checked_requests() {
                 body: self.response_body.clone(),
             })
         }
+
+        fn http_request_public(
+            &self,
+            method: &str,
+            url: &str,
+            headers: &[(String, String)],
+            body: Option<&[u8]>,
+            timeout_ms: u64,
+            max_response_bytes: usize,
+        ) -> Result<HostHttpResponse, String> {
+            assert_eq!(method, "POST");
+            assert_eq!(url, "https://api.example.test/customers");
+            assert_eq!(headers, [("x-request-id".into(), "test-7".into())]);
+            assert_eq!(body, Some(b"payload".as_slice()));
+            assert_eq!(timeout_ms, 321);
+            assert_eq!(max_response_bytes, 8);
+            self.public_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(HostHttpResponse {
+                status: 202,
+                headers: self.response_headers.clone(),
+                body: self.response_body.clone(),
+            })
+        }
     }
 
     let program = parse(
@@ -3492,6 +3516,7 @@ fn injected_network_host_receives_only_policy_checked_requests() {
     check_capabilities(&program).unwrap();
     let host = Arc::new(NetworkHost {
         calls: AtomicUsize::new(0),
+        public_calls: AtomicUsize::new(0),
         response_body: b"accepted".to_vec(),
         response_headers: vec![("content-type".into(), "text/plain".into())],
     });
@@ -3525,6 +3550,7 @@ fn injected_network_host_receives_only_policy_checked_requests() {
     assert_eq!(fields.get("status"), Some(&Value::Int(202)));
     assert_eq!(fields.get("body"), Some(&Value::String("accepted".into())));
     assert_eq!(host.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(host.public_calls.load(Ordering::Relaxed), 0);
 
     let denied_grant = execute_function_with_host_services_and_capabilities_and_policies(
         &program,
@@ -3581,6 +3607,7 @@ fn injected_network_host_receives_only_policy_checked_requests() {
 
     let oversized = Arc::new(NetworkHost {
         calls: AtomicUsize::new(0),
+        public_calls: AtomicUsize::new(0),
         response_body: b"too large".to_vec(),
         response_headers: Vec::new(),
     });
@@ -3599,6 +3626,7 @@ fn injected_network_host_receives_only_policy_checked_requests() {
 
     let oversized_headers = Arc::new(NetworkHost {
         calls: AtomicUsize::new(0),
+        public_calls: AtomicUsize::new(0),
         response_body: b"ok".to_vec(),
         response_headers: vec![("x-large".into(), "x".repeat(65_537))],
     });
@@ -3616,7 +3644,144 @@ fn injected_network_host_receives_only_policy_checked_requests() {
         .message
         .contains("headers exceed the 65536 byte limit"));
     assert_eq!(oversized_headers.calls.load(Ordering::Relaxed), 1);
-    assert_eq!(HOST_SERVICES_API_VERSION, 9);
+    assert_eq!(HOST_SERVICES_API_VERSION, 10);
+}
+
+#[test]
+fn wildcard_network_policy_uses_public_https_transport_only() {
+    struct PublicNetworkHost {
+        regular_calls: AtomicUsize,
+        public_calls: AtomicUsize,
+    }
+    impl HostServices for PublicNetworkHost {
+        fn unix_time_millis(&self) -> Result<i64, String> {
+            Ok(0)
+        }
+        fn environment_variable(&self, _name: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn fill_random(&self, output: &mut [u8]) -> Result<(), String> {
+            output.fill(0);
+            Ok(())
+        }
+        fn http_request(
+            &self,
+            _method: &str,
+            _url: &str,
+            _headers: &[(String, String)],
+            _body: Option<&[u8]>,
+            _timeout_ms: u64,
+            _max_response_bytes: usize,
+        ) -> Result<HostHttpResponse, String> {
+            self.regular_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(HostHttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"regular".to_vec(),
+            })
+        }
+        fn http_request_public(
+            &self,
+            _method: &str,
+            _url: &str,
+            _headers: &[(String, String)],
+            _body: Option<&[u8]>,
+            _timeout_ms: u64,
+            _max_response_bytes: usize,
+        ) -> Result<HostHttpResponse, String> {
+            self.public_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(HostHttpResponse {
+                status: 202,
+                headers: Vec::new(),
+                body: b"public".to_vec(),
+            })
+        }
+    }
+
+    let program = parse(
+        &lex("fn request() -> HttpResponse uses Network { return http_request(\"POST\", \"https://api.example.test/customers\", [\"X-Request-ID: test-7\"], Some(\"payload\")) } fn main() {}")
+            .unwrap(),
+    )
+    .unwrap();
+    check(&program).unwrap();
+    check_capabilities(&program).unwrap();
+    let host = Arc::new(PublicNetworkHost {
+        regular_calls: AtomicUsize::new(0),
+        public_calls: AtomicUsize::new(0),
+    });
+    let grants = HashSet::from(["Network".to_owned()]);
+    let policy = RuntimePolicy {
+        filesystem: None,
+        network: Some(NetworkPolicy {
+            allowed_hosts: vec!["*".into()],
+            timeout_ms: 321,
+            max_response_bytes: 8,
+        }),
+        process: None,
+        mail: None,
+        step_budget: None,
+        max_stack_depth: None,
+        package_settings: None,
+    };
+    execute_function_with_host_services_and_capabilities_and_policies(
+        &program,
+        "request",
+        Vec::new(),
+        None,
+        Some(&grants),
+        Some(&policy),
+        host.clone(),
+    )
+    .unwrap();
+    assert_eq!(host.public_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(host.regular_calls.load(Ordering::Relaxed), 0);
+
+    let url_checked_by_policy = parse(
+        &lex("fn request(url: String) -> HttpResponse uses Network { return http_request(\"POST\", url, [], None) } fn main() {}")
+            .unwrap(),
+    )
+    .unwrap();
+    check(&url_checked_by_policy).unwrap();
+    check_capabilities(&url_checked_by_policy).unwrap();
+    for (rejected_url, expected_message) in [
+        ("http://api.example.test/customers", "requires an HTTPS URL"),
+        (
+            "https://api.example.test:8443/customers",
+            "requires an HTTPS URL",
+        ),
+        (
+            "https://user:secret@api.example.test/customers",
+            "invalid URL",
+        ),
+        (
+            "https://api.example.test/customers#section",
+            "requires an HTTPS URL",
+        ),
+        ("https://localhost/customers", "requires an HTTPS URL"),
+        ("https://service.local/customers", "requires an HTTPS URL"),
+        (
+            "https://service.localhost/customers",
+            "requires an HTTPS URL",
+        ),
+    ] {
+        let error = execute_function_with_host_services_and_capabilities_and_policies(
+            &url_checked_by_policy,
+            "request",
+            vec![Value::String(rejected_url.into())],
+            None,
+            Some(&grants),
+            Some(&policy),
+            host.clone(),
+        )
+        .expect_err("wildcard access must reject unsafe URLs before transport");
+        assert!(
+            error.message.contains(expected_message),
+            "{rejected_url}: {}",
+            error.message
+        );
+    }
+    assert_eq!(host.public_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(host.regular_calls.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -4724,7 +4889,7 @@ fn injected_host_services_drive_clock_environment_and_random_builtins() {
     assert!(invalid_time
         .message
         .contains("outside years 0001 through 9999"));
-    assert_eq!(HOST_SERVICES_API_VERSION, 9);
+    assert_eq!(HOST_SERVICES_API_VERSION, 10);
 }
 
 #[test]

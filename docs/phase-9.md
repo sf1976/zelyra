@@ -122,6 +122,14 @@ not follow redirects and limits response size and total request time. The
 `http_request` when request headers, request bodies, or response status are
 needed.
 
+The special policy `allowed_hosts = ["*"]` permits HTTPS on port 443 only.
+The system transport rejects local, private, and reserved targets, checks all
+DNS answers, and connects to the checked IP addresses. Redirects, URL
+credentials, and fragments are not allowed in this mode. Environment-configured
+HTTP proxies are disabled so a proxy cannot resolve an unchecked target. This
+policy supports user-supplied URLs for public services while retaining time and
+response size limits.
+
 For typed requests, use `http_request`:
 
 ~~~zelyra

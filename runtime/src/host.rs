@@ -27,7 +27,7 @@ pub fn set_host_project_environment(values: BTreeMap<String, String>) -> Result<
 }
 
 /// Semantic API version for the host-service contract (not a native ABI).
-pub const HOST_SERVICES_API_VERSION: u32 = 9;
+pub const HOST_SERVICES_API_VERSION: u32 = 10;
 
 /// Metadata returned by an injected filesystem provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +92,22 @@ pub trait HostServices: Send + Sync {
         _max_response_bytes: usize,
     ) -> Result<HostHttpResponse, String> {
         Err("network access is unavailable in this host".into())
+    }
+
+    /// Fetch from an arbitrary public HTTPS host after the runtime has applied
+    /// its public-only network policy. System hosts must pin resolution to
+    /// validated public addresses; injected hosts may provide their own safe
+    /// transport and otherwise inherit their regular HTTP implementation.
+    fn http_request_public(
+        &self,
+        _method: &str,
+        _url: &str,
+        _headers: &[(String, String)],
+        _body: Option<&[u8]>,
+        _timeout_ms: u64,
+        _max_response_bytes: usize,
+    ) -> Result<HostHttpResponse, String> {
+        Err("public HTTPS access is unavailable in this host".into())
     }
 
     /// Deliver one validated outbox event through the configured mail host.
@@ -340,6 +356,82 @@ impl HostServices for SystemHostServices {
             .http_status_as_error(false)
             .build()
             .into();
+        let mut builder = ureq::http::Request::builder().method(method).uri(url);
+        for (name, value) in headers {
+            builder = builder.header(name, value);
+        }
+        let request = builder
+            .body(body.unwrap_or_default().to_vec())
+            .map_err(|error| format!("could not build HTTP request: {error}"))?;
+        let mut response = agent
+            .run(request)
+            .map_err(|error| format!("network request failed: {error}"))?;
+        let content_length = response
+            .headers()
+            .get("content-length")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok());
+        if content_length.is_some_and(|length| length > max_response_bytes) {
+            return Err(format!(
+                "network response exceeds the {max_response_bytes} byte limit"
+            ));
+        }
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(
+                u64::try_from(max_response_bytes)
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(1),
+            )
+            .read_to_vec()
+            .map_err(|error| format!("network response failed: {error}"))?;
+        if body.len() > max_response_bytes {
+            return Err(format!(
+                "network response exceeds the {max_response_bytes} byte limit"
+            ));
+        }
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.to_string(),
+                    value.to_str().unwrap_or("<non-utf8-header>").to_owned(),
+                )
+            })
+            .collect();
+        Ok(HostHttpResponse {
+            status: response.status().as_u16(),
+            headers,
+            body,
+        })
+    }
+
+    fn http_request_public(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+        timeout_ms: u64,
+        max_response_bytes: usize,
+    ) -> Result<HostHttpResponse, String> {
+        if timeout_ms == 0 || max_response_bytes == 0 {
+            return Err("HTTP transport limits must be positive".into());
+        }
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_millis(timeout_ms)))
+            .https_only(true)
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build();
+        let agent = ureq::Agent::with_parts(
+            config,
+            ureq::unversioned::transport::DefaultConnector::default(),
+            PublicOnlyResolver,
+        );
         let mut builder = ureq::http::Request::builder().method(method).uri(url);
         for (name, value) in headers {
             builder = builder.header(name, value);
@@ -749,6 +841,116 @@ fn run_system_process_piped(
         stdout,
         stderr,
     })
+}
+
+#[derive(Debug)]
+struct PublicOnlyResolver;
+
+impl ureq::unversioned::resolver::Resolver for PublicOnlyResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let addresses = ureq::unversioned::resolver::DefaultResolver::default()
+            .resolve(uri, config, timeout)?;
+        if addresses.is_empty() || addresses.iter().any(|address| !is_public_ip(address.ip())) {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(addresses)
+    }
+}
+
+fn is_public_ip(address: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match address {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_broadcast()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && a != 0
+                && !(a == 100 && (64..=127).contains(&b))
+                && !(a == 192 && b == 0 && (c == 0 || c == 2))
+                && !(a == 192 && b == 88 && c == 99)
+                && !(a == 198 && (b == 18 || b == 19))
+                && !(a == 198 && b == 51 && c == 100)
+                && !(a == 203 && b == 0 && c == 113)
+                && a < 240
+        }
+        IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(mapped));
+            }
+            (segments[0] & 0xe000) == 0x2000
+                && !ip.is_loopback()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !(segments[0] == 0x2001 && segments[1] == 0x0db8)
+                && !(segments[0] == 0x2001 && segments[1] <= 0x01ff)
+                && !(segments[0] == 0x2002)
+                && !(segments[0] == 0x3fff && (segments[1] & 0xf000) == 0)
+        }
+    }
+}
+
+#[cfg(test)]
+mod public_ip_tests {
+    use super::is_public_ip;
+    use std::net::IpAddr;
+
+    #[test]
+    fn public_https_resolver_rejects_non_global_ipv4_and_ipv6_ranges() {
+        for address in ["1.1.1.1", "8.8.8.8", "192.0.1.1", "192.31.196.1"] {
+            assert!(
+                is_public_ip(address.parse::<IpAddr>().unwrap()),
+                "{address}"
+            );
+        }
+
+        for address in [
+            "0.0.0.1",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.0.1",
+            "192.0.0.9",
+            "192.0.2.1",
+            "192.88.99.1",
+            "192.168.0.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::ffff:127.0.0.1",
+            "100::1",
+            "fc00::1",
+            "fe80::1",
+            "ff02::1",
+            "2001:2::1",
+            "2001:db8::1",
+            "2002::1",
+            "3fff::1",
+        ] {
+            assert!(
+                !is_public_ip(address.parse::<IpAddr>().unwrap()),
+                "{address}"
+            );
+        }
+
+        assert!(is_public_ip(
+            "2001:4860:4860::8888".parse::<IpAddr>().unwrap()
+        ));
+    }
 }
 
 #[cfg(test)]

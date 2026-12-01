@@ -648,8 +648,23 @@ pub fn execute_http_request_with_host(
     if authority.is_empty() || authority.contains('@') || authority.contains(['\r', '\n']) {
         return Err("http_request received an invalid URL".into());
     }
-    let host = if let Some((host, port)) = authority.rsplit_once(':') {
-        if port.parse::<u16>().is_err() {
+    let host = if let Some(bracketed_host) = authority.strip_prefix('[') {
+        let Some(close_bracket) = bracketed_host.find(']') else {
+            return Err("http_request received an invalid host".into());
+        };
+        let host = &bracketed_host[..close_bracket];
+        let suffix = &bracketed_host[close_bracket + 1..];
+        if !suffix.is_empty() {
+            let Some(port) = suffix.strip_prefix(':') else {
+                return Err("http_request received an invalid port".into());
+            };
+            if port.parse::<u16>().is_err() {
+                return Err("http_request received an invalid port".into());
+            }
+        }
+        host
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.contains(':') || port.parse::<u16>().is_err() {
             return Err("http_request received an invalid port".into());
         }
         host
@@ -659,11 +674,35 @@ pub fn execute_http_request_with_host(
     if host.is_empty() || host.contains(['/', '?', '#', '[', ']', '\\']) {
         return Err("http_request received an invalid host".into());
     }
+    let public_only = network_policy
+        .is_some_and(|policy| policy.allowed_hosts.iter().any(|allowed| allowed == "*"));
+    if public_only {
+        let parsed = url::Url::parse(url)
+            .map_err(|_| "public-only HTTP access requires a valid HTTPS URL".to_owned())?;
+        let normalized_host = parsed
+            .host_str()
+            .unwrap_or_default()
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if scheme != "https"
+            || parsed.port_or_known_default() != Some(443)
+            || parsed.username() != ""
+            || parsed.password().is_some()
+            || parsed.fragment().is_some()
+            || normalized_host == "localhost"
+            || normalized_host.ends_with(".localhost")
+            || normalized_host.ends_with(".local")
+        {
+            return Err("public-only HTTP access requires an HTTPS URL on port 443 without credentials, fragments, or local hostnames".into());
+        }
+    }
     if let Some(policy) = network_policy {
-        let authority_allowed = policy
-            .allowed_hosts
-            .iter()
-            .any(|allowed| allowed == authority || allowed == host);
+        let authority_allowed = public_only
+            || policy
+                .allowed_hosts
+                .iter()
+                .any(|allowed| allowed == authority || allowed == host);
         if !authority_allowed {
             return Err(format!("network access denied for host `{authority}`"));
         }
@@ -703,14 +742,25 @@ pub fn execute_http_request_with_host(
         }
         headers.push((name.to_string(), value.to_owned()));
     }
-    let response = host_services.http_request(
-        method,
-        url,
-        &headers,
-        request_body.map(str::as_bytes),
-        timeout_ms,
-        maximum,
-    )?;
+    let response = if public_only {
+        host_services.http_request_public(
+            method,
+            url,
+            &headers,
+            request_body.map(str::as_bytes),
+            timeout_ms,
+            maximum,
+        )?
+    } else {
+        host_services.http_request(
+            method,
+            url,
+            &headers,
+            request_body.map(str::as_bytes),
+            timeout_ms,
+            maximum,
+        )?
+    };
     if !(100..=599).contains(&response.status) {
         return Err("http_request received an invalid status".into());
     }

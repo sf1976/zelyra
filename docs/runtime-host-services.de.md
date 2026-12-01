@@ -3,13 +3,21 @@
 Zelyras Runtime kann ausgewählte Betriebssystemdienste über eine injizierte
 Schnittstelle beziehen. Der Vertrag ist als versionierte Rust-API für
 Embedding-Code gedacht, nicht als stabiler nativer ABI- oder Pluginvertrag.
-`HOST_SERVICES_API_VERSION` steht auf `9`. Version 2 ergänzte injizierbare
+`HOST_SERVICES_API_VERSION` steht auf `10`. Version 2 ergänzte injizierbare
 Prozessausführung, Version 3 Dateisystemdienste, Version 4 Datenbankdienste,
 Version 5 Konsoleneingabe, Version 6 HTTP-Transport, Version 7 Mailzustellung
 Version 8 begrenztes Prozess-stdin mit strukturierter Ausgabe und Version 9
-unmittelbare Konsolenausgabe für Streaming-Läufe.
+unmittelbare Konsolenausgabe für Streaming-Läufe. Version 10 ergänzt den
+Public-HTTPS-Transport mit geprüfter DNS-Auflösung.
 
 ## Unterstützte Dienste
+
+- `allowed_hosts = ["*"]` aktiviert bei der Systemruntime einen separaten
+  Public-HTTPS-Transport. Der Host prüft alle DNS-Antworten und verbindet sich
+  direkt mit den geprüften öffentlichen Socket-Adressen. In diesem Modus
+  werden Proxy-Variablen aus der Umgebung ignoriert, damit kein Proxy die
+  ungeprüfte Zielauflösung übernimmt. Injected Hosts können `http_request_public`
+  für ihre eigene sichere Transportpolicy überschreiben.
 
 - Der MIR-Interpreter unterstützt `http_get`, `http_request`, `http_json` und
   `http_result` über denselben Runtime-Transport und dieselben URL-, Allowlist-,
