@@ -1576,8 +1576,8 @@ fn feed() -> ApiResponse<String> {
 `responses` is an allowlist of successful status codes (200–299) and media
 types. The runtime status must be declared. An undeclared status becomes an
 internal server response. Currently supported non-JSON responses are
-`text/plain`, `text/csv`, and XML media types with a `String` body. HTML and
-JavaScript are excluded. Response headers are validated; hop-by-hop,
+`text/plain`, `text/csv`, `text/calendar`, and XML media types with a `String`
+body. HTML and JavaScript are excluded. Response headers are validated; hop-by-hop,
 `Content-Length`, and cookie headers cannot be set. API errors remain described
 by the existing `errors` contract rather than `ApiResponse`. The response
 contracts are included in OpenAPI and the generated TypeScript client.

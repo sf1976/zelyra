@@ -3536,6 +3536,39 @@ fn dispatches_typed_api_text_response_without_json_quoting() {
 }
 
 #[test]
+fn dispatches_typed_api_icalendar_response_without_json_quoting() {
+    let program = parse(
+        &lex(r#"
+            api GET "/calendar" { handler calendar output ApiResponse<String> responses { 200 "text/calendar; charset=utf-8" } }
+            fn calendar() -> ApiResponse<String> {
+                return api_response(200, ["Content-Type: text/calendar; charset=utf-8"], "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n")
+            }
+            fn main() { }
+        "#)
+        .unwrap(),
+    )
+    .unwrap();
+    check(&program).unwrap();
+    check_apis(&program).unwrap();
+    let request =
+        zelyra_web::parse_request("GET /calendar HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    let response = dispatch_api(
+        &program,
+        &program.apis[0],
+        "calendar",
+        &request,
+        &HashMap::new(),
+        None,
+    );
+    assert_eq!(response.status, 200);
+    assert_eq!(response.content_type, "text/calendar; charset=utf-8");
+    assert_eq!(
+        response.body,
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n"
+    );
+}
+
+#[test]
 fn typed_api_response_contracts_reject_missing_mismatched_and_duplicate_declarations() {
     for (source, expected) in [
         (

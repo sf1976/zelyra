@@ -1702,9 +1702,9 @@ fn feed() -> ApiResponse<String> {
 `responses` ist eine Allowlist erfolgreicher Statuscodes (200–299) samt
 Content-Type. Der zur Laufzeit gelieferte Status muss darin stehen. Ein
 abweichender Status führt zu einer internen Serverantwort und wird nicht
-durchgereicht. Für nicht-JSON-Antworten sind derzeit `text/plain`, `text/csv`
-und XML-Medientypen mit einem `String`-Body zugelassen. HTML und JavaScript
-sind ausgeschlossen. Antwortheader werden geprüft; unter anderem sind
+durchgereicht. Für nicht-JSON-Antworten sind derzeit `text/plain`, `text/csv`,
+`text/calendar` und XML-Medientypen mit einem `String`-Body zugelassen. HTML
+und JavaScript sind ausgeschlossen. Antwortheader werden geprüft; unter anderem sind
 hop-by-hop-, `Content-Length`- und Cookie-Header nicht setzbar. API-Fehler
 bleiben im bestehenden `errors`-Vertrag und werden nicht als erfolgreiche
 `ApiResponse` modelliert. Die Verträge erscheinen in OpenAPI und im generierten

@@ -2948,7 +2948,11 @@ fn check_select_columns(
             continue;
         };
         let lower = word.to_ascii_lowercase();
-        if sql_keyword(word) || tables.contains_key(&lower) {
+        if sql_keyword(word)
+            || is_group_concat_separator(tokens, index)
+            || is_timestampdiff_unit(tokens, index)
+            || tables.contains_key(&lower)
+        {
             continue;
         }
         if matches!(tokens.get(index + 1), Some(SqlToken::OpenParen)) {
@@ -3024,6 +3028,66 @@ fn check_select_columns(
             ));
         }
     }
+}
+
+/// MariaDB/MySQL TIMESTAMPDIFF takes its first argument from a fixed set of
+/// unit keywords. They are syntax only in this exact function-argument
+/// position; elsewhere they remain ordinary identifiers subject to checks.
+fn is_timestampdiff_unit(tokens: &[SqlToken], index: usize) -> bool {
+    let Some(SqlToken::Word(unit)) = tokens.get(index) else {
+        return false;
+    };
+    if !matches!(
+        unit.to_ascii_uppercase().as_str(),
+        "MICROSECOND"
+            | "SECOND"
+            | "MINUTE"
+            | "HOUR"
+            | "DAY"
+            | "WEEK"
+            | "MONTH"
+            | "QUARTER"
+            | "YEAR"
+    ) {
+        return false;
+    }
+    matches!(tokens.get(index.wrapping_sub(1)), Some(SqlToken::OpenParen))
+        && matches!(tokens.get(index.wrapping_sub(2)), Some(SqlToken::Word(name)) if name.eq_ignore_ascii_case("TIMESTAMPDIFF"))
+}
+
+/// `SEPARATOR` is a clause keyword in MariaDB/MySQL's GROUP_CONCAT syntax,
+/// rather than a column reference. Keep it contextual so a real column named
+/// `separator` elsewhere in a query is still checked against the schema.
+fn is_group_concat_separator(tokens: &[SqlToken], index: usize) -> bool {
+    if !matches!(tokens.get(index), Some(SqlToken::Word(word)) if word.eq_ignore_ascii_case("SEPARATOR"))
+        || !matches!(tokens.get(index + 1), Some(SqlToken::String(_)))
+    {
+        return false;
+    }
+
+    for (start, token) in tokens.iter().enumerate().take(index) {
+        if !matches!(token, SqlToken::Word(word) if word.eq_ignore_ascii_case("GROUP_CONCAT"))
+            || !matches!(tokens.get(start + 1), Some(SqlToken::OpenParen))
+        {
+            continue;
+        }
+
+        let mut depth = 1_u32;
+        for nested in start + 2..=index {
+            match tokens.get(nested) {
+                Some(SqlToken::OpenParen) => depth += 1,
+                Some(SqlToken::CloseParen) => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+            if nested == index {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn check_result_mapping(
@@ -4622,6 +4686,71 @@ mod tests {
         .unwrap())
         .unwrap();
         build_schema(&program).unwrap()
+    }
+
+    #[test]
+    fn mariadb_group_concat_separator_is_not_checked_as_a_column() {
+        let program = parse(&lex(
+            "database main { engine: mariadb } table documents { id: Id primary auto reference: String? } fn main() {}",
+        )
+        .unwrap())
+        .unwrap();
+        let schema = build_schema(&program).unwrap();
+        let query = "SELECT GROUP_CONCAT(DISTINCT NULLIF(reference, '') ORDER BY reference SEPARATOR ', ') AS invoice_references FROM documents";
+        let errors = check_query(
+            query,
+            &Type::String,
+            &schema,
+            &HashMap::new(),
+            Span::default(),
+        );
+        assert!(
+            errors.is_empty(),
+            "valid GROUP_CONCAT syntax produced SQL diagnostics: {errors:?}"
+        );
+
+        let unknown_column = check_query(
+            "SELECT separator FROM documents",
+            &Type::String,
+            &schema,
+            &HashMap::new(),
+            Span::default(),
+        );
+        assert!(unknown_column
+            .iter()
+            .any(|error| error.message.contains("column `separator` does not exist")));
+    }
+
+    #[test]
+    fn mariadb_timestampdiff_unit_is_not_checked_as_a_column() {
+        let program = parse(&lex(
+            "database main { engine: mariadb } table documents { id: Id primary auto } fn main() {}",
+        )
+        .unwrap())
+        .unwrap();
+        let schema = build_schema(&program).unwrap();
+        let valid_unit = check_query(
+            "SELECT TIMESTAMPDIFF(DAY, '2026-01-01', '2026-01-02') AS day_count FROM documents",
+            &Type::Int,
+            &schema,
+            &HashMap::new(),
+            Span::default(),
+        );
+        assert!(
+            valid_unit.is_empty(),
+            "valid TIMESTAMPDIFF syntax produced SQL diagnostics: {valid_unit:?}"
+        );
+
+        let unknown_column = check_query(
+            "SELECT day FROM documents",
+            &Type::Int,
+            &schema,
+            &HashMap::new(),
+            Span::default(),
+        );
+        assert!(unknown_column
+            .iter()
+            .any(|error| error.message.contains("column `day` does not exist")));
     }
 
     #[test]

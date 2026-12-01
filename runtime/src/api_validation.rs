@@ -372,18 +372,24 @@ pub fn check_apis(program: &Program) -> Result<(), Vec<ApiDiagnostic>> {
                 }
                 let json_media =
                     media_type == "application/json" || media.subtype().as_str().ends_with("+json");
-                let string_media = ["text/plain", "text/csv", "application/xml", "text/xml"]
-                    .contains(&media_type.as_str())
+                let string_media = [
+                    "text/plain",
+                    "text/csv",
+                    "text/calendar",
+                    "application/xml",
+                    "text/xml",
+                ]
+                .contains(&media_type.as_str())
                     || media.subtype().as_str().ends_with("+xml");
                 if !(json_media || string_media) {
                     errors.push(ApiDiagnostic {
-                        message: format!("unsupported API response content type `{}`; use JSON, plain text, CSV, or XML", response.content_type),
+                        message: format!("unsupported API response content type `{}`; use JSON, plain text, CSV, iCalendar, or XML", response.content_type),
                         span: response.span,
                     });
                 } else if string_media && response_body.is_some_and(|body| *body != Type::String) {
                     errors.push(ApiDiagnostic {
                         message:
-                            "plain-text, CSV, and XML API responses require `ApiResponse<String>`"
+                            "plain-text, CSV, iCalendar, and XML API responses require `ApiResponse<String>`"
                                 .into(),
                         span: response.span,
                     });

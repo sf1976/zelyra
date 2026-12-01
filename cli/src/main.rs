@@ -13404,6 +13404,7 @@ fn api_explicit_response(
     let media_type = content_type.split(';').next().unwrap_or_default().trim();
     let raw_text = media_type.eq_ignore_ascii_case("text/plain")
         || media_type.eq_ignore_ascii_case("text/csv")
+        || media_type.eq_ignore_ascii_case("text/calendar")
         || media_type.eq_ignore_ascii_case("application/xml")
         || media_type.eq_ignore_ascii_case("text/xml")
         || media_type.ends_with("+xml");
