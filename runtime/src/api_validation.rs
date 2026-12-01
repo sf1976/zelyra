@@ -424,17 +424,31 @@ pub fn check_apis(program: &Program) -> Result<(), Vec<ApiDiagnostic>> {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
+            if api.session_user_id && !api.requires_auth {
+                errors.push(ApiDiagnostic {
+                    message: "API session context requires `requires auth`".into(),
+                    span: api.span,
+                });
+            }
+            if api.session_user_id && api.input.iter().any(|field| field.name == "user_id") {
+                errors.push(ApiDiagnostic {
+                    message: "API session `user_id` is server-supplied and cannot also be declared as request input".into(),
+                    span: api.span,
+                });
+            }
             let expected_count = api.input.len()
                 + computed_columns.len()
-                + usize::from(trusted_tenant_column.is_some());
+                + usize::from(trusted_tenant_column.is_some())
+                + usize::from(api.session_user_id);
             if function.params.len() != expected_count {
                 errors.push(ApiDiagnostic {
                     message: format!(
-                        "API handler `{handler}` expects {} parameter(s), but the API declares {} request input field(s), {} server-computed field(s){}",
+                        "API handler `{handler}` expects {} parameter(s), but the API declares {} request input field(s), {} server-computed field(s){}{}",
                         function.params.len(),
                         api.input.len(),
                         computed_columns.len(),
-                        if trusted_tenant_column.is_some() { " plus one verified tenant parameter" } else { "" }
+                        if trusted_tenant_column.is_some() { " plus one verified tenant parameter" } else { "" },
+                        if api.session_user_id { " plus one verified session user parameter" } else { "" }
                     ),
                     span: api.span,
                 });
@@ -478,6 +492,20 @@ pub fn check_apis(program: &Program) -> Result<(), Vec<ApiDiagnostic>> {
                                 "API handler final parameter must be verified tenant `{}` with type `{}`",
                                 column.name, column.ty
                             ),
+                            span: parameter.span,
+                        });
+                    }
+                }
+            }
+            if api.session_user_id {
+                if let Some(parameter) = function.params.get(
+                    api.input.len()
+                        + computed_columns.len()
+                        + usize::from(trusted_tenant_column.is_some()),
+                ) {
+                    if parameter.name != "user_id" || parameter.ty != Type::Named("Id".into()) {
+                        errors.push(ApiDiagnostic {
+                            message: "API handler final parameter must be the verified session `user_id` with type `Id`".into(),
                             span: parameter.span,
                         });
                     }

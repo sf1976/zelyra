@@ -18,6 +18,16 @@ allowed. The proleptic Gregorian calendar supports years 0001 through 9999;
 rules are validated. Out-of-range arithmetic returns `Err`; invalid dates
 are not normalized to another month.
 
+## Calendar-month arithmetic in the local 1.9.6 working candidate
+
+`date_add_months_result(date, months)` adds calendar months and clamps the day
+to the final valid day in the target month: `2026-01-31` plus one month is
+`2026-02-28`, while `2024-01-31` plus one month is `2024-02-29` in a leap
+year. Negative month steps are allowed. Invalid inputs and results outside
+years 0001 through 9999 return `Err`. This function was added to the local
+1.9.6 candidate for native contract renewals; this does not describe the
+published release.
+
 `Date` uses only `YYYY-MM-DD`; `Time` uses only `HH:MM:SS` between `00:00:00`
 and `23:59:59`. The `date`/`time` constructors and JSON decoding validate them.
 Leap seconds, time zones, DST, and local wall-clock conversions are not

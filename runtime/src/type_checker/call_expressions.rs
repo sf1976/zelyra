@@ -156,6 +156,9 @@ impl Checker<'_> {
             return self
                 .check_declared_function_call(name, type_args, args, span, scopes, signature);
         }
+        if name == "validated_insert" {
+            return self.check_validated_insert(type_args, args, span, scopes);
+        }
         if matches!(name, "map" | "filter" | "find" | "reduce") {
             return self.check_higher_order_call(name, type_args, args, span, scopes);
         }
@@ -2227,7 +2230,10 @@ impl Checker<'_> {
             self.expect_type(&Type::Int, &value, args[0].span);
             self.expect_type(&Type::Int, &scale, args[1].span);
             Type::Result(Box::new(Type::String), Box::new(Type::String))
-        } else if matches!(name, "date_add_days_result" | "date_days_between_result") {
+        } else if matches!(
+            name,
+            "date_add_days_result" | "date_add_months_result" | "date_days_between_result"
+        ) {
             if !type_args.is_empty() || args.len() != 2 {
                 self.error(
                     span,
@@ -2237,7 +2243,7 @@ impl Checker<'_> {
             }
             let left = self.check_expr(&args[0], scopes);
             let right = self.check_expr(&args[1], scopes);
-            if name == "date_add_days_result" {
+            if name == "date_add_days_result" || name == "date_add_months_result" {
                 self.expect_type(&Type::Date, &left, args[0].span);
                 self.expect_type(&Type::Int, &right, args[1].span);
                 Type::Result(Box::new(Type::Date), Box::new(Type::String))
@@ -2616,5 +2622,169 @@ impl Checker<'_> {
             self.error(span, format!("unknown function `{name}`"));
             Type::Unknown
         }
+    }
+
+    fn check_validated_insert(
+        &mut self,
+        type_args: &[Type],
+        args: &[Expr],
+        span: Span,
+        scopes: &[HashMap<String, Variable>],
+    ) -> Type {
+        if type_args.len() != 1 || args.len() != 2 {
+            self.error_with_code(
+                "E-INSERT-001",
+                span,
+                "validated_insert expects one table type argument and (tenant_id, input_record)",
+            );
+            return Type::Result(Box::new(Type::Unit), Box::new(Type::String));
+        }
+        let Type::Named(table_name) = &type_args[0] else {
+            self.error_with_code(
+                "E-INSERT-001",
+                span,
+                "validated_insert type argument must name a table",
+            );
+            return Type::Result(Box::new(Type::Unit), Box::new(Type::String));
+        };
+        let Some(table) = self._program.tables.iter().find(|table| {
+            table.name == *table_name
+                || singular_table_type(&table.name).as_deref() == Some(table_name.as_str())
+        }) else {
+            self.error_with_code(
+                "E-INSERT-001",
+                span,
+                format!("validated_insert refers to unknown table `{table_name}`"),
+            );
+            return Type::Result(Box::new(Type::Unit), Box::new(Type::String));
+        };
+        let Some(scope) = &table.tenant_scope else {
+            self.error_with_code(
+                "E-INSERT-002",
+                span,
+                "validated_insert currently requires a tenant-scoped table",
+            );
+            return Type::Result(Box::new(Type::Unit), Box::new(Type::String));
+        };
+        if self.transaction_depth == 0 {
+            self.error_with_code(
+                "E-INSERT-003",
+                span,
+                "validated_insert must run inside a transaction",
+            );
+        }
+        let caller_module = self
+            .current_function_name
+            .as_deref()
+            .and_then(|name| name.split_once("::").map(|(module, _)| module));
+        let write_granted = caller_module.is_some_and(|module| {
+            table.access.write.iter().any(|allowed| allowed == module)
+                || table
+                    .access
+                    .read_write
+                    .iter()
+                    .any(|allowed| allowed == module)
+        });
+        if !write_granted {
+            self.error_with_code(
+                "E-INSERT-004",
+                span,
+                format!("module is not granted validated insert access to `{table_name}`"),
+            );
+        }
+
+        let tenant_type = scope.tenant_type.clone();
+        let actual_tenant = self.check_expr(&args[0], scopes);
+        self.expect_type(&tenant_type, &actual_tenant, args[0].span);
+        let input_type = self.check_expr(&args[1], scopes);
+        let Type::Named(record_name) = input_type else {
+            self.error_with_code(
+                "E-INSERT-005",
+                args[1].span,
+                "validated_insert input must be a typed record",
+            );
+            return Type::Result(Box::new(Type::Unit), Box::new(Type::String));
+        };
+        let Some(record) = self
+            ._program
+            .records
+            .iter()
+            .find(|record| record.name == record_name)
+        else {
+            self.error_with_code(
+                "E-INSERT-005",
+                args[1].span,
+                format!("validated_insert input `{record_name}` is not a declared record"),
+            );
+            return Type::Result(Box::new(Type::Unit), Box::new(Type::String));
+        };
+        let scope_column = scope.column.as_str();
+        for field in &record.fields {
+            if field.name == scope_column {
+                self.error_with_code(
+                    "E-INSERT-006",
+                    field.span,
+                    format!("tenant field `{scope_column}` is supplied by the verified function argument"),
+                );
+                continue;
+            }
+            let Some(column) = table
+                .columns
+                .iter()
+                .find(|column| column.name == field.name)
+            else {
+                self.error_with_code(
+                    "E-INSERT-006",
+                    field.span,
+                    format!(
+                        "input field `{}` does not exist in table `{table_name}`",
+                        field.name
+                    ),
+                );
+                continue;
+            };
+            if column.auto || column.computed.is_some() {
+                self.error_with_code(
+                    "E-INSERT-006",
+                    field.span,
+                    format!(
+                        "input must not supply generated field `{}.{}`",
+                        table_name, column.name
+                    ),
+                );
+            }
+            self.expect_type(&column.ty, &field.ty, field.span);
+        }
+        for column in &table.columns {
+            if column.name == scope_column || column.auto || column.computed.is_some() {
+                continue;
+            }
+            if column.auto_sequence.is_some()
+                && !record.fields.iter().any(|field| field.name == column.name)
+            {
+                self.error_with_code(
+                    "E-INSERT-007",
+                    args[1].span,
+                    format!(
+                        "validated_insert input must supply auto-sequence field `{}.{}`",
+                        table_name, column.name
+                    ),
+                );
+            } else if column.required
+                && column.default.is_none()
+                && !matches!(column.ty, Type::Option(_))
+                && !record.fields.iter().any(|field| field.name == column.name)
+            {
+                self.error_with_code(
+                    "E-INSERT-007",
+                    args[1].span,
+                    format!(
+                        "validated_insert input is missing required field `{}.{}`",
+                        table_name, column.name
+                    ),
+                );
+            }
+        }
+        Type::Result(Box::new(Type::Unit), Box::new(Type::String))
     }
 }

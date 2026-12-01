@@ -76,6 +76,9 @@ pub(super) type TransactionalQuery<'services> = dyn FnMut(&zelyra_database::Quer
 /// Parallel workers share this context instead of cloning all declarations.
 pub(super) struct ProgramContext<'program> {
     pub(super) functions: HashMap<String, &'program Function>,
+    pub(super) tables: HashMap<String, &'program zelyra_ast::TableDef>,
+    pub(super) table_indices: HashMap<String, usize>,
+    pub(super) computed_column_functions: Vec<zelyra_ast::ComputedColumnFunction>,
     pub(super) view_definitions: HashMap<String, &'program ViewDef>,
     pub(super) storage_schema: Result<zelyra_database::Schema, Vec<zelyra_database::SchemaError>>,
     pub(super) scoped_tables: Vec<String>,
@@ -106,12 +109,25 @@ impl<'program> ProgramContext<'program> {
             .collect::<HashMap<_, _>>();
         let runtime_type_aliases =
             runtime_type_aliases(&record_definitions, &type_aliases, &enum_definitions);
+        let (_, computed_column_functions) = zelyra_ast::build_computed_column_functions(program);
         Self {
             functions: program
                 .functions
                 .iter()
                 .map(|function| (function.name.clone(), function))
                 .collect(),
+            tables: program
+                .tables
+                .iter()
+                .map(|table| (table.name.clone(), table))
+                .collect(),
+            table_indices: program
+                .tables
+                .iter()
+                .enumerate()
+                .map(|(index, table)| (table.name.clone(), index))
+                .collect(),
+            computed_column_functions,
             view_definitions: program
                 .views
                 .iter()
@@ -166,6 +182,9 @@ impl<'program> ProgramContext<'program> {
             runtime_type_aliases(&record_definitions, &type_aliases, &enum_definitions);
         Self {
             functions: HashMap::new(),
+            tables: HashMap::new(),
+            table_indices: HashMap::new(),
+            computed_column_functions: Vec::new(),
             view_definitions: HashMap::new(),
             storage_schema: Ok(zelyra_database::Schema {
                 database: None,

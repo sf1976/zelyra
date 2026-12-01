@@ -474,6 +474,20 @@ pub fn check_program(program: &zelyra_ast::Program, schema: &Schema) -> Result<(
         if page.session_user_id {
             environment.insert("user_id".into(), Type::Int);
         }
+        if let Some(public_token) = &page.public_token {
+            if let Some(target) = program
+                .tables
+                .iter()
+                .find(|table| table.name.eq_ignore_ascii_case(&public_token.table))
+            {
+                if let Some(primary) = target.columns.iter().find(|column| column.primary_key) {
+                    environment.insert("public_record_id".into(), primary.ty.clone());
+                }
+                if let Some(scope) = &target.tenant_scope {
+                    environment.insert("public_tenant_id".into(), scope.tenant_type.clone());
+                }
+            }
+        }
         for data in &page.data {
             if let Some(record_name) = result_record_name(&data.result_type) {
                 if let Some(record) = program
@@ -3406,6 +3420,72 @@ pub fn verify_tenant_scoped_select(
     verify_tenant_scoped_inner(query, tenant_tables, param_types, false)
 }
 
+/// Verify a read-only public-token page query. Every scoped table must use the
+/// token-resolved tenant parameter, and the token target table's primary key
+/// must be directly constrained by the token-resolved record parameter.
+pub fn verify_public_token_page_select(
+    query: &str,
+    tenant_tables: &[TenantScopeRequirement],
+    target_table: &str,
+    target_id_column: &str,
+    param_types: &HashMap<String, Type>,
+) -> Result<(), String> {
+    let bound_tenant = verify_tenant_scoped_select(query, tenant_tables, Some(param_types))?;
+    if bound_tenant.as_deref() != Some("public_tenant_id") {
+        return Err(
+            "public token page query must bind tenant isolation to `:public_tenant_id`".into(),
+        );
+    }
+    let known_tables = tenant_tables
+        .iter()
+        .map(|requirement| requirement.table.clone())
+        .collect::<Vec<_>>();
+    let (operation, accesses) = analyze_table_access(query, &known_tables);
+    if !operation.is_some_and(|operation| operation.eq_ignore_ascii_case("SELECT"))
+        || !accesses.iter().any(|access| {
+            access.table.eq_ignore_ascii_case(target_table) && access.mode == SqlAccessMode::Read
+        })
+    {
+        return Err(
+            "public token page query must SELECT from its configured token target table".into(),
+        );
+    }
+    if accesses.iter().any(|access| {
+        !tenant_tables
+            .iter()
+            .any(|requirement| requirement.table.eq_ignore_ascii_case(&access.table))
+    }) {
+        return Err("public token page queries may read only declared tenant-scoped tables".into());
+    }
+    let tokens = tokenize(query);
+    let Some(where_index) = tokens.iter().position(
+        |token| matches!(token, SqlToken::Word(word) if word.eq_ignore_ascii_case("WHERE")),
+    ) else {
+        return Err(
+            "public token page query must constrain the token target record in WHERE".into(),
+        );
+    };
+    let where_tokens = &tokens[where_index + 1..];
+    let where_end = where_tokens
+        .iter()
+        .position(|token| {
+            matches!(token, SqlToken::Word(word) if matches!(word.to_ascii_uppercase().as_str(), "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "OFFSET" | "FOR" | "LOCK"))
+        })
+        .unwrap_or(where_tokens.len());
+    let equalities = extract_conjunctive_tenant_equalities(&where_tokens[..where_end], None);
+    if !equalities.iter().any(|(qualifier, column, parameter)| {
+        qualifier.eq_ignore_ascii_case(target_table)
+            && column.eq_ignore_ascii_case(target_id_column)
+            && parameter == "public_record_id"
+    }) {
+        return Err(format!(
+            "public token page query must include the conjunctive predicate `{}.{} = :public_record_id`",
+            target_table, target_id_column
+        ));
+    }
+    Ok(())
+}
+
 /// Extended fail-closed tenant SQL algebra verifier (`1.7.0`).
 ///
 /// Accepts:
@@ -4902,6 +4982,43 @@ mod tests {
         .unwrap())
         .unwrap();
         assert!(check_program(&program, &source_schema()).is_ok());
+    }
+
+    #[test]
+    fn public_token_page_requires_tenant_and_record_identity_predicates() {
+        let requirements = vec![TenantScopeRequirement {
+            table: "quotes".into(),
+            column: "tenant_id".into(),
+            tenant_type: Type::Named("TenantId".into()),
+        }];
+        let params = HashMap::from([
+            ("public_record_id".into(), Type::Named("Id".into())),
+            ("public_tenant_id".into(), Type::Named("TenantId".into())),
+        ]);
+        let valid = "SELECT quotes.id FROM quotes WHERE quotes.id = :public_record_id AND quotes.tenant_id = :public_tenant_id";
+        assert!(
+            verify_public_token_page_select(valid, &requirements, "quotes", "id", &params,).is_ok()
+        );
+
+        let missing_record_scope =
+            "SELECT quotes.id FROM quotes WHERE quotes.tenant_id = :public_tenant_id";
+        assert!(verify_public_token_page_select(
+            missing_record_scope,
+            &requirements,
+            "quotes",
+            "id",
+            &params,
+        )
+        .is_err());
+        let weakened_tenant_scope = "SELECT quotes.id FROM quotes WHERE quotes.id = :public_record_id OR quotes.tenant_id = :public_tenant_id";
+        assert!(verify_public_token_page_select(
+            weakened_tenant_scope,
+            &requirements,
+            "quotes",
+            "id",
+            &params,
+        )
+        .is_err());
     }
 
     #[test]

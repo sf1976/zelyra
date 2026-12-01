@@ -2498,9 +2498,169 @@ fn validate_view_properties(
     valid
 }
 
+fn page_public_token_route(
+    program: &zelyra_ast::Program,
+    page: &zelyra_ast::PageDef,
+) -> Option<zelyra_web::RoutePublicToken> {
+    let token = page.public_token.as_ref()?;
+    let table = program
+        .tables
+        .iter()
+        .find(|table| table.name == token.table)?;
+    let physical = |name: &str| {
+        table
+            .columns
+            .iter()
+            .find(|column| column.name == name)
+            .map(|column| {
+                column
+                    .storage_name
+                    .clone()
+                    .unwrap_or_else(|| column.name.clone())
+            })
+    };
+    let id = table.columns.iter().find(|column| column.primary_key)?;
+    let tenant = table.tenant_scope.as_ref()?;
+    let mut placeholders = page.path.split('{').skip(1);
+    let path_parameter = placeholders.next()?.split_once('}')?.0;
+    if placeholders.next().is_some() {
+        return None;
+    }
+    Some(zelyra_web::RoutePublicToken {
+        table: table.name.clone(),
+        id_column: physical(&id.name)?,
+        tenant_column: physical(&tenant.column)?,
+        hash_column: physical(&token.hash_field)?,
+        viewed_column: token.viewed_field.as_deref().and_then(physical),
+        path_parameter: path_parameter.to_owned(),
+    })
+}
+
+fn page_public_token_integer_type(ty: &Type, program: &zelyra_ast::Program) -> bool {
+    match ty {
+        Type::Int | Type::UInt => true,
+        Type::Named(name) if name == "Id" => true,
+        Type::Named(name) => program
+            .types
+            .iter()
+            .find(|alias| alias.name == *name)
+            .is_some_and(|alias| page_public_token_integer_type(&alias.target, program)),
+        _ => false,
+    }
+}
+
 fn validate_page_data(path: &str, program: &zelyra_ast::Program) -> bool {
     let mut valid = true;
     for page in &program.pages {
+        if let Some(token) = &page.public_token {
+            let fail = |code: &str, message: &str, span: zelyra_ast::Span| {
+                diagnostic(path, code, message, span.line, span.column);
+            };
+            let table = program
+                .tables
+                .iter()
+                .find(|table| table.name == token.table);
+            let target_ok =
+                table.is_some_and(|table| {
+                    let id = table.columns.iter().find(|column| column.primary_key);
+                    let tenant = table.tenant_scope.as_ref();
+                    let hash = table
+                        .columns
+                        .iter()
+                        .find(|column| column.name == token.hash_field);
+                    let viewed = token
+                        .viewed_field
+                        .as_ref()
+                        .map(|name| table.columns.iter().find(|column| column.name == *name));
+                    id.is_some_and(|column| page_public_token_integer_type(&column.ty, program))
+                        && tenant.is_some_and(|scope| {
+                            table.columns.iter().any(|column| {
+                                column.name == scope.column
+                                    && page_public_token_integer_type(&column.ty, program)
+                            })
+                        }) && hash.is_some_and(|column| {
+                        (column.ty == Type::String
+                            || matches!(&column.ty, Type::Option(inner) if **inner == Type::String))
+                            && column.length == Some(64)
+                            && column.unique
+                    }) && viewed.is_none_or(|column| {
+                        column.is_some_and(|column| {
+                            matches!(&column.ty, Type::Option(inner) if **inner == Type::Timestamp)
+                        })
+                    })
+                });
+            if !target_ok {
+                fail(
+                    "E-VIEW-046",
+                    "public_token requires a tenant-scoped table with an integer primary key, an integer tenant key, a unique String(64) hash field, and an optional Timestamp viewed field",
+                    token.span,
+                );
+                valid = false;
+            }
+            let token_params =
+                page_template_bindings(&page.path, &[], &[], None, false, false, &[]);
+            let token_names = token_params.keys().collect::<Vec<_>>();
+            if token_names.len() != 1 {
+                fail(
+                    "E-VIEW-047",
+                    "public_token page route must declare exactly one path parameter",
+                    token.span,
+                );
+                valid = false;
+            }
+            if page.requires_auth {
+                fail(
+                    "E-VIEW-048",
+                    "public_token pages cannot require an authenticated session",
+                    token.span,
+                );
+                valid = false;
+            }
+            if !page.permissions.is_empty() {
+                fail(
+                    "E-VIEW-048",
+                    "public_token pages cannot require authenticated permissions",
+                    token.span,
+                );
+                valid = false;
+            }
+            if page.data.is_empty() {
+                fail(
+                    "E-VIEW-049",
+                    "public_token pages require typed page data queries",
+                    token.span,
+                );
+                valid = false;
+            }
+            if page.session_user_id {
+                fail(
+                    "E-VIEW-050",
+                    "public_token pages cannot use authenticated session identity",
+                    token.span,
+                );
+                valid = false;
+            }
+            if page
+                .inputs
+                .iter()
+                .any(|input| input.name == "public_record_id" || input.name == "public_tenant_id")
+                || token_params.contains_key("public_record_id")
+                || token_params.contains_key("public_tenant_id")
+            {
+                fail("E-VIEW-051", "public_token parameters `public_record_id` and `public_tenant_id` are reserved", token.span);
+                valid = false;
+            }
+            for data in &page.data {
+                let parameters =
+                    zelyra_database::named_parameter_names(&data.query).unwrap_or_default();
+                if !parameters.iter().any(|name| name == "public_record_id")
+                    || !parameters.iter().any(|name| name == "public_tenant_id")
+                {
+                    fail("E-VIEW-052", "every public_token page query must be a SELECT bounded by :public_record_id and :public_tenant_id", data.span);
+                    valid = false;
+                }
+            }
+        }
         if page.session_user_id && !page.requires_auth {
             diagnostic(
                 path,
@@ -2769,6 +2929,19 @@ fn validate_page_inputs(path: &str, program: &zelyra_ast::Program) -> bool {
                 path,
                 "E-VIEW-045",
                 "page route parameter `user_id` conflicts with the authenticated session identity",
+                page.span.line,
+                page.span.column,
+            );
+            valid = false;
+        }
+        if page.public_token.is_some()
+            && (route_names.contains_key("public_record_id")
+                || route_names.contains_key("public_tenant_id"))
+        {
+            diagnostic(
+                path,
+                "E-VIEW-051",
+                "page route parameters `public_record_id` and `public_tenant_id` are reserved",
                 page.span.line,
                 page.span.column,
             );
@@ -9136,6 +9309,145 @@ fn validate_auth(path: &str, program: &zelyra_ast::Program, schema: &Schema) -> 
                 }
             }
         }
+        if let Some(grants_table_name) = auth.delegated_access_table.as_deref() {
+            if auth.membership_table.is_none() {
+                diagnostic_with_span(
+                    path,
+                    "E-TENANT-001",
+                    "delegated tenant access requires a configured memberships table",
+                    auth.span,
+                );
+                valid = false;
+            }
+            if grants_table_name == auth.table
+                || auth.session_table.as_deref() == Some(grants_table_name)
+                || auth.membership_table.as_deref() == Some(grants_table_name)
+            {
+                diagnostic_with_span(
+                    path,
+                    "E-TENANT-001",
+                    "delegated tenant access must use a dedicated grants table",
+                    auth.span,
+                );
+                valid = false;
+            }
+            let Some(grants_table) = schema
+                .tables
+                .iter()
+                .find(|candidate| candidate.name == grants_table_name)
+            else {
+                diagnostic_with_span(
+                    path,
+                    "E-TENANT-001",
+                    &format!("unknown delegated access table `{grants_table_name}`"),
+                    auth.span,
+                );
+                valid = false;
+                continue;
+            };
+            for required_column in [
+                "tenant_id",
+                "grantee_tenant_id",
+                "permission",
+                "active",
+                "expires_at",
+            ] {
+                if !grants_table
+                    .columns
+                    .iter()
+                    .any(|column| column.name == required_column)
+                {
+                    diagnostic_with_span(
+                        path,
+                        "E-TENANT-001",
+                        &format!(
+                            "delegated access table `{grants_table_name}` requires column `{required_column}`"
+                        ),
+                        auth.span,
+                    );
+                    valid = false;
+                }
+            }
+            for numeric_column in ["tenant_id", "grantee_tenant_id"] {
+                if let Some(column) = grants_table
+                    .columns
+                    .iter()
+                    .find(|column| column.name == numeric_column)
+                {
+                    if !tenant_sql_type_is_integer(&column.sql_type) || column.nullable {
+                        diagnostic_with_span(
+                            path,
+                            "E-TENANT-001",
+                            &format!(
+                                "delegated access column `{grants_table_name}.{numeric_column}` must be a non-null integer"
+                            ),
+                            auth.span,
+                        );
+                        valid = false;
+                    }
+                }
+            }
+            if let Some(column) = grants_table
+                .columns
+                .iter()
+                .find(|column| column.name == "active")
+            {
+                let sql_type = column.sql_type.to_ascii_uppercase();
+                if column.nullable || !(sql_type.contains("BOOL") || sql_type.contains("TINYINT")) {
+                    diagnostic_with_span(
+                        path,
+                        "E-TENANT-001",
+                        &format!(
+                            "delegated access column `{grants_table_name}.active` must be a non-null boolean"
+                        ),
+                        auth.span,
+                    );
+                    valid = false;
+                }
+            }
+            if let Some(column) = grants_table
+                .columns
+                .iter()
+                .find(|column| column.name == "permission")
+            {
+                let sql_type = column.sql_type.to_ascii_uppercase();
+                if column.nullable
+                    || !(sql_type.contains("CHAR")
+                        || sql_type.contains("TEXT")
+                        || sql_type.contains("CLOB"))
+                {
+                    diagnostic_with_span(
+                        path,
+                        "E-TENANT-001",
+                        &format!(
+                            "delegated access column `{grants_table_name}.permission` must be a non-null string"
+                        ),
+                        auth.span,
+                    );
+                    valid = false;
+                }
+            }
+            if let Some(column) = grants_table
+                .columns
+                .iter()
+                .find(|column| column.name == "expires_at")
+            {
+                let sql_type = column.sql_type.to_ascii_uppercase();
+                if column.nullable
+                    || !(sql_type.contains("TIMESTAMP") || sql_type.starts_with("DATETIME"))
+                {
+                    diagnostic_with_span(
+                        path,
+                        "E-TENANT-001",
+                        &format!(
+                            "delegated access column `{grants_table_name}.expires_at` must be a non-null timestamp"
+                        ),
+                        auth.span,
+                    );
+                    valid = false;
+                }
+            }
+        }
         match (
             auth.tenant_owner_table.as_deref(),
             auth.tenant_owner_column.as_deref(),
@@ -9866,6 +10178,47 @@ fn validate_auth(path: &str, program: &zelyra_ast::Program, schema: &Schema) -> 
                     "authentication admin_role must not be empty",
                     auth.span.line,
                     auth.span.column,
+                );
+                valid = false;
+            }
+        }
+    }
+    if program
+        .auth
+        .iter()
+        .any(|auth| auth.delegated_access_table.is_some())
+    {
+        for crud in &program.cruds {
+            if crud.tenant_column.is_some() && crud.permissions.is_empty() {
+                diagnostic_with_span(
+                    path,
+                    "E-TENANT-004",
+                    "tenant-scoped CRUD needs an explicit permission when delegated access is configured",
+                    crud.span,
+                );
+                valid = false;
+            }
+        }
+        for page in &program.pages {
+            let tenant_input = page.inputs.iter().any(|input| input.name == "tenant_id");
+            if tenant_input && page.requires_auth && page.permissions.is_empty() {
+                diagnostic_with_span(
+                    path,
+                    "E-TENANT-004",
+                    "authenticated tenant page needs an explicit permission when delegated access is configured",
+                    page.span,
+                );
+                valid = false;
+            }
+        }
+        for api in &program.apis {
+            let tenant_input = api.input.iter().any(|input| input.name == "tenant_id");
+            if tenant_input && api.requires_auth && api.permissions.is_empty() {
+                diagnostic_with_span(
+                    path,
+                    "E-TENANT-004",
+                    "authenticated tenant API needs an explicit permission when delegated access is configured",
+                    api.span,
                 );
                 valid = false;
             }
@@ -11185,6 +11538,7 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
                 })
                 .collect(),
             session_user_id: page.session_user_id,
+            public_token: page_public_token_route(&program, page),
             page_size: page.page_size,
             sort_columns: page.sort.clone(),
             search_columns: page.search.clone(),
@@ -11263,6 +11617,7 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
             table: auth.table.clone(),
             login_enabled_column: auth.login_enabled_column.clone(),
             membership_table: auth.membership_table.clone(),
+            delegated_access_table: auth.delegated_access_table.clone(),
             tenant_owner_table: auth.tenant_owner_table.clone(),
             tenant_owner_column: auth.tenant_owner_column.clone(),
             session_table: auth.session_table.clone(),
@@ -12364,6 +12719,7 @@ fn generated_api_routes(
             let api_rate_limit = api.rate_limit;
             let api_method = api.method.clone();
             let api_path = api.path.clone();
+            let session_user_id = api.session_user_id;
             let tenant_scope = api.validates_table.as_ref().and_then(|table_name| {
                 program
                     .tables
@@ -12375,7 +12731,8 @@ fn generated_api_routes(
             let route_handler =
                 move |request: &zelyra_web::Request,
                       path_params: &HashMap<String, String>,
-                      verified_tenant_id: Option<i64>| {
+                      verified_tenant_id: Option<i64>,
+                      verified_session_user_id: Option<i64>| {
                     dispatch_api_with_capabilities(
                         &program,
                         &api,
@@ -12389,26 +12746,22 @@ fn generated_api_routes(
                             table_validation_functions: &table_validation_functions,
                             computed_column_functions: &computed_column_functions,
                             verified_tenant_id,
+                            verified_session_user_id,
                         },
                     )
                 };
-            let route = if let Some(tenant_column) = tenant_scope {
-                ApiRoute::new_with_tenant_context(
-                    api_method,
-                    api_path,
-                    tenant_column,
-                    route_handler,
-                )
-            } else {
-                ApiRoute::new(api_method, api_path, move |request, path_params| {
-                    route_handler(request, path_params, None)
-                })
-            };
-            Some(route.with_auth(requires_auth, permissions).with_metadata(
-                api_version,
-                api_deprecated,
-                api_rate_limit,
-            ))
+            let route = ApiRoute::new_with_verified_context(
+                api_method,
+                api_path,
+                tenant_scope,
+                route_handler,
+            );
+            Some(
+                route
+                    .with_auth(requires_auth, permissions)
+                    .with_session_user_id(session_user_id)
+                    .with_metadata(api_version, api_deprecated, api_rate_limit),
+            )
         })
         .collect()
 }
@@ -12461,6 +12814,7 @@ fn dispatch_api_with_tenant(
             table_validation_functions: &table_validation_functions,
             computed_column_functions: &computed_column_functions,
             verified_tenant_id,
+            verified_session_user_id: None,
         },
     )
 }
@@ -12473,6 +12827,7 @@ struct ApiRuntimeContext<'a> {
     table_validation_functions: &'a [zelyra_ast::TableValidationFunction],
     computed_column_functions: &'a [zelyra_ast::ComputedColumnFunction],
     verified_tenant_id: Option<i64>,
+    verified_session_user_id: Option<i64>,
 }
 
 fn dispatch_api_with_capabilities(
@@ -12549,6 +12904,18 @@ fn dispatch_api_with_capabilities(
     }
     for (name, value) in path_params {
         values.insert(name.clone(), serde_json::Value::String(value.clone()));
+    }
+    if api.session_user_id {
+        if values.contains_key("user_id") || path_params.contains_key("user_id") {
+            return api_error_response(
+                400,
+                "BadRequest",
+                "session user id must come from the verified server-side session",
+            );
+        }
+        if context.verified_session_user_id.is_none() {
+            return api_error_response(401, "Unauthorized", "verified session user is required");
+        }
     }
     if api.method == "PATCH" {
         if let Some(table_name) = &api.validates_table {
@@ -12705,6 +13072,11 @@ fn dispatch_api_with_capabilities(
     if trusted_tenant_column.is_some() {
         arguments.push(RuntimeValue::Int(
             context.verified_tenant_id.expect("checked above"),
+        ));
+    }
+    if api.session_user_id {
+        arguments.push(RuntimeValue::Int(
+            context.verified_session_user_id.expect("checked above"),
         ));
     }
     if let Some(table_name) = &api.validates_table {

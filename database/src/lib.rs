@@ -5169,6 +5169,14 @@ fn bind_named_parameters(sql: &str) -> Result<(String, Vec<String>), DatabaseErr
     bind_named_parameters_for(sql, false)
 }
 
+/// Returns the named SQL parameters found outside quoted strings, identifiers,
+/// and comments, using the same scanner as the database binder.
+pub fn named_parameter_names(sql: &str) -> Result<Vec<String>, String> {
+    bind_named_parameters_for(sql, false)
+        .map(|(_, names)| names)
+        .map_err(|error| error.to_string())
+}
+
 fn bind_named_parameters_for(
     sql: &str,
     postgres: bool,

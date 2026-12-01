@@ -90,6 +90,7 @@ pub(super) struct Checker<'a> {
     parallel_depth: usize,
     transaction_depth: usize,
     current_return_type: Option<Type>,
+    current_function_name: Option<String>,
     _program: &'a Program,
 }
 
@@ -683,6 +684,7 @@ fn inspect_program(
         parallel_depth: 0,
         transaction_depth: 0,
         current_return_type: None,
+        current_function_name: None,
         _program: program,
     };
     for function in &program.functions {
@@ -829,6 +831,7 @@ impl<'a> Checker<'a> {
         scopes.iter().rev().find_map(|scope| scope.get(name))
     }
     fn check_function(&mut self, function: &Function) {
+        let previous_function_name = self.current_function_name.replace(function.name.clone());
         let previous_type_parameters = std::mem::replace(
             &mut self.active_type_parameters,
             function.type_params.iter().cloned().collect(),
@@ -906,6 +909,7 @@ impl<'a> Checker<'a> {
             );
         }
         self.active_type_parameters = previous_type_parameters;
+        self.current_function_name = previous_function_name;
     }
     fn check_block(
         &mut self,

@@ -229,6 +229,90 @@ fn compiler_scope_gate_rejects_sql_touching_declared_tenant_tables() {
 }
 
 #[test]
+fn compiler_allows_authenticated_typed_forms_for_tenant_tables() {
+    let source = r#"
+        type TenantId = Id
+        table invoices scoped by tenant_id: TenantId {
+            id: Id primary auto
+            tenant_id: TenantId required
+        }
+        fn read_invoice(tenant_id: TenantId) uses Database(read) {
+            rows = sql<Int[]> {
+                SELECT id FROM invoices WHERE tenant_id = :tenant_id
+            }
+        }
+        form InvoiceUpload -> invoices {
+            field tenant_id: TenantId { required }
+            action save {
+                requires auth
+                uses Database(read)
+                execute { read_invoice(tenant_id) }
+            }
+        }
+        fn main() {}
+    "#;
+    let program = zelyra_parser::parse(&zelyra_lexer::lex(source).unwrap()).unwrap();
+    let schema = build_schema(&program).unwrap();
+    assert!(
+        validate_tenant_access_boundaries("main.zyl", &program, &schema),
+        "authenticated typed forms must be allowed when their SQL remains tenant checked"
+    );
+
+    let unauthenticated = source.replace("requires auth", "");
+    let program = zelyra_parser::parse(&zelyra_lexer::lex(&unauthenticated).unwrap()).unwrap();
+    let schema = build_schema(&program).unwrap();
+    assert!(
+        !validate_tenant_access_boundaries("main.zyl", &program, &schema),
+        "tenant-owned forms without authenticated typed actions must remain blocked"
+    );
+}
+
+#[test]
+fn compiler_allows_only_nominally_tenant_scoped_membership_reads() {
+    let scoped = r#"
+        type TenantId = Id
+        auth users { table: users memberships: tenant_memberships }
+        table users { id: Id primary auto email: Email required unique active: Bool required }
+        table tenants { id: TenantId primary auto name: String required }
+        table tenant_memberships {
+            id: Id primary auto
+            user: User required
+            tenant: Tenant required
+            active: Bool required
+        }
+        table invoices scoped by tenant_id: TenantId {
+            id: Id primary auto
+            tenant_id: TenantId required
+        }
+        fn resolve_member(tenant_id: TenantId, email: Email) uses Database(read) {
+            rows = sql<Int[]> {
+                SELECT users.id
+                FROM users
+                INNER JOIN tenant_memberships ON tenant_memberships.user_id = users.id
+                WHERE users.email = :email
+                  AND tenant_memberships.tenant_id = :tenant_id
+                  AND tenant_memberships.active = true
+            }
+        }
+        fn main() {}
+    "#;
+    let program = zelyra_parser::parse(&zelyra_lexer::lex(scoped).unwrap()).unwrap();
+    let schema = build_schema(&program).unwrap();
+    assert!(
+        validate_tenant_access_boundaries("main.zyl", &program, &schema),
+        "membership reads bound to a nominal TenantId should pass"
+    );
+
+    let unscoped = scoped.replace("AND tenant_memberships.tenant_id = :tenant_id", "");
+    let program = zelyra_parser::parse(&zelyra_lexer::lex(&unscoped).unwrap()).unwrap();
+    let schema = build_schema(&program).unwrap();
+    assert!(
+        !validate_tenant_access_boundaries("main.zyl", &program, &schema),
+        "membership reads without a tenant filter must remain blocked"
+    );
+}
+
+#[test]
 fn compiler_accepts_only_tightly_scoped_public_token_forms() {
     let valid = r#"
         type TenantId = Id
@@ -3328,6 +3412,65 @@ fn dispatches_json_api_input_to_a_typed_handler() {
 }
 
 #[test]
+fn dispatches_only_server_verified_session_user_id_to_api_handler() {
+    let program = parse(
+        &lex(r#"
+                api POST "/whoami" {
+                    requires auth
+                    session { user_id }
+                    handler whoami
+                    input { csv: String }
+                    output String
+                }
+                fn whoami(csv: String, user_id: Id) -> String { return to_string(user_id) }
+                fn main() { }
+            "#)
+        .unwrap(),
+    )
+    .unwrap();
+    check(&program).unwrap();
+    check_apis(&program).unwrap();
+    let api = &program.apis[0];
+    let context = || ApiRuntimeContext {
+        database_url: None,
+        capability_grants: None,
+        runtime_policy: None,
+        table_validation_functions: &[],
+        computed_column_functions: &[],
+        verified_tenant_id: None,
+        verified_session_user_id: Some(42),
+    };
+    let request = zelyra_web::parse_request(
+        "POST /whoami HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\r\n{\"csv\":\"ok\"}",
+    )
+    .unwrap();
+    let response = dispatch_api_with_capabilities(
+        &program,
+        api,
+        "whoami",
+        &request,
+        &HashMap::new(),
+        context(),
+    );
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, "\"42\"");
+
+    let spoofed = zelyra_web::parse_request(
+        "POST /whoami HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\r\n{\"csv\":\"ok\",\"user_id\":999}",
+    )
+    .unwrap();
+    let response = dispatch_api_with_capabilities(
+        &program,
+        api,
+        "whoami",
+        &spoofed,
+        &HashMap::new(),
+        context(),
+    );
+    assert_eq!(response.status, 400);
+}
+
+#[test]
 fn dispatches_typed_api_responses_with_status_headers_and_structured_bodies() {
     let program = parse(
         &lex(r#"
@@ -3949,6 +4092,7 @@ fn enforces_scoped_database_effects_in_generated_api_handlers() {
             table_validation_functions: &[],
             computed_column_functions: &[],
             verified_tenant_id: None,
+            verified_session_user_id: None,
         },
     );
     assert_eq!(denied.status, 500);
@@ -3969,6 +4113,7 @@ fn enforces_scoped_database_effects_in_generated_api_handlers() {
             table_validation_functions: &[],
             computed_column_functions: &[],
             verified_tenant_id: None,
+            verified_session_user_id: None,
         },
     );
     assert_eq!(allowed.status, 500);
@@ -4029,6 +4174,7 @@ fn scoped_api_validation_uses_only_verified_tenant_context() {
         table_validation_functions: &table_validation_functions,
         computed_column_functions: &[],
         verified_tenant_id,
+        verified_session_user_id: None,
     };
 
     let valid = dispatch_api_with_capabilities(
@@ -4106,6 +4252,7 @@ fn project_step_budget_applies_to_executed_api_handlers() {
             table_validation_functions: &[],
             computed_column_functions: &[],
             verified_tenant_id: None,
+            verified_session_user_id: None,
         },
     );
     assert_eq!(response.status, 500);

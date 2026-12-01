@@ -3,8 +3,9 @@ use zelyra_ast::{Program, Type};
 use zelyra_runtime::Value as RuntimeValue;
 
 use crate::{
-    audit_insert_queries_for, form_audit_details, runtime_value_for_column, runtime_value_for_type,
-    tenant_access_queries, FormRoute, TenantContext,
+    audit_insert_queries_for, form_audit_details, parse_public_token_row, public_token_digest,
+    public_token_select_query, public_token_target, runtime_value_for_column,
+    runtime_value_for_type, tenant_access_queries, FormRoute, TenantContext,
 };
 
 /// Enforce `requires role(...)` and `requires four_eyes(<creator_col>)` rules
@@ -156,7 +157,9 @@ pub(crate) fn runtime_value_for_form_field(
             .iter()
             .find(|column| column.name == field_name)
     }) {
-        if column.ty == *field_ty {
+        let uploaded_file_ref = matches!(field_ty, Type::Named(name) if name == "File")
+            && matches!(&column.ty, Type::Named(name) if name == "FileRef");
+        if column.ty == *field_ty || uploaded_file_ref {
             if submitted.is_none() && matches!(field_ty, Type::Bool) && column.default.is_none() {
                 return Ok(RuntimeValue::Bool(false));
             }
@@ -250,6 +253,35 @@ pub(crate) fn execute_typed_form_action(
     }
     let is_postgres = zelyra_database::is_postgres_url(database_url);
     zelyra_database::with_decision_transaction(database_url, |transaction| {
+        if mapping.public_token_context {
+            let target = public_token_target(form)
+                .map_err(|message| zelyra_database::DatabaseError { message })?;
+            let token_hash = public_token_digest(path_params, &target).ok_or_else(|| {
+                zelyra_database::DatabaseError {
+                    message: "public token is missing".into(),
+                }
+            })?;
+            let locked = public_token_select_query(&target, token_hash, is_postgres, true);
+            let Some((record_id, tenant_id)) =
+                parse_public_token_row(&transaction.execute(&locked)?)
+                    .map_err(|message| zelyra_database::DatabaseError { message })?
+            else {
+                return Err(zelyra_database::DatabaseError {
+                    message: "public token is invalid or expired".into(),
+                });
+            };
+            let supplied_record_id = path_params
+                .get("public_record_id")
+                .and_then(|value| value.parse::<i64>().ok());
+            let supplied_tenant_id = path_params
+                .get("public_tenant_id")
+                .and_then(|value| value.parse::<i64>().ok());
+            if supplied_record_id != Some(record_id) || supplied_tenant_id != Some(tenant_id) {
+                return Err(zelyra_database::DatabaseError {
+                    message: "public token context changed before action execution".into(),
+                });
+            }
+        }
         if let Some(context) = tenant_context {
             let mut authorized = false;
             for query in tenant_access_queries(context, is_postgres, Some(context.tenant_id), true)
@@ -282,6 +314,19 @@ pub(crate) fn execute_typed_form_action(
             &mut query,
         );
         if let Some(error) = outcome.error {
+            for marker in [
+                "ZELYRA_ACTION_GUARD:",
+                "ZELYRA_CHILD_VALIDATION:",
+                "ZELYRA_TENANT_DENIED:",
+                "ZELYRA_NOT_FOUND:",
+                "ZELYRA_CONFLICT:",
+            ] {
+                if let Some(position) = error.message.find(marker) {
+                    return Err(zelyra_database::DatabaseError {
+                        message: error.message[position..].to_owned(),
+                    });
+                }
+            }
             return Err(zelyra_database::DatabaseError {
                 message: format!("typed form action failed: {}", error.message),
             });

@@ -1196,6 +1196,7 @@ pub fn builtin_capability_requirements(name: &str) -> &'static [(&'static str, &
             ("Email", "email delivery"),
             ("Database(write)", "transactional mail queue write"),
         ],
+        "validated_insert" => &[("Database(write)", "validated table insert")],
         "mail_queue_template" => &[(
             "Database(write: [_zelyra_outbox])",
             "transactional mail queue write",

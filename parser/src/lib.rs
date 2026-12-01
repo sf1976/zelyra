@@ -886,6 +886,7 @@ impl<'a> Parser<'a> {
         let mut requires_auth = false;
         let mut permissions = Vec::new();
         let mut input = Vec::new();
+        let mut session_user_id = false;
         let mut validates_table = None;
         let mut output = None;
         let mut responses = Vec::new();
@@ -916,6 +917,25 @@ impl<'a> Parser<'a> {
                     });
                 }
                 validates_table = Some(self.ident("table name after `validates`")?.0);
+            } else if self.at_word("session") {
+                let (_, session_span) = self.ident("`session`")?;
+                if session_user_id {
+                    return Err(ParseError {
+                        message: "API session context may only be declared once".into(),
+                        span: session_span,
+                    });
+                }
+                self.expect(TokenKind::LBrace, "`{` after API session")?;
+                let (field, field_span) = self.ident("API session field")?;
+                if field != "user_id" {
+                    return Err(ParseError {
+                        message: "the only supported API session field is `user_id`".into(),
+                        span: field_span,
+                    });
+                }
+                self.skip_newlines();
+                self.expect(TokenKind::RBrace, "`}` after API session field")?;
+                session_user_id = true;
             } else if self.at(&TokenKind::Version) {
                 self.advance();
                 if version.is_some() {
@@ -1056,7 +1076,7 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::RBrace, "`}` after API errors")?;
             } else {
                 return self
-                    .error("expected `handler`, `requires auth`, `permits`, `validates`, `version`, `deprecated`, `rate_limit`, `input`, `output`, `responses`, or `errors` in API definition");
+                    .error("expected `handler`, `requires auth`, `permits`, `validates`, `session`, `version`, `deprecated`, `rate_limit`, `input`, `output`, `responses`, or `errors` in API definition");
             }
             self.skip_newlines();
         }
@@ -1071,6 +1091,7 @@ impl<'a> Parser<'a> {
             requires_auth,
             permissions,
             input,
+            session_user_id,
             validates_table,
             output,
             responses,
@@ -1090,6 +1111,7 @@ impl<'a> Parser<'a> {
         let mut table = None;
         let mut login_enabled_column = None;
         let mut membership_table = None;
+        let mut delegated_access_table = None;
         let mut tenant_owner = None;
         let mut session_table = None;
         let mut permissions_table = None;
@@ -1125,6 +1147,7 @@ impl<'a> Parser<'a> {
                 TokenKind::ResetTokens => "reset_tokens",
                 TokenKind::Ident(name) if name == "reset_rate_limits" => "reset_rate_limits",
                 TokenKind::Ident(name) if name == "memberships" => "memberships",
+                TokenKind::Ident(name) if name == "delegated_access" => "delegated_access",
                 TokenKind::Ident(name) if name == "tenant_owner" => "tenant_owner",
                 TokenKind::Ident(name) if name == "login_enabled" => "login_enabled",
                 TokenKind::ResetRateLimit => "reset_rate_limit",
@@ -1234,6 +1257,12 @@ impl<'a> Parser<'a> {
             match field {
                 "table" => table = Some(value),
                 "memberships" => membership_table = Some(value),
+                "delegated_access" => {
+                    if delegated_access_table.is_some() {
+                        return self.error("delegated_access may only be declared once");
+                    }
+                    delegated_access_table = Some(value);
+                }
                 "sessions" => session_table = Some(value),
                 "permissions" => permissions_table = Some(value),
                 "roles" => roles_table = Some(value),
@@ -1267,6 +1296,7 @@ impl<'a> Parser<'a> {
             table,
             login_enabled_column,
             membership_table,
+            delegated_access_table,
             tenant_owner_table: tenant_owner.as_ref().map(|(table, _)| table.clone()),
             tenant_owner_column: tenant_owner.map(|(_, column)| column),
             session_table,
@@ -2096,6 +2126,7 @@ impl<'a> Parser<'a> {
         let mut filters = Vec::new();
         let mut data = Vec::new();
         let mut session_user_id = false;
+        let mut public_token = None;
         let mut requires_auth = false;
         let mut permissions = Vec::new();
         self.skip_newlines();
@@ -2127,6 +2158,56 @@ impl<'a> Parser<'a> {
                 if std::mem::replace(&mut session_user_id, true) {
                     return self.error("page session `user_id` may only be declared once");
                 }
+            } else if matches!(&self.current().kind, TokenKind::Ident(name) if name == "public_token")
+            {
+                let marker = self.advance();
+                if public_token.is_some() {
+                    return Err(ParseError {
+                        message: "duplicate `public_token` block in page".into(),
+                        span: marker.span,
+                    });
+                }
+                self.expect(TokenKind::LBrace, "`{` after page `public_token`")?;
+                let mut table = None;
+                let mut hash_field = None;
+                let mut viewed_field = None;
+                self.skip_newlines();
+                while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+                    let (property, property_span) = self.ident("page public token property")?;
+                    self.expect(TokenKind::Colon, "`:` after page public token property")?;
+                    let value = self.field_ident("page public token value")?.0;
+                    let target = match property.as_str() {
+                        "target" => &mut table,
+                        "hash_field" => &mut hash_field,
+                        "viewed_field" => &mut viewed_field,
+                        _ => {
+                            return Err(ParseError {
+                                message: format!("unknown page public token property `{property}`"),
+                                span: property_span,
+                            })
+                        }
+                    };
+                    if target.replace(value).is_some() {
+                        return Err(ParseError {
+                            message: format!("duplicate `{property}` in page public token block"),
+                            span: property_span,
+                        });
+                    }
+                    self.skip_newlines();
+                }
+                let end = self.expect(TokenKind::RBrace, "`}` after page public token block")?;
+                let (Some(table), Some(hash_field)) = (table, hash_field) else {
+                    return Err(ParseError {
+                        message: "page `public_token` requires `table` and `hash_field`".into(),
+                        span: marker.span.join(end),
+                    });
+                };
+                public_token = Some(zelyra_ast::PagePublicTokenDef {
+                    table,
+                    hash_field,
+                    viewed_field,
+                    span: marker.span.join(end),
+                });
             } else if self.at(&TokenKind::View) {
                 self.advance();
                 self.expect(TokenKind::Colon, "`:` after `view`")?;
@@ -2242,7 +2323,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 permissions.push(self.string_value("permission")?);
             } else {
-                return self.error("expected `load`, `html`, `view`, `content_type`, `paginated`, `sort`, `search`, `filter`, `requires auth`, or `permits` in page definition");
+                return self.error("expected `load`, `html`, `view`, `content_type`, `paginated`, `sort`, `search`, `filter`, `session`, `public_token`, `requires auth`, or `permits` in page definition");
             }
             self.skip_newlines();
         }
@@ -2263,6 +2344,7 @@ impl<'a> Parser<'a> {
             filters,
             data,
             session_user_id,
+            public_token,
             requires_auth,
             permissions,
             span: start.join(end),
@@ -6366,6 +6448,32 @@ mod tests {
     }
 
     #[test]
+    fn parses_public_token_page_context() {
+        let source = r#"
+            page "/quote/{token}" {
+                public_token {
+                    target: quotes
+                    hash_field: accept_token_hash
+                    viewed_field: portal_viewed_at
+                }
+                load quote = sql<Quote> {
+                    SELECT id, tenant_id, quote_number FROM quotes
+                    WHERE id = :public_record_id AND tenant_id = :public_tenant_id
+                }
+                html { <h1>{quote.quote_number}</h1> }
+            }
+        "#;
+        let program = parse(&lex(source).unwrap()).unwrap();
+        let public_token = program.pages[0].public_token.as_ref().unwrap();
+        assert_eq!(public_token.table, "quotes");
+        assert_eq!(public_token.hash_field, "accept_token_hash");
+        assert_eq!(
+            public_token.viewed_field.as_deref(),
+            Some("portal_viewed_at")
+        );
+    }
+
+    #[test]
     fn parses_page_content_type() {
         let source = r#"
             page "/sitemap.xml" {
@@ -7192,6 +7300,7 @@ mod tests {
                     sessions: auth_sessions
                     login_enabled: is_approved
                     memberships: tenant_memberships
+                    delegated_access: tenant_access_grants
                     tenant_owner: tenants.user_id
                 }
                 crud Invoice -> invoices {
@@ -7204,6 +7313,10 @@ mod tests {
         assert_eq!(
             program.auth[0].membership_table.as_deref(),
             Some("tenant_memberships")
+        );
+        assert_eq!(
+            program.auth[0].delegated_access_table.as_deref(),
+            Some("tenant_access_grants")
         );
         assert_eq!(
             program.auth[0].login_enabled_column.as_deref(),
@@ -7758,6 +7871,15 @@ mod tests {
         assert!(!program.apis[0].requires_auth);
         assert_eq!(program.apis[0].input[0].name, "id");
         assert_eq!(program.apis[0].errors[1].status, 404);
+    }
+
+    #[test]
+    fn parses_server_verified_api_session_user_context() {
+        let program = parse(
+            &lex(r#"api POST "/import" { requires auth session { user_id } handler ingest_csv input { csv: String } output String } fn ingest_csv(csv: String, user_id: Id) -> String { return csv } fn main() { }"#).unwrap(),
+        ).unwrap();
+        assert!(program.apis[0].session_user_id);
+        assert_eq!(program.apis[0].input.len(), 1);
     }
 
     #[test]

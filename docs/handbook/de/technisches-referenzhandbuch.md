@@ -797,6 +797,41 @@ transaction {
 }
 ~~~
 
+Für fachliche Aktionen, die eine Tabelle mit berechneten Spalten anlegen,
+steht `validated_insert<Table>(tenant_id, input)` bereit. Es ist nur innerhalb
+von `transaction` und für ein in der Tabelle freigegebenes Modul mit
+`Database(write)` zulässig. Der typisierte Eingabedatensatz darf weder die
+Mandantenspalte noch automatische oder berechnete Spalten enthalten. Die
+Laufzeit setzt den verifizierten Mandanten, wertet berechnete Spalten in
+Abhängigkeitsreihenfolge aus und führt Tabellenvalidierungen aus. Das Ergebnis
+ist `Result<Unit, String>`; `return Err(message)` rollt die Transaktion zurück.
+
+~~~zelyra
+pub struct NewProduct {
+    item_number: String
+    name: String
+    unit: String
+    unit_price_net: Decimal
+    tax_rate: Int
+}
+
+fn add_product(tenant_id: TenantId, product: NewProduct) -> Result<Unit, String>
+    uses Database(write)
+{
+    transaction {
+        match validated_insert<Product>(tenant_id, product) {
+            Ok(_) => {}
+            Err(message) => { return Err(message) }
+        }
+    }
+    return Ok(())
+}
+~~~
+
+Bei einem authentifizierten API-Aufruf muss `tenant_id` dem verifizierten
+Sitzungsmandanten entsprechen. Die statische Tabellenfreigabe und
+`Database(write)`-Capability ergänzen diese Laufzeitprüfung.
+
 ## 10. Webseiten
 
 ✅ Eine vollständige, sichere Webschicht mit typisierten Datenbindungen, Query-Steuerungen und Komponenten ist implementiert.
@@ -1183,6 +1218,37 @@ führt die idempotente Zeitstempeländerung transaktional aus. Tokenantworten
 einschließlich Fehlern tragen `Cache-Control: no-store`. Dieses Primitive
 enthält keine frei definierbare CRUD-Aktion und kann nur die deklarierte
 Zeitstempelspalte setzen.
+
+Eine öffentliche Seite kann denselben Hash zusätzlich als geschützten
+Lesezugriff verwenden. Sie deklariert `target`, weil `table` ein reserviertes
+Sprachwort ist. Jede typisierte Seitenabfrage muss die tokenaufgelöste
+Datensatz-ID und Mandanten-ID verwenden; die SQL-Prüfung verlangt direkte,
+konjunktive Filter für Ziel-ID und Mandant auf allen gelesenen
+Mandantentabellen. Die Laufzeit hasht den URL-Token, löst genau einen Datensatz
+auf und gibt die rohen Tokenwerte nicht an Seiten-SQL weiter. Seitenabfragen
+laufen read-only. Antworten einschließlich Fehlern werden nicht gecacht und
+verweisen nicht per Referrer auf die Token-URL.
+
+~~~zelyra
+page "/quote/{token}" {
+    public_token {
+        target: quotes
+        hash_field: public_token_hash
+        viewed_field: portal_viewed_at
+    }
+    load quote = sql<PublicQuote> {
+        SELECT quotes.id, quotes.tenant_id, quotes.quote_number
+        FROM quotes
+        WHERE quotes.id = :public_record_id
+          AND quotes.tenant_id = :public_tenant_id
+    }
+    html { <h1>{quote.quote_number}</h1> }
+}
+~~~
+
+Dieses Seitenprimitiv ist schreibgeschützt. Es stellt keine Annahmeaktion,
+keine Token-Ausgabe und keine Folgetransaktion bereit; diese müssen über
+separate typisierte Funktionen und Aktionen abgebildet werden.
 
 Eine Aktion:
 

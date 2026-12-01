@@ -729,6 +729,41 @@ transaction {
 }
 ~~~
 
+For domain actions that insert into tables with computed columns, use
+`validated_insert<Table>(tenant_id, input)`. It is allowed only inside a
+`transaction`, from a module granted write access by the table, and with the
+`Database(write)` capability. The typed input record cannot supply the tenant,
+automatic, or computed columns. The runtime binds the verified tenant,
+recomputes computed columns in dependency order, and runs table validations.
+The result is `Result<Unit, String>`; returning `Err(message)` rolls back the
+transaction.
+
+~~~zelyra
+pub struct NewProduct {
+    item_number: String
+    name: String
+    unit: String
+    unit_price_net: Decimal
+    tax_rate: Int
+}
+
+fn add_product(tenant_id: TenantId, product: NewProduct) -> Result<Unit, String>
+    uses Database(write)
+{
+    transaction {
+        match validated_insert<Product>(tenant_id, product) {
+            Ok(_) => {}
+            Err(message) => { return Err(message) }
+        }
+    }
+    return Ok(())
+}
+~~~
+
+For an authenticated API call, `tenant_id` must match the verified session
+tenant. Static table write grants and the `Database(write)` capability are
+checked in addition to this runtime boundary.
+
 ## 10. Web pages
 
 ✅ A complete, safe web layer with typed data bindings, declarative query controls, and reusable views is implemented.
@@ -1109,6 +1144,36 @@ The target must be declared with `scoped by`, and `timestamp_field` must be
 performs the idempotent timestamp update transactionally. Token responses,
 including errors, use `Cache-Control: no-store`. This primitive is not a
 general CRUD action and can only set the declared timestamp column.
+
+A public page may use the same hash for protected read access. It declares
+`target` because `table` is a reserved language word. Every typed page query
+must use the token-resolved record and tenant IDs; SQL validation requires
+direct conjunctive predicates for the target ID and tenant on every scoped
+table it reads. The runtime hashes the URL token, resolves exactly one record,
+and never passes the raw token to page SQL. Page queries run read-only.
+Responses, including errors, are not cached and do not send the token URL as a
+referrer.
+
+~~~zelyra
+page "/quote/{token}" {
+    public_token {
+        target: quotes
+        hash_field: public_token_hash
+        viewed_field: portal_viewed_at
+    }
+    load quote = sql<PublicQuote> {
+        SELECT quotes.id, quotes.tenant_id, quotes.quote_number
+        FROM quotes
+        WHERE quotes.id = :public_record_id
+          AND quotes.tenant_id = :public_tenant_id
+    }
+    html { <h1>{quote.quote_number}</h1> }
+}
+~~~
+
+`PublicQuote` is a declared result record. This page primitive is read-only; it
+does not provide acceptance actions, token issuance, or a follow-up
+transaction. Those workflows need separate typed functions and actions.
 
 Database-backed action:
 

@@ -72,6 +72,7 @@ const MAX_PUBLIC_FILE_BYTES: u64 = 32 * 1024 * 1024;
 pub const ACCOUNT_SESSIONS_PATH: &str = "/account/sessions";
 pub const ACCOUNT_SECURITY_PATH: &str = "/account/security";
 pub const LOGIN_MFA_PATH: &str = "/login/mfa";
+const TENANT_ADMIN_PERMISSION: &str = "auth.tenant.manage";
 pub use i18n::{ProjectUiCatalogs, UiLanguage, UiLevel};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,8 +86,19 @@ pub struct Route {
     pub filters: Vec<TableViewFilter>,
     pub data: Vec<RouteData>,
     pub session_user_id: bool,
+    pub public_token: Option<RoutePublicToken>,
     pub requires_auth: bool,
     pub permissions: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoutePublicToken {
+    pub table: String,
+    pub id_column: String,
+    pub tenant_column: String,
+    pub hash_column: String,
+    pub viewed_column: Option<String>,
+    pub path_parameter: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,7 +162,8 @@ fn valid_origin(origin: &str) -> bool {
         && !origin.ends_with('/')
 }
 
-type ApiHandler = dyn Fn(&Request, &HashMap<String, String>, Option<i64>) -> Response + Send + Sync;
+type ApiHandler =
+    dyn Fn(&Request, &HashMap<String, String>, Option<i64>, Option<i64>) -> Response + Send + Sync;
 
 #[derive(Clone)]
 pub struct ApiRoute {
@@ -163,6 +176,8 @@ pub struct ApiRoute {
     pub rate_limit: Option<zelyra_ast::ApiRateLimit>,
     /// Tenant key supplied only from a verified authenticated membership.
     pub tenant_column: Option<String>,
+    /// Supplies a verified authenticated session user id to the route handler.
+    pub session_user_id: bool,
     handler: Arc<ApiHandler>,
 }
 
@@ -187,6 +202,7 @@ impl fmt::Debug for ApiRoute {
             .field("deprecated", &self.deprecated)
             .field("rate_limit", &self.rate_limit)
             .field("tenant_column", &self.tenant_column)
+            .field("session_user_id", &self.session_user_id)
             .finish_non_exhaustive()
     }
 }
@@ -206,7 +222,8 @@ impl ApiRoute {
             deprecated: false,
             rate_limit: None,
             tenant_column: None,
-            handler: Arc::new(move |request, path_params, _tenant_id| {
+            session_user_id: false,
+            handler: Arc::new(move |request, path_params, _tenant_id, _user_id| {
                 handler(request, path_params)
             }),
         }
@@ -230,8 +247,40 @@ impl ApiRoute {
             deprecated: false,
             rate_limit: None,
             tenant_column: Some(tenant_column.into()),
+            session_user_id: false,
+            handler: Arc::new(move |request, path_params, tenant_id, _user_id| {
+                handler(request, path_params, tenant_id)
+            }),
+        }
+    }
+
+    pub fn new_with_verified_context(
+        method: impl Into<String>,
+        path: impl Into<String>,
+        tenant_column: Option<String>,
+        handler: impl Fn(&Request, &HashMap<String, String>, Option<i64>, Option<i64>) -> Response
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        Self {
+            method: method.into(),
+            path: path.into(),
+            requires_auth: tenant_column.is_some(),
+            permissions: Vec::new(),
+            version: None,
+            deprecated: false,
+            rate_limit: None,
+            tenant_column,
+            session_user_id: false,
             handler: Arc::new(handler),
         }
+    }
+
+    pub fn with_session_user_id(mut self, enabled: bool) -> Self {
+        self.session_user_id = enabled;
+        self.requires_auth |= enabled;
+        self
     }
 
     pub fn with_auth(mut self, requires_auth: bool, permissions: Vec<String>) -> Self {
@@ -341,16 +390,23 @@ impl Response {
     }
 
     pub fn to_http(&self) -> String {
+        let referrer_policy = self
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("referrer-policy"))
+            .map_or("same-origin", |(_, value)| value.as_str());
         format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\n{}{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: {}\r\n{}{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
             self.status,
             self.reason,
             self.content_type,
+            referrer_policy,
             self.location
                 .as_deref()
                 .map_or(String::new(), |location| format!("Location: {location}\r\n")),
             self.headers
                 .iter()
+                .filter(|(name, _)| !name.eq_ignore_ascii_case("referrer-policy"))
                 .map(|(name, value)| format!("{name}: {value}\r\n"))
                 .collect::<String>(),
             self.body.len(),
@@ -360,22 +416,31 @@ impl Response {
 
     fn to_http_bytes(&self) -> Vec<u8> {
         let body = self.body_bytes.as_deref().unwrap_or(self.body.as_bytes());
+        let referrer_policy = self
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("referrer-policy"))
+            .map_or("same-origin", |(_, value)| value.as_str());
         let content_length = self
             .headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
             .map_or_else(|| body.len().to_string(), |(_, value)| value.clone());
         let head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\n{}{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: {}\r\n{}{}Content-Length: {}\r\nConnection: close\r\n\r\n",
             self.status,
             self.reason,
             self.content_type,
+            referrer_policy,
             self.location
                 .as_deref()
                 .map_or(String::new(), |location| format!("Location: {location}\r\n")),
             self.headers
                 .iter()
-                .filter(|(name, _)| !name.eq_ignore_ascii_case("content-length"))
+                .filter(|(name, _)| {
+                    !name.eq_ignore_ascii_case("content-length")
+                        && !name.eq_ignore_ascii_case("referrer-policy")
+                })
                 .map(|(name, value)| format!("{name}: {value}\r\n"))
                 .collect::<String>(),
             content_length,
@@ -702,6 +767,7 @@ pub struct AuthRoute {
     pub table: String,
     pub login_enabled_column: Option<String>,
     pub membership_table: Option<String>,
+    pub delegated_access_table: Option<String>,
     pub tenant_owner_table: Option<String>,
     pub tenant_owner_column: Option<String>,
     pub session_table: Option<String>,
@@ -738,6 +804,7 @@ struct TenantContext {
     user_id: i64,
     tenant_id: i64,
     membership_table: Option<String>,
+    delegated_access_table: Option<String>,
     membership_has_active: bool,
     tenant_owner_table: Option<String>,
     tenant_owner_column: Option<String>,
@@ -910,6 +977,7 @@ fn resolve_tenant_context(
         user_id,
         tenant_id: selected_tenant_id.unwrap_or_default(),
         membership_table: auth.membership_table.clone(),
+        delegated_access_table: auth.delegated_access_table.clone(),
         membership_has_active,
         tenant_owner_table: auth.tenant_owner_table.clone(),
         tenant_owner_column: auth.tenant_owner_column.clone(),
@@ -973,6 +1041,21 @@ fn tenant_access_predicate(context: &TenantContext, is_postgres: bool) -> String
             quote_ident(owner_column, is_postgres)
         ));
     }
+    if let (Some(grants_table), Some(membership_table)) = (
+        context.delegated_access_table.as_deref(),
+        context.membership_table.as_deref(),
+    ) {
+        let active = if context.membership_has_active {
+            " AND zelyra_grantee_membership.active = true"
+        } else {
+            ""
+        };
+        predicates.push(format!(
+            "EXISTS (SELECT 1 FROM {} AS zelyra_access_grant INNER JOIN {} AS zelyra_grantee_membership ON zelyra_grantee_membership.tenant_id = zelyra_access_grant.grantee_tenant_id WHERE zelyra_access_grant.tenant_id = :zelyra_tenant_id AND zelyra_access_grant.active = true AND zelyra_access_grant.expires_at > CURRENT_TIMESTAMP AND zelyra_grantee_membership.user_id = :zelyra_user_id{active})",
+            quote_ident(grants_table, is_postgres),
+            quote_ident(membership_table, is_postgres),
+        ));
+    }
     format!("({})", predicates.join(" OR "))
 }
 
@@ -1002,6 +1085,34 @@ fn tenant_access_queries(
             ));
         }
         sql.push_str(" ORDER BY tenant_id LIMIT 2");
+        if for_update {
+            sql.push_str(" FOR UPDATE");
+        }
+        queries.push(zelyra_database::Query { sql, params });
+    }
+    if let (Some(grants_table), Some(membership_table)) = (
+        context.delegated_access_table.as_deref(),
+        context.membership_table.as_deref(),
+    ) {
+        let active = if context.membership_has_active {
+            " AND zelyra_grantee_membership.active = true"
+        } else {
+            ""
+        };
+        let mut sql = format!(
+            "SELECT DISTINCT zelyra_access_grant.tenant_id FROM {} AS zelyra_access_grant INNER JOIN {} AS zelyra_grantee_membership ON zelyra_grantee_membership.tenant_id = zelyra_access_grant.grantee_tenant_id WHERE zelyra_grantee_membership.user_id = :zelyra_user_id AND zelyra_access_grant.active = true AND zelyra_access_grant.expires_at > CURRENT_TIMESTAMP{active}",
+            quote_ident(grants_table, is_postgres),
+            quote_ident(membership_table, is_postgres),
+        );
+        let mut params = vec![("zelyra_user_id".into(), QueryValue::Int(context.user_id))];
+        if let Some(tenant_id) = selected_tenant_id {
+            sql.push_str(" AND zelyra_access_grant.tenant_id = :zelyra_selected_tenant_id");
+            params.push((
+                "zelyra_selected_tenant_id".into(),
+                QueryValue::Int(tenant_id),
+            ));
+        }
+        sql.push_str(" ORDER BY zelyra_access_grant.tenant_id LIMIT 2");
         if for_update {
             sql.push_str(" FOR UPDATE");
         }
@@ -2084,6 +2195,28 @@ impl WebApp {
                         )
                     }
                 };
+                let session_user_id = if api.session_user_id {
+                    match session_from_request(self, request, self.database_url.as_deref())
+                        .and_then(|session| session.user_id)
+                        .filter(|user_id| *user_id > 0)
+                    {
+                        Some(user_id) => Some(user_id),
+                        None => {
+                            return self.apply_api_metadata(
+                                api,
+                                self.apply_api_cors(
+                                    request,
+                                    Response::json(
+                                        401,
+                                        "{\"error\":{\"code\":\"Unauthorized\",\"message\":\"verified session user is required\"}}",
+                                    ),
+                                ),
+                            )
+                        }
+                    }
+                } else {
+                    None
+                };
                 return self.apply_api_metadata(
                     api,
                     self.apply_api_cors(
@@ -2092,6 +2225,7 @@ impl WebApp {
                             request,
                             &path_params,
                             tenant_context.map(|context| context.tenant_id),
+                            session_user_id,
                         ),
                     ),
                 );
@@ -2136,7 +2270,7 @@ impl WebApp {
                     Ok(context) => context,
                     Err(status) => return tenant_resolution_error(status),
                 };
-                return tenant_cache_policy(
+                let response = tenant_cache_policy(
                     apply_generated_layout(
                         dispatch_form_with_language(
                             form,
@@ -2182,6 +2316,13 @@ impl WebApp {
                     tenant_context.as_ref(),
                     form.recipient_column.is_some(),
                 );
+                return if form.form.public_token.is_some() {
+                    response
+                        .with_header("Cache-Control", "no-store")
+                        .with_header("Referrer-Policy", "no-referrer")
+                } else {
+                    response
+                };
             }
         }
         for crud in &self.cruds {
@@ -3450,15 +3591,19 @@ fn dispatch_login(
                 if auth.mfa_table.is_some() {
                     return Response::html(503, "<h1>503 Service Unavailable</h1>");
                 }
-                let permissions =
-                    match load_user_permissions(auth, database_url, user_id, &app.auth_permissions)
-                    {
-                        Ok(permissions) => permissions,
-                        Err(error) => {
-                            eprintln!("zelyra web: permission lookup failed: {error}");
-                            return Response::html(500, "<h1>500 Internal Server Error</h1>");
-                        }
-                    };
+                let permissions = match load_user_permissions(
+                    auth,
+                    database_url,
+                    user_id,
+                    None,
+                    &app.auth_permissions,
+                ) {
+                    Ok(permissions) => permissions,
+                    Err(error) => {
+                        eprintln!("zelyra web: permission lookup failed: {error}");
+                        return Response::html(500, "<h1>500 Internal Server Error</h1>");
+                    }
+                };
                 let Ok(mut sessions) = app.sessions.lock() else {
                     return Response::html(500, "<h1>500 Internal Server Error</h1>");
                 };
@@ -5039,6 +5184,19 @@ fn dispatch_auth_admin(
     if app.database_capability_granted == Some(false) {
         return database_capability_denied();
     }
+    match tenant_selector(request) {
+        Ok(Some(tenant_id)) => {
+            let Ok(tenant_id) = tenant_id.trim().parse::<i64>() else {
+                return Response::html(400, "<h1>400 Bad Request</h1>");
+            };
+            if tenant_id <= 0 {
+                return Response::html(400, "<h1>400 Bad Request</h1>");
+            }
+            return dispatch_tenant_auth_admin(app, auth, request, database_url, tenant_id);
+        }
+        Err(status) => return tenant_resolution_error(status),
+        Ok(None) => {}
+    }
     let Some(admin_permission) = auth.admin_permission.as_deref() else {
         return Response::html(404, "<h1>404 Not Found</h1>");
     };
@@ -5086,6 +5244,671 @@ fn dispatch_auth_admin(
         ),
         _ => Response::html(405, "<h1>405 Method Not Allowed</h1>"),
     }
+}
+
+fn dispatch_tenant_auth_admin(
+    app: &WebApp,
+    auth: &AuthRoute,
+    request: &Request,
+    database_url: Option<&str>,
+    tenant_id: i64,
+) -> Response {
+    let Some(database_url) = database_url else {
+        return Response::html(503, "<h1>503 Service Unavailable</h1>");
+    };
+    let Some(admin_permission) = auth.admin_permission.as_deref() else {
+        return Response::html(404, "<h1>404 Not Found</h1>");
+    };
+    let Some(actor_session) = session_from_request(app, request, Some(database_url)) else {
+        return Response::html(401, "<h1>401 Unauthorized</h1>");
+    };
+    let Some(actor_user_id) = actor_session.user_id.filter(|id| *id > 0) else {
+        return Response::html(401, "<h1>401 Unauthorized</h1>");
+    };
+    let global_superadmin = load_user_permissions(
+        auth,
+        database_url,
+        actor_user_id,
+        None,
+        &app.auth_permissions,
+    )
+    .is_ok_and(|permissions| {
+        permissions
+            .iter()
+            .any(|permission| permission == admin_permission)
+    });
+    let tenant_admin = permission_tenant_for_request(auth, database_url, actor_user_id, request)
+        == Some(tenant_id)
+        && actor_session
+            .permissions
+            .iter()
+            .any(|permission| permission == TENANT_ADMIN_PERMISSION);
+    if !global_superadmin && !tenant_admin {
+        return Response::html(403, "<h1>403 Forbidden</h1>");
+    }
+    if !auth_table_has_column(auth, &auth.table, "email")
+        || !auth_table_has_column(auth, &auth.table, "password_hash")
+    {
+        return Response::html(409, "<h1>409 Conflict</h1><p>User administration requires email and password_hash columns.</p>");
+    }
+    let Some(roles_table) = auth.roles_table.as_deref() else {
+        return Response::html(
+            409,
+            "<h1>409 Conflict</h1><p>Tenant role administration is not configured.</p>",
+        );
+    };
+    let Some(role_permissions_table) = auth.role_permissions_table.as_deref() else {
+        return Response::html(
+            409,
+            "<h1>409 Conflict</h1><p>Tenant role administration is not configured.</p>",
+        );
+    };
+    if !auth_table_has_column(auth, roles_table, "tenant_id")
+        || !auth_table_has_column(auth, role_permissions_table, "tenant_id")
+    {
+        return Response::html(409, "<h1>409 Conflict</h1><p>Tenant roles require tenant_id columns in both role tables.</p>");
+    }
+    match request.method.as_str() {
+        "GET" => match load_tenant_auth_admin_data(auth, database_url, tenant_id) {
+            Ok(data) => Response::html(
+                200,
+                render_tenant_auth_admin(auth, tenant_id, &data, app.ui_language),
+            ),
+            Err(error) => {
+                eprintln!("zelyra web: tenant auth administration query failed: {error}");
+                Response::html(500, "<h1>500 Internal Server Error</h1>")
+            }
+        },
+        "POST" => dispatch_tenant_auth_admin_post(
+            app,
+            auth,
+            request,
+            database_url,
+            tenant_id,
+            actor_user_id,
+            global_superadmin,
+        ),
+        _ => Response::html(405, "<h1>405 Method Not Allowed</h1>"),
+    }
+}
+
+struct TenantAuthAdminData {
+    tenant_name: String,
+    users: Vec<Vec<String>>,
+    assignments: Vec<Vec<String>>,
+    permissions: Vec<Vec<String>>,
+}
+
+fn load_tenant_auth_admin_data(
+    auth: &AuthRoute,
+    database_url: &str,
+    tenant_id: i64,
+) -> Result<TenantAuthAdminData, String> {
+    let Some((membership, tenant)) = auth_admin_membership_tables(auth)? else {
+        return Err("tenant membership administration is not configured".into());
+    };
+    let is_postgres = zelyra_database::is_postgres_url(database_url);
+    let tenant_name_column = relation_display_column(tenant);
+    let tenant_result = zelyra_database::execute_query(
+        database_url,
+        &format!(
+            "SELECT {} FROM {} WHERE id = :tenant_id LIMIT 1",
+            quote_ident(tenant_name_column, is_postgres),
+            quote_ident(&tenant.name, is_postgres),
+        ),
+        vec![("tenant_id".into(), QueryValue::Int(tenant_id))],
+    )
+    .map_err(|error| error.to_string())?;
+    let tenant_name = tenant_result
+        .rows
+        .first()
+        .and_then(|row| row.first())
+        .cloned()
+        .ok_or_else(|| "tenant does not exist".to_owned())?;
+    let active_filter = if auth_table_has_column(auth, &membership.name, "active") {
+        " AND m.active = true"
+    } else {
+        ""
+    };
+    let users = zelyra_database::execute_query(
+        database_url,
+        &format!(
+            "SELECT u.id, u.email FROM {} AS m INNER JOIN {} AS u ON u.id = m.user_id WHERE m.tenant_id = :tenant_id{active_filter} ORDER BY u.email, u.id",
+            quote_ident(&membership.name, is_postgres),
+            quote_ident(&auth.table, is_postgres),
+        ),
+        vec![("tenant_id".into(), QueryValue::Int(tenant_id))],
+    )
+    .map_err(|error| error.to_string())?
+    .rows;
+    let roles_table = auth
+        .roles_table
+        .as_deref()
+        .ok_or("roles table is not configured")?;
+    let role_permissions_table = auth
+        .role_permissions_table
+        .as_deref()
+        .ok_or("role permissions table is not configured")?;
+    let assignments = zelyra_database::execute_query(
+        database_url,
+        &format!(
+            "SELECT ur.user_id, u.email, ur.role FROM {} AS ur INNER JOIN {} AS u ON u.id = ur.user_id INNER JOIN {} AS m ON m.user_id = ur.user_id AND m.tenant_id = ur.tenant_id WHERE ur.tenant_id = :tenant_id{active_filter} ORDER BY u.email, ur.role",
+            quote_ident(roles_table, is_postgres),
+            quote_ident(&auth.table, is_postgres),
+            quote_ident(&membership.name, is_postgres),
+        ),
+        vec![("tenant_id".into(), QueryValue::Int(tenant_id))],
+    )
+    .map_err(|error| error.to_string())?
+    .rows;
+    let permissions = zelyra_database::execute_query(
+        database_url,
+        &format!(
+            "SELECT role, permission FROM {} WHERE tenant_id = :tenant_id ORDER BY role, permission",
+            quote_ident(role_permissions_table, is_postgres),
+        ),
+        vec![("tenant_id".into(), QueryValue::Int(tenant_id))],
+    )
+    .map_err(|error| error.to_string())?
+    .rows;
+    Ok(TenantAuthAdminData {
+        tenant_name,
+        users,
+        assignments,
+        permissions,
+    })
+}
+
+fn render_tenant_auth_admin(
+    auth: &AuthRoute,
+    tenant_id: i64,
+    data: &TenantAuthAdminData,
+    language: UiLanguage,
+) -> String {
+    let path = append_tenant_selector(auth.admin_path.as_deref().unwrap_or("/"), tenant_id);
+    let path = html_escape(&path);
+    let csrf = html_escape(auth.csrf.token());
+    let (
+        title,
+        create_user,
+        assign_role,
+        add_permission,
+        users_label,
+        role_label,
+        permission_label,
+    ) = if language == UiLanguage::German {
+        (
+            "Mandantenverwaltung",
+            "Benutzer anlegen",
+            "Rolle zuweisen",
+            "Rollenrecht hinzufügen",
+            "Benutzer",
+            "Rolle",
+            "Berechtigung",
+        )
+    } else {
+        (
+            "Tenant administration",
+            "Create user",
+            "Assign role",
+            "Add role permission",
+            "Users",
+            "Role",
+            "Permission",
+        )
+    };
+    let mut html = format!(
+        "<main><h1>{title}: {}</h1><p>{users_label} · Mandant {tenant_id}</p><form method=\"post\" action=\"{path}\"><input type=\"hidden\" name=\"_zelyra_csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"tenant_id\" value=\"{tenant_id}\"><input type=\"hidden\" name=\"operation\" value=\"create_user\"><label>E-Mail</label><input name=\"email\" type=\"email\" maxlength=\"150\" required><label>Passwort</label><input name=\"password\" type=\"password\" minlength=\"8\" maxlength=\"128\" required><label>{role_label} (optional)</label><input name=\"role\" maxlength=\"100\"><button type=\"submit\">{create_user}</button></form><h2>{users_label}</h2><table><tr><th>ID</th><th>E-Mail</th></tr>",
+        html_escape(&data.tenant_name),
+    );
+    for row in &data.users {
+        if let (Some(user_id), Some(email)) = (row.first(), row.get(1)) {
+            html.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td></tr>",
+                html_escape(user_id),
+                html_escape(email),
+            ));
+        }
+    }
+    html.push_str("</table><h2>");
+    html.push_str(assign_role);
+    html.push_str(&format!(
+        "</h2><form method=\"post\" action=\"{path}\"><input type=\"hidden\" name=\"_zelyra_csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"tenant_id\" value=\"{tenant_id}\"><input type=\"hidden\" name=\"operation\" value=\"grant_role\"><label>User ID</label><input name=\"user_id\" type=\"number\" min=\"1\" required><label>{role_label}</label><input name=\"role\" maxlength=\"100\" required><button type=\"submit\">{assign_role}</button></form><h2>{}</h2><form method=\"post\" action=\"{path}\"><input type=\"hidden\" name=\"_zelyra_csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"tenant_id\" value=\"{tenant_id}\"><input type=\"hidden\" name=\"operation\" value=\"grant_permission\"><label>{role_label}</label><input name=\"role\" maxlength=\"100\" required><label>{permission_label}</label><input name=\"permission\" maxlength=\"100\" required><button type=\"submit\">{add_permission}</button></form><table><tr><th>User</th><th>{role_label}</th><th>Action</th></tr>",
+        html_escape(assign_role),
+    ));
+    for row in &data.assignments {
+        if let (Some(user_id), Some(email), Some(role)) = (row.first(), row.get(1), row.get(2)) {
+            html.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td><form method=\"post\" action=\"{path}\"><input type=\"hidden\" name=\"_zelyra_csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"tenant_id\" value=\"{tenant_id}\"><input type=\"hidden\" name=\"operation\" value=\"revoke_role\"><input type=\"hidden\" name=\"user_id\" value=\"{}\"><input type=\"hidden\" name=\"role\" value=\"{}\"><button type=\"submit\">Remove</button></form></td></tr>",
+                html_escape(email), html_escape(role), html_escape(user_id), html_escape(role),
+            ));
+        }
+    }
+    html.push_str(&format!("</table><h2>{}</h2><table><tr><th>{role_label}</th><th>{permission_label}</th><th>Action</th></tr>", html_escape(add_permission)));
+    for row in &data.permissions {
+        if let (Some(role), Some(permission)) = (row.first(), row.get(1)) {
+            html.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td><form method=\"post\" action=\"{path}\"><input type=\"hidden\" name=\"_zelyra_csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"tenant_id\" value=\"{tenant_id}\"><input type=\"hidden\" name=\"operation\" value=\"revoke_permission\"><input type=\"hidden\" name=\"role\" value=\"{}\"><input type=\"hidden\" name=\"permission\" value=\"{}\"><button type=\"submit\">Remove</button></form></td></tr>",
+                html_escape(role), html_escape(permission), html_escape(role), html_escape(permission),
+            ));
+        }
+    }
+    html.push_str("</table></main>");
+    html
+}
+
+fn dispatch_tenant_auth_admin_post(
+    _app: &WebApp,
+    auth: &AuthRoute,
+    request: &Request,
+    database_url: &str,
+    tenant_id: i64,
+    actor_user_id: i64,
+    _global_superadmin: bool,
+) -> Response {
+    let input = match parse_urlencoded(&request.body) {
+        Ok(input) => input,
+        Err(error) => {
+            return Response::html(400, format!("<h1>400 Bad Request</h1><p>{error}</p>"))
+        }
+    };
+    if input
+        .get("tenant_id")
+        .and_then(|value| value.parse::<i64>().ok())
+        != Some(tenant_id)
+    {
+        return Response::html(
+            400,
+            "<h1>400 Bad Request</h1><p>Tenant context mismatch.</p>",
+        );
+    }
+    if !verify_csrf_request(
+        request,
+        &auth.csrf,
+        input.get("_zelyra_csrf").map(String::as_str),
+    ) {
+        return Response::html(403, "<h1>403 Forbidden</h1><p>Invalid CSRF token.</p>");
+    }
+    let Some((membership, _tenant)) = (match auth_admin_membership_tables(auth) {
+        Ok(tables) => tables,
+        Err(error) => {
+            eprintln!("zelyra web: tenant administration schema failed: {error}");
+            return Response::html(409, "<h1>409 Conflict</h1>");
+        }
+    }) else {
+        return Response::html(409, "<h1>409 Conflict</h1>");
+    };
+    let Some(roles_table) = auth.roles_table.as_deref() else {
+        return Response::html(409, "<h1>409 Conflict</h1>");
+    };
+    let Some(role_permissions_table) = auth.role_permissions_table.as_deref() else {
+        return Response::html(409, "<h1>409 Conflict</h1>");
+    };
+    let operation = input
+        .get("operation")
+        .map(String::as_str)
+        .unwrap_or_default();
+    let role = input
+        .get("role")
+        .map(String::as_str)
+        .unwrap_or_default()
+        .trim();
+    let permission = input
+        .get("permission")
+        .map(String::as_str)
+        .unwrap_or_default()
+        .trim();
+    let user_id = input
+        .get("user_id")
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|id| *id > 0);
+    let is_postgres = zelyra_database::is_postgres_url(database_url);
+    let role_is_valid = |value: &str| valid_auth_label(value, 100);
+    let permission_is_valid = |value: &str| valid_auth_label(value, 100);
+    let local_role_exists = |role: &str| -> Result<bool, String> {
+        let result = zelyra_database::execute_query(
+            database_url,
+            &format!(
+                "SELECT 1 FROM {} WHERE tenant_id = :tenant_id AND role = :role LIMIT 1",
+                quote_ident(role_permissions_table, is_postgres),
+            ),
+            vec![
+                ("tenant_id".into(), QueryValue::Int(tenant_id)),
+                ("role".into(), QueryValue::String(role.to_owned())),
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(!result.rows.is_empty())
+    };
+    let target_is_member = |user_id: i64| -> Result<bool, String> {
+        let active = if auth_table_has_column(auth, &membership.name, "active") {
+            " AND active = true"
+        } else {
+            ""
+        };
+        let result = zelyra_database::execute_query(
+            database_url,
+            &format!(
+                "SELECT 1 FROM {} WHERE user_id = :user_id AND tenant_id = :tenant_id{active} LIMIT 1",
+                quote_ident(&membership.name, is_postgres),
+            ),
+            vec![
+                ("user_id".into(), QueryValue::Int(user_id)),
+                ("tenant_id".into(), QueryValue::Int(tenant_id)),
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(!result.rows.is_empty())
+    };
+    let audit = |queries, event: &str, target: Option<i64>, details: &str| {
+        execute_tenant_auth_admin_mutation(
+            auth,
+            database_url,
+            queries,
+            actor_user_id,
+            event,
+            target,
+            details,
+            tenant_id,
+            None,
+        )
+    };
+    let audit_guarded = |queries,
+                         event: &str,
+                         target: Option<i64>,
+                         details: &str,
+                         guard: TenantAdminRemovalGuard| {
+        execute_tenant_auth_admin_mutation(
+            auth,
+            database_url,
+            queries,
+            actor_user_id,
+            event,
+            target,
+            details,
+            tenant_id,
+            Some(guard),
+        )
+    };
+    let result = match operation {
+        "create_user" => {
+            let email = input
+                .get("email")
+                .map(|value| value.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let password = input
+                .get("password")
+                .map(String::as_str)
+                .unwrap_or_default();
+            if !valid_auth_email(&email) || !(8..=128).contains(&password.len()) {
+                return Response::html(
+                    422,
+                    "<h1>422 Unprocessable Entity</h1><p>Enter a valid email address and a password between 8 and 128 bytes.</p>",
+                );
+            }
+            if !role.is_empty() && !role_is_valid(role) {
+                return Response::html(
+                    422,
+                    "<h1>422 Unprocessable Entity</h1><p>Invalid role name.</p>",
+                );
+            }
+            if !role.is_empty() {
+                match local_role_exists(role) {
+                    Ok(true) => {}
+                    Ok(false) => return Response::html(422, "<h1>422 Unprocessable Entity</h1><p>The role has no permissions in this tenant.</p>"),
+                    Err(error) => {
+                        eprintln!("zelyra web: tenant role lookup failed: {error}");
+                        return Response::html(500, "<h1>500 Internal Server Error</h1>");
+                    }
+                }
+            }
+            let password_hash =
+                match hash_password(password) {
+                    Ok(hash) => hash,
+                    Err(_) => return Response::html(
+                        422,
+                        "<h1>422 Unprocessable Entity</h1><p>Password could not be accepted.</p>",
+                    ),
+                };
+            let user_table = auth
+                .schema
+                .tables
+                .iter()
+                .find(|table| table.name.eq_ignore_ascii_case(&auth.table));
+            let active_supported = user_table.is_some_and(|table| {
+                table
+                    .columns
+                    .iter()
+                    .any(|column| column.name.eq_ignore_ascii_case("active"))
+            });
+            let (user_columns, user_values) = if active_supported {
+                (
+                    "email, password_hash, active",
+                    ":email, :password_hash, true",
+                )
+            } else {
+                ("email, password_hash", ":email, :password_hash")
+            };
+            let membership_active = auth_table_has_column(auth, &membership.name, "active");
+            let (membership_columns, membership_values) = if membership_active {
+                ("user_id, tenant_id, active", "u.id, :tenant_id, true")
+            } else {
+                ("user_id, tenant_id", "u.id, :tenant_id")
+            };
+            let mut queries = vec![
+                zelyra_database::Query {
+                    sql: format!(
+                        "INSERT INTO {} ({user_columns}) VALUES ({user_values})",
+                        quote_ident(&auth.table, is_postgres),
+                    ),
+                    params: vec![
+                        ("email".into(), QueryValue::String(email.clone())),
+                        ("password_hash".into(), QueryValue::String(password_hash)),
+                    ],
+                },
+                zelyra_database::Query {
+                    sql: format!(
+                        "INSERT INTO {} ({membership_columns}) SELECT {membership_values} FROM {} AS u WHERE u.email = :email",
+                        quote_ident(&membership.name, is_postgres),
+                        quote_ident(&auth.table, is_postgres),
+                    ),
+                    params: vec![
+                        ("tenant_id".into(), QueryValue::Int(tenant_id)),
+                        ("email".into(), QueryValue::String(email.clone())),
+                    ],
+                },
+            ];
+            if !role.is_empty() {
+                queries.push(zelyra_database::Query {
+                    sql: format!(
+                        "INSERT INTO {} (user_id, tenant_id, role) SELECT u.id, :tenant_id, :role FROM {} AS u WHERE u.email = :email",
+                        quote_ident(roles_table, is_postgres),
+                        quote_ident(&auth.table, is_postgres),
+                    ),
+                    params: vec![
+                        ("tenant_id".into(), QueryValue::Int(tenant_id)),
+                        ("role".into(), QueryValue::String(role.to_owned())),
+                        ("email".into(), QueryValue::String(email)),
+                    ],
+                });
+            }
+            audit(
+                queries,
+                "tenant.user_create",
+                None,
+                &format!(
+                    "tenant_id={tenant_id};role={}",
+                    if role.is_empty() { "none" } else { role }
+                ),
+            )
+        }
+        "grant_role" | "revoke_role" => {
+            let Some(user_id) = user_id else {
+                return Response::html(
+                    422,
+                    "<h1>422 Unprocessable Entity</h1><p>A valid user ID is required.</p>",
+                );
+            };
+            if !role_is_valid(role) {
+                return Response::html(
+                    422,
+                    "<h1>422 Unprocessable Entity</h1><p>A valid tenant role is required.</p>",
+                );
+            }
+            match target_is_member(user_id) {
+                Ok(true) => {}
+                Ok(false) => return Response::html(404, "<h1>404 Not Found</h1>"),
+                Err(error) => {
+                    eprintln!("zelyra web: tenant membership lookup failed: {error}");
+                    return Response::html(500, "<h1>500 Internal Server Error</h1>");
+                }
+            }
+            if operation == "grant_role" {
+                match local_role_exists(role) {
+                    Ok(true) => {}
+                    Ok(false) => return Response::html(422, "<h1>422 Unprocessable Entity</h1><p>The role has no permissions in this tenant.</p>"),
+                    Err(error) => {
+                        eprintln!("zelyra web: tenant role lookup failed: {error}");
+                        return Response::html(500, "<h1>500 Internal Server Error</h1>");
+                    }
+                }
+                let sql = format!(
+                    "INSERT INTO {} (user_id, tenant_id, role) SELECT :user_id, :tenant_id, :role WHERE NOT EXISTS (SELECT 1 FROM {} WHERE user_id = :user_id AND tenant_id = :tenant_id AND role = :role)",
+                    quote_ident(roles_table, is_postgres),
+                    quote_ident(roles_table, is_postgres),
+                );
+                audit(
+                    vec![zelyra_database::Query {
+                        sql,
+                        params: vec![
+                            ("user_id".into(), QueryValue::Int(user_id)),
+                            ("tenant_id".into(), QueryValue::Int(tenant_id)),
+                            ("role".into(), QueryValue::String(role.to_owned())),
+                        ],
+                    }],
+                    "tenant.role_grant",
+                    Some(user_id),
+                    &format!("tenant_id={tenant_id};role={role}"),
+                )
+            } else {
+                let sql = format!(
+                    "DELETE FROM {} WHERE user_id = :user_id AND tenant_id = :tenant_id AND role = :role",
+                    quote_ident(roles_table, is_postgres),
+                );
+                audit_guarded(
+                    vec![zelyra_database::Query {
+                        sql,
+                        params: vec![
+                            ("user_id".into(), QueryValue::Int(user_id)),
+                            ("tenant_id".into(), QueryValue::Int(tenant_id)),
+                            ("role".into(), QueryValue::String(role.to_owned())),
+                        ],
+                    }],
+                    "tenant.role_revoke",
+                    Some(user_id),
+                    &format!("tenant_id={tenant_id};role={role}"),
+                    TenantAdminRemovalGuard::UserRole {
+                        role: role.to_owned(),
+                        user_id,
+                    },
+                )
+            }
+        }
+        "grant_permission" | "revoke_permission" => {
+            if !role_is_valid(role) || !permission_is_valid(permission) {
+                return Response::html(422, "<h1>422 Unprocessable Entity</h1><p>Enter a valid tenant role and permission identifier.</p>");
+            }
+            if operation == "grant_permission" {
+                let sql = format!(
+                    "INSERT INTO {} (tenant_id, role, permission) SELECT :tenant_id, :role, :permission WHERE NOT EXISTS (SELECT 1 FROM {} WHERE tenant_id = :tenant_id AND role = :role AND permission = :permission)",
+                    quote_ident(role_permissions_table, is_postgres),
+                    quote_ident(role_permissions_table, is_postgres),
+                );
+                audit(
+                    vec![zelyra_database::Query {
+                        sql,
+                        params: vec![
+                            ("tenant_id".into(), QueryValue::Int(tenant_id)),
+                            ("role".into(), QueryValue::String(role.to_owned())),
+                            (
+                                "permission".into(),
+                                QueryValue::String(permission.to_owned()),
+                            ),
+                        ],
+                    }],
+                    "tenant.role_permission_grant",
+                    None,
+                    &format!("tenant_id={tenant_id};role={role};permission={permission}"),
+                )
+            } else {
+                let sql = format!(
+                    "DELETE FROM {} WHERE tenant_id = :tenant_id AND role = :role AND permission = :permission",
+                    quote_ident(role_permissions_table, is_postgres),
+                );
+                let queries = vec![zelyra_database::Query {
+                    sql,
+                    params: vec![
+                        ("tenant_id".into(), QueryValue::Int(tenant_id)),
+                        ("role".into(), QueryValue::String(role.to_owned())),
+                        (
+                            "permission".into(),
+                            QueryValue::String(permission.to_owned()),
+                        ),
+                    ],
+                }];
+                let details = format!("tenant_id={tenant_id};role={role};permission={permission}");
+                if permission == TENANT_ADMIN_PERMISSION {
+                    audit_guarded(
+                        queries,
+                        "tenant.role_permission_revoke",
+                        None,
+                        &details,
+                        TenantAdminRemovalGuard::RolePermission {
+                            role: role.to_owned(),
+                        },
+                    )
+                } else {
+                    audit(queries, "tenant.role_permission_revoke", None, &details)
+                }
+            }
+        }
+        _ => {
+            return Response::html(
+                400,
+                "<h1>400 Bad Request</h1><p>Unknown tenant administration operation.</p>",
+            )
+        }
+    };
+    if let Err(error) = result {
+        eprintln!("zelyra web: tenant administration write failed: {error}");
+        return Response::html(
+            409,
+            "<h1>409 Conflict</h1><p>The change could not be applied.</p>",
+        );
+    }
+    Response::redirect(&append_tenant_selector(
+        auth.admin_path.as_deref().unwrap_or("/"),
+        tenant_id,
+    ))
+}
+
+fn valid_auth_label(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_bytes
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+fn valid_auth_email(email: &str) -> bool {
+    email.len() <= 150
+        && !email.chars().any(char::is_whitespace)
+        && email.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty()
+                && domain.contains('.')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+        })
 }
 
 struct AuthAdminData {
@@ -5147,6 +5970,158 @@ fn execute_auth_admin_mutation(
     }
     zelyra_database::execute_mariadb_queries(database_url, &queries, true)
         .map(|_| zelyra_database::QueryResult::default())
+}
+
+#[derive(Clone, Debug)]
+enum TenantAdminRemovalGuard {
+    RolePermission { role: String },
+    UserRole { role: String, user_id: i64 },
+    Membership { user_id: i64 },
+}
+
+fn execute_tenant_auth_admin_mutation(
+    auth: &AuthRoute,
+    database_url: &str,
+    mut queries: Vec<zelyra_database::Query>,
+    actor_user_id: i64,
+    action: &str,
+    target_user_id: Option<i64>,
+    details: &str,
+    tenant_id: i64,
+    removal_guard: Option<TenantAdminRemovalGuard>,
+) -> Result<zelyra_database::QueryResult, zelyra_database::DatabaseError> {
+    let Some(audit_table) = auth.audit_table.as_deref() else {
+        // The tenant lock and role checks still run when audit storage is not configured.
+        return execute_tenant_auth_admin_transaction(
+            auth,
+            database_url,
+            queries,
+            tenant_id,
+            removal_guard,
+        );
+    };
+    queries.extend(audit_insert_queries(
+        audit_table,
+        auth.audit_chain,
+        Some(actor_user_id),
+        action,
+        target_user_id,
+        details,
+    ));
+    execute_tenant_auth_admin_transaction(auth, database_url, queries, tenant_id, removal_guard)
+}
+
+fn execute_tenant_auth_admin_transaction(
+    auth: &AuthRoute,
+    database_url: &str,
+    queries: Vec<zelyra_database::Query>,
+    tenant_id: i64,
+    removal_guard: Option<TenantAdminRemovalGuard>,
+) -> Result<zelyra_database::QueryResult, zelyra_database::DatabaseError> {
+    let (Some(roles_table), Some(role_permissions_table), Some((membership, tenant))) = (
+        auth.roles_table.as_deref(),
+        auth.role_permissions_table.as_deref(),
+        auth_admin_membership_tables(auth)
+            .map_err(|message| zelyra_database::DatabaseError { message })?,
+    ) else {
+        return Err(zelyra_database::DatabaseError {
+            message: "tenant role administration is not configured".into(),
+        });
+    };
+    let is_postgres = zelyra_database::is_postgres_url(database_url);
+    zelyra_database::with_mariadb_transaction(database_url, |transaction| {
+        transaction.execute(&zelyra_database::Query {
+            sql: format!(
+                "SELECT id FROM {} WHERE id = :tenant_id FOR UPDATE",
+                quote_ident(&tenant.name, is_postgres),
+            ),
+            params: vec![("tenant_id".into(), QueryValue::Int(tenant_id))],
+        })?;
+        if let Some(removal_guard) = removal_guard {
+            let active = if auth_table_has_column(auth, &membership.name, "active") {
+                " AND m.active = true"
+            } else {
+                ""
+            };
+            let count = |transaction: &mut zelyra_database::MariaDbTransaction<'_>,
+                         affected: bool|
+             -> Result<i64, zelyra_database::DatabaseError> {
+                let needs_role = affected
+                    && matches!(
+                        &removal_guard,
+                        TenantAdminRemovalGuard::RolePermission { .. }
+                            | TenantAdminRemovalGuard::UserRole { .. }
+                    );
+                let needs_user = affected
+                    && matches!(
+                        &removal_guard,
+                        TenantAdminRemovalGuard::UserRole { .. }
+                            | TenantAdminRemovalGuard::Membership { .. }
+                    );
+                let role_predicate = if needs_role {
+                    " AND ur.role = :role"
+                } else {
+                    ""
+                };
+                let user_predicate = if needs_user {
+                    " AND ur.user_id = :target_user_id"
+                } else {
+                    ""
+                };
+                let mut params = vec![
+                    ("tenant_id".into(), QueryValue::Int(tenant_id)),
+                    (
+                        "permission".into(),
+                        QueryValue::String(TENANT_ADMIN_PERMISSION.to_owned()),
+                    ),
+                ];
+                if needs_role {
+                    let role = match &removal_guard {
+                        TenantAdminRemovalGuard::RolePermission { role }
+                        | TenantAdminRemovalGuard::UserRole { role, .. } => role,
+                        TenantAdminRemovalGuard::Membership { .. } => unreachable!(),
+                    };
+                    params.push(("role".into(), QueryValue::String(role.clone())));
+                }
+                if needs_user {
+                    let user_id = match &removal_guard {
+                        TenantAdminRemovalGuard::UserRole { user_id, .. }
+                        | TenantAdminRemovalGuard::Membership { user_id } => user_id,
+                        TenantAdminRemovalGuard::RolePermission { .. } => unreachable!(),
+                    };
+                    params.push(("target_user_id".into(), QueryValue::Int(*user_id)));
+                }
+                let result = transaction.execute(&zelyra_database::Query {
+                    sql: format!(
+                        "SELECT COUNT(DISTINCT ur.user_id) FROM {} AS ur INNER JOIN {} AS rp ON rp.tenant_id = ur.tenant_id AND rp.role = ur.role INNER JOIN {} AS m ON m.user_id = ur.user_id AND m.tenant_id = ur.tenant_id WHERE ur.tenant_id = :tenant_id AND rp.permission = :permission{active}{role_predicate}{user_predicate}",
+                        quote_ident(roles_table, is_postgres),
+                        quote_ident(role_permissions_table, is_postgres),
+                        quote_ident(&membership.name, is_postgres),
+                    ),
+                    params,
+                })?;
+                result
+                    .rows
+                    .first()
+                    .and_then(|row| row.first())
+                    .and_then(|value| value.parse::<i64>().ok())
+                    .ok_or_else(|| zelyra_database::DatabaseError {
+                        message: "tenant administrator count is missing".into(),
+                    })
+            };
+            let total_admins = count(transaction, false)?;
+            let affected_admins = count(transaction, true)?;
+            if affected_admins > 0 && total_admins <= affected_admins {
+                return Err(zelyra_database::DatabaseError {
+                    message: "the last tenant administrator cannot be removed".into(),
+                });
+            }
+        }
+        for query in &queries {
+            transaction.execute(query)?;
+        }
+        Ok(zelyra_database::QueryResult::default())
+    })
 }
 
 pub fn audit_insert_queries_for(
@@ -5568,15 +6543,32 @@ fn dispatch_auth_admin_post(
                     "tenant.membership_revoke",
                 )
             };
-            execute_auth_admin_mutation(
-                auth,
-                database_url,
-                queries,
-                actor_user_id,
-                event,
-                Some(user_id),
-                &format!("tenant_id={tenant_id}"),
-            )
+            if operation == "revoke_membership" {
+                let Some(actor_user_id) = actor_user_id else {
+                    return Response::html(401, "<h1>401 Unauthorized</h1>");
+                };
+                execute_tenant_auth_admin_mutation(
+                    auth,
+                    database_url,
+                    queries,
+                    actor_user_id,
+                    event,
+                    Some(user_id),
+                    &format!("tenant_id={tenant_id}"),
+                    tenant_id,
+                    Some(TenantAdminRemovalGuard::Membership { user_id }),
+                )
+            } else {
+                execute_auth_admin_mutation(
+                    auth,
+                    database_url,
+                    queries,
+                    actor_user_id,
+                    event,
+                    Some(user_id),
+                    &format!("tenant_id={tenant_id}"),
+                )
+            }
         }
         "revoke_session" => {
             let Some(session_table) = administrable_session_table(auth) else {
@@ -6038,6 +7030,12 @@ fn dispatch_auth_admin_post(
     };
     if let Err(error) = result {
         eprintln!("zelyra web: auth administration write failed: {error}");
+        if operation == "revoke_membership" {
+            return Response::html(
+                409,
+                "<h1>409 Conflict</h1><p>The membership change could not be applied.</p>",
+            );
+        }
         return Response::html(500, "<h1>500 Internal Server Error</h1>");
     }
     Response::redirect(auth.admin_path.as_deref().unwrap_or("/"))
@@ -6248,25 +7246,41 @@ fn load_user_permissions(
     auth: &AuthRoute,
     database_url: &str,
     user_id: i64,
+    tenant_id: Option<i64>,
     fallback: &[String],
 ) -> Result<Vec<String>, String> {
-    let has_database_permissions = auth.permissions_table.is_some() || auth.roles_table.is_some();
+    let has_database_permissions = auth.permissions_table.is_some()
+        || auth.roles_table.is_some()
+        || auth.delegated_access_table.is_some();
     if !has_database_permissions {
         return Ok(fallback.to_vec());
     }
     let is_postgres = zelyra_database::is_postgres_url(database_url);
     let mut permissions = Vec::new();
     if let Some(permissions_table) = &auth.permissions_table {
+        let tenant_scoped = auth_table_has_column(auth, permissions_table, "tenant_id");
+        let tenant_filter = if tenant_scoped {
+            if tenant_id.is_some() {
+                " AND (tenant_id IS NULL OR tenant_id = :tenant_id)"
+            } else {
+                " AND tenant_id IS NULL"
+            }
+        } else {
+            ""
+        };
         let query = format!(
-            "SELECT permission FROM {} WHERE user_id = :user_id",
-            quote_ident(permissions_table, is_postgres)
+            "SELECT permission FROM {} WHERE user_id = :user_id{tenant_filter}",
+            quote_ident(permissions_table, is_postgres),
         );
-        let result = zelyra_database::execute_query(
-            database_url,
-            &query,
-            vec![("user_id".into(), zelyra_database::QueryValue::Int(user_id))],
-        )
-        .map_err(|error| error.to_string())?;
+        let mut params = vec![("user_id".into(), zelyra_database::QueryValue::Int(user_id))];
+        if let Some(tenant_id) = tenant_id.filter(|_| tenant_scoped) {
+            params.push((
+                "tenant_id".into(),
+                zelyra_database::QueryValue::Int(tenant_id),
+            ));
+        }
+        let result = zelyra_database::execute_query(database_url, &query, params)
+            .map_err(|error| error.to_string())?;
         permissions.extend(
             result
                 .rows
@@ -6277,17 +7291,56 @@ fn load_user_permissions(
     if let (Some(roles_table), Some(role_permissions_table)) =
         (&auth.roles_table, &auth.role_permissions_table)
     {
+        let user_roles_scoped = auth_table_has_column(auth, roles_table, "tenant_id");
+        let role_permissions_scoped =
+            auth_table_has_column(auth, role_permissions_table, "tenant_id");
+        let role_scope_join = match (user_roles_scoped, role_permissions_scoped) {
+            (true, true) => " AND ((rp.tenant_id IS NULL AND ur.tenant_id IS NULL) OR rp.tenant_id = ur.tenant_id)",
+            (false, true) => " AND rp.tenant_id IS NULL",
+            _ => "",
+        };
+        let user_role_scope = if user_roles_scoped {
+            if tenant_id.is_some() {
+                " AND (ur.tenant_id IS NULL OR ur.tenant_id = :tenant_id)"
+            } else {
+                " AND ur.tenant_id IS NULL"
+            }
+        } else {
+            ""
+        };
+        let role_permission_scope = if role_permissions_scoped {
+            if tenant_id.is_some() {
+                " AND (rp.tenant_id IS NULL OR rp.tenant_id = :tenant_id)"
+            } else {
+                " AND rp.tenant_id IS NULL"
+            }
+        } else {
+            ""
+        };
         let query = format!(
-            "SELECT rp.permission FROM {} AS ur INNER JOIN {} AS rp ON rp.role = ur.role WHERE ur.user_id = :user_id",
+            "SELECT rp.permission FROM {} AS ur INNER JOIN {} AS rp ON rp.role = ur.role{role_scope_join} WHERE ur.user_id = :user_id{user_role_scope}{role_permission_scope}",
             quote_ident(roles_table, is_postgres),
             quote_ident(role_permissions_table, is_postgres),
         );
-        let result = zelyra_database::execute_query(
-            database_url,
-            &query,
-            vec![("user_id".into(), zelyra_database::QueryValue::Int(user_id))],
-        )
-        .map_err(|error| error.to_string())?;
+        let mut params = vec![("user_id".into(), zelyra_database::QueryValue::Int(user_id))];
+        if tenant_id.is_some() && (user_roles_scoped || role_permissions_scoped) {
+            params.push((
+                "tenant_id".into(),
+                zelyra_database::QueryValue::Int(tenant_id.unwrap()),
+            ));
+        }
+        let result = zelyra_database::execute_query(database_url, &query, params)
+            .map_err(|error| error.to_string())?;
+        permissions.extend(
+            result
+                .rows
+                .into_iter()
+                .filter_map(|row| row.into_iter().next()),
+        );
+    }
+    if let Some(query) = delegated_access_permissions_query(auth, user_id, tenant_id, is_postgres) {
+        let result = zelyra_database::execute_query(database_url, &query.sql, query.params)
+            .map_err(|error| error.to_string())?;
         permissions.extend(
             result
                 .rows
@@ -6296,6 +7349,88 @@ fn load_user_permissions(
         );
     }
     Ok(permissions)
+}
+
+fn delegated_access_permissions_query(
+    auth: &AuthRoute,
+    user_id: i64,
+    tenant_id: Option<i64>,
+    is_postgres: bool,
+) -> Option<zelyra_database::Query> {
+    let grants_table = auth.delegated_access_table.as_deref()?;
+    let membership_table = auth.membership_table.as_deref()?;
+    let tenant_id = tenant_id?;
+    let active = if auth_table_has_column(auth, membership_table, "active") {
+        " AND zelyra_grantee_membership.active = true"
+    } else {
+        ""
+    };
+    Some(zelyra_database::Query {
+        sql: format!(
+            "SELECT zelyra_access_grant.permission FROM {} AS zelyra_access_grant INNER JOIN {} AS zelyra_grantee_membership ON zelyra_grantee_membership.tenant_id = zelyra_access_grant.grantee_tenant_id WHERE zelyra_access_grant.tenant_id = :tenant_id AND zelyra_grantee_membership.user_id = :user_id AND zelyra_access_grant.active = true AND zelyra_access_grant.expires_at > CURRENT_TIMESTAMP{active}",
+            quote_ident(grants_table, is_postgres),
+            quote_ident(membership_table, is_postgres),
+        ),
+        params: vec![
+            ("tenant_id".into(), zelyra_database::QueryValue::Int(tenant_id)),
+            ("user_id".into(), zelyra_database::QueryValue::Int(user_id)),
+        ],
+    })
+}
+
+fn auth_table_has_column(auth: &AuthRoute, table_name: &str, column_name: &str) -> bool {
+    auth.schema
+        .tables
+        .iter()
+        .find(|table| table.name.eq_ignore_ascii_case(table_name))
+        .is_some_and(|table| {
+            table
+                .columns
+                .iter()
+                .any(|column| column.name.eq_ignore_ascii_case(column_name))
+        })
+}
+
+/// A request-selected tenant can contribute permissions only after the same
+/// active membership/ownership check used by tenant-scoped routes succeeds.
+/// Invalid or unauthorized selectors simply contribute no tenant-local grants;
+/// the route's tenant resolver still returns its normal 400/403 response.
+fn permission_tenant_for_request(
+    auth: &AuthRoute,
+    database_url: &str,
+    user_id: i64,
+    request: &Request,
+) -> Option<i64> {
+    let selected_tenant = tenant_selector(request).ok()??;
+    let selected_tenant_id = selected_tenant
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|tenant_id| *tenant_id > 0)?;
+    let membership_has_active = auth
+        .membership_table
+        .as_deref()
+        .is_some_and(|name| auth_table_has_column(auth, name, "active"));
+    let context = TenantContext {
+        user_id,
+        tenant_id: selected_tenant_id,
+        membership_table: auth.membership_table.clone(),
+        delegated_access_table: auth.delegated_access_table.clone(),
+        membership_has_active,
+        tenant_owner_table: auth.tenant_owner_table.clone(),
+        tenant_owner_column: auth.tenant_owner_column.clone(),
+    };
+    let is_postgres = zelyra_database::is_postgres_url(database_url);
+    tenant_access_queries(&context, is_postgres, Some(selected_tenant_id), false)
+        .into_iter()
+        .filter_map(|query| {
+            zelyra_database::execute_query(database_url, &query.sql, query.params).ok()
+        })
+        .flat_map(|result| result.rows)
+        .any(|row| {
+            row.first().and_then(|value| value.parse::<i64>().ok()) == Some(selected_tenant_id)
+        })
+        .then_some(selected_tenant_id)
 }
 
 fn administrable_session_table(auth: &AuthRoute) -> Option<&str> {
@@ -6370,6 +7505,7 @@ fn account_sessions_test_auth() -> AuthRoute {
         table: "users".into(),
         login_enabled_column: None,
         membership_table: None,
+        delegated_access_table: None,
         tenant_owner_table: None,
         tenant_owner_column: None,
         session_table: None,
@@ -6551,12 +7687,26 @@ fn session_from_request(
     let Some(auth) = &app.auth_route else {
         return memory_session(app, &session_id);
     };
-    let (Some(session_table), Some(database_url)) = (&auth.session_table, database_url) else {
+    let Some(database_url) = database_url else {
         return memory_session(app, &session_id);
     };
     if app.database_capability_granted == Some(false) {
         return None;
     }
+    let Some(session_table) = auth.session_table.as_ref() else {
+        let mut session = memory_session(app, &session_id)?;
+        let user_id = session.user_id?;
+        let tenant_id = permission_tenant_for_request(auth, database_url, user_id, request);
+        session.permissions = load_user_permissions(
+            auth,
+            database_url,
+            user_id,
+            tenant_id,
+            &app.auth_permissions,
+        )
+        .ok()?;
+        return Some(session);
+    };
     let is_postgres = zelyra_database::is_postgres_url(database_url);
     let active_clause = auth
         .schema
@@ -6605,14 +7755,20 @@ fn session_from_request(
         .first()
         .and_then(|row| row.first())
         .and_then(|value| value.parse::<i64>().ok())?;
-    let permissions =
-        match load_user_permissions(auth, database_url, user_id, &app.auth_permissions) {
-            Ok(permissions) => permissions,
-            Err(error) => {
-                eprintln!("zelyra web: permission lookup failed: {error}");
-                return None;
-            }
-        };
+    let tenant_id = permission_tenant_for_request(auth, database_url, user_id, request);
+    let permissions = match load_user_permissions(
+        auth,
+        database_url,
+        user_id,
+        tenant_id,
+        &app.auth_permissions,
+    ) {
+        Ok(permissions) => permissions,
+        Err(error) => {
+            eprintln!("zelyra web: permission lookup failed: {error}");
+            return None;
+        }
+    };
     Some(Session {
         user_id: Some(user_id),
         permissions,
@@ -6679,12 +7835,23 @@ impl Router {
         let path = target.split_once('?').map_or(target, |(path, _)| path);
         for route in &self.routes {
             if let Some(params) = match_path(&route.path, path) {
+                let response = |mut response: Response| {
+                    if route.public_token.is_some() {
+                        response
+                            .headers
+                            .push(("Cache-Control".into(), "no-store".into()));
+                        response
+                            .headers
+                            .push(("Referrer-Policy".into(), "no-referrer".into()));
+                    }
+                    response
+                };
                 let route_language = if route_has_locale_prefix(&route.path) {
                     let Some(route_language) = params
                         .get("locale")
                         .and_then(|locale| UiLanguage::parse(locale))
                     else {
-                        return Response::html(404, "<h1>404 Not Found</h1>");
+                        return response(Response::html(404, "<h1>404 Not Found</h1>"));
                     };
                     route_language
                 } else {
@@ -6694,13 +7861,13 @@ impl Router {
                 let query_values = match parse_urlencoded(query_string) {
                     Ok(values) => values,
                     Err(error) => {
-                        return Response::html(
+                        return response(Response::html(
                             400,
                             format!(
                                 "<h1>400 Bad Request</h1><p>{}</p>",
                                 html_escape(&error.message)
                             ),
-                        )
+                        ))
                     }
                 };
                 let data = match load_route_data(
@@ -6712,31 +7879,31 @@ impl Router {
                 ) {
                     Ok(data) => data,
                     Err(RouteDataError::NotFound) => {
-                        return Response::html(404, "<h1>404 Not Found</h1>");
+                        return response(Response::html(404, "<h1>404 Not Found</h1>"));
                     }
                     Err(RouteDataError::DatabaseUnavailable) => {
-                        return Response::html(
+                        return response(Response::html(
                             503,
                             "<h1>503 Service Unavailable</h1><p>Database is unavailable.</p>",
-                        );
+                        ));
                     }
                     Err(RouteDataError::Unauthenticated) => {
-                        return Response::html(
+                        return response(Response::html(
                             401,
                             "<h1>401 Unauthorized</h1><p>A signed-in user session is required.</p>",
-                        );
+                        ));
                     }
                     Err(RouteDataError::Query) => {
-                        return Response::html(
+                        return response(Response::html(
                             500,
                             "<h1>500 Internal Server Error</h1><p>Page data could not be loaded.</p>",
-                        );
+                        ));
                     }
                     Err(RouteDataError::InvalidQuery(message)) => {
-                        return Response::html(
+                        return response(Response::html(
                             400,
                             format!("<h1>400 Bad Request</h1><p>{}</p>", html_escape(&message)),
-                        );
+                        ));
                     }
                 };
                 let html = render_page_with_language(
@@ -6747,10 +7914,10 @@ impl Router {
                     &data,
                     route_language,
                 );
-                return Response::html(
+                return response(Response::html(
                     200,
                     localize_html_with_catalog(&html, route_language, project_catalogs),
-                );
+                ));
             }
         }
         Response::html(404, "<h1>404 Not Found</h1>")
@@ -6860,6 +8027,7 @@ fn dispatch_form_with_language(
     database_url: Option<&str>,
     context: FormDispatchContext<'_>,
 ) -> Response {
+    let mut path_params = path_params.clone();
     let FormDispatchContext {
         actor_user_id,
         tenant_context,
@@ -6912,7 +8080,7 @@ fn dispatch_form_with_language(
                 return Response::html(503, "<h1>503 Service Unavailable</h1>")
                     .with_header("Cache-Control", "no-store");
             };
-            match public_token_record(form, path_params, database_url) {
+            match public_token_record(form, &path_params, database_url) {
                 Ok(Some(_)) => {}
                 Ok(None) => {
                     return Response::html(404, "<h1>404 Not Found</h1>")
@@ -6926,7 +8094,7 @@ fn dispatch_form_with_language(
             }
         }
         if let Some(confirmation_view) = confirmation_view {
-            let rendered_form = form_with_path_params(form, path_params);
+            let rendered_form = form_with_path_params(form, &path_params);
             let options = match load_relation_options(&rendered_form, database_url, tenant_context)
             {
                 Ok(options) => options,
@@ -6946,7 +8114,7 @@ fn dispatch_form_with_language(
     if form.post_only && request.method != "POST" {
         return Response::html(405, "<h1>405 Method Not Allowed</h1>");
     }
-    let mut rendered_form = form_with_path_params(form, path_params);
+    let mut rendered_form = form_with_path_params(form, &path_params);
     mark_auto_sequence_fields_optional(&mut rendered_form.form, rendered_form.table.as_ref());
     if request.method == "GET" {
         let options = match load_crud_relation_options(&rendered_form, database_url, tenant_context)
@@ -6957,7 +8125,7 @@ fn dispatch_form_with_language(
         let mut values = if rendered_form.form.name.ends_with("Edit") {
             match load_existing_form_values(
                 &rendered_form,
-                path_params,
+                &path_params,
                 database_url,
                 tenant_context,
                 actor_user_id,
@@ -7128,22 +8296,42 @@ fn dispatch_form_with_language(
             return Response::html(500, "<h1>500 Internal Server Error</h1>")
                 .with_header("Cache-Control", "no-store");
         };
-        return match execute_public_token_form(form, path_params, database_url) {
-            Ok(true) => {
-                let mut redirect = action.redirect.as_deref().unwrap_or("/").to_owned();
-                if let Some(success) = action_success_message(action) {
-                    redirect = append_query_parameter(&redirect, "zelyra_success", success);
+        if action.execute_body.is_none() {
+            return match execute_public_token_form(form, &path_params, database_url) {
+                Ok(true) => {
+                    let mut redirect = action.redirect.as_deref().unwrap_or("/").to_owned();
+                    for (name, value) in &path_params {
+                        redirect = redirect.replace(&format!("{{{name}}}"), &url_encode(value));
+                    }
+                    if let Some(success) = action_success_message(action) {
+                        redirect = append_query_parameter(&redirect, "zelyra_success", success);
+                    }
+                    Response::redirect(redirect).with_header("Cache-Control", "no-store")
                 }
-                Response::redirect(redirect).with_header("Cache-Control", "no-store")
+                Ok(false) => Response::html(404, "<h1>404 Not Found</h1>")
+                    .with_header("Cache-Control", "no-store"),
+                Err(error) => {
+                    eprintln!("zelyra web: public token action failed: {error}");
+                    Response::html(503, "<h1>503 Service Unavailable</h1>")
+                        .with_header("Cache-Control", "no-store")
+                }
+            };
+        }
+        match public_token_record(form, &path_params, database_url) {
+            Ok(Some((record_id, tenant_id))) => {
+                path_params.insert("public_record_id".into(), record_id.to_string());
+                path_params.insert("public_tenant_id".into(), tenant_id.to_string());
             }
-            Ok(false) => Response::html(404, "<h1>404 Not Found</h1>")
-                .with_header("Cache-Control", "no-store"),
+            Ok(None) => {
+                return Response::html(404, "<h1>404 Not Found</h1>")
+                    .with_header("Cache-Control", "no-store");
+            }
             Err(error) => {
-                eprintln!("zelyra web: public token action failed: {error}");
-                Response::html(503, "<h1>503 Service Unavailable</h1>")
-                    .with_header("Cache-Control", "no-store")
+                eprintln!("zelyra web: public token lookup failed: {error}");
+                return Response::html(503, "<h1>503 Service Unavailable</h1>")
+                    .with_header("Cache-Control", "no-store");
             }
-        };
+        }
     }
     let mut values = input;
     values.remove("_zelyra_csrf");
@@ -7239,7 +8427,7 @@ fn dispatch_form_with_language(
     {
         let existing = match load_existing_form_values(
             &rendered_form,
-            path_params,
+            &path_params,
             database_url,
             tenant_context,
             actor_user_id,
@@ -7294,7 +8482,7 @@ fn dispatch_form_with_language(
             };
             let mut current = match load_existing_form_values(
                 &rendered_form,
-                path_params,
+                &path_params,
                 Some(database_url),
                 tenant_context,
                 actor_user_id,
@@ -7697,7 +8885,7 @@ fn dispatch_form_with_language(
             action,
             &validation.values,
             &child_rows,
-            path_params,
+            &path_params,
             database_url,
             FormExecutionContext {
                 actor_user_id,
@@ -7775,6 +8963,9 @@ fn dispatch_form_with_language(
             );
         }
         let mut redirect = action.redirect.as_deref().unwrap_or("/").to_owned();
+        for (name, value) in &path_params {
+            redirect = redirect.replace(&format!("{{{name}}}"), &url_encode(value));
+        }
         if let Some(success) = action_success_message(action) {
             // Keep catalog keys intact across the redirect. The destination
             // resolves them with the active project catalog when it renders.
@@ -13777,7 +14968,7 @@ fn execute_form_action_with_children(
                 form,
                 action,
                 values,
-                path_params,
+                &path_params,
                 database_url,
                 actor_user_id,
                 tenant_context,
@@ -13791,7 +14982,7 @@ fn execute_form_action_with_children(
             form,
             action,
             values,
-            path_params,
+            &path_params,
             database_url,
             actor_user_id,
             tenant_context,
@@ -15005,6 +16196,77 @@ enum RouteDataError {
     InvalidQuery(String),
 }
 
+fn resolve_public_page_token(
+    target: &RoutePublicToken,
+    path_params: &HashMap<String, String>,
+    database_url: &str,
+) -> Result<Option<(i64, i64)>, RouteDataError> {
+    let Some(token) = path_params.get(&target.path_parameter) else {
+        return Ok(None);
+    };
+    if token.is_empty() || token.len() > 512 {
+        return Ok(None);
+    }
+    let token_hash = format!("{:x}", Sha256::digest(token.as_bytes()));
+    let is_postgres = zelyra_database::is_postgres_url(database_url);
+    let query = format!(
+        "SELECT {}, {} FROM {} WHERE {} = :zelyra_public_token_hash",
+        quote_ident(&target.id_column, is_postgres),
+        quote_ident(&target.tenant_column, is_postgres),
+        quote_ident(&target.table, is_postgres),
+        quote_ident(&target.hash_column, is_postgres),
+    );
+    let result = zelyra_database::execute_read_only_query(
+        database_url,
+        &query,
+        vec![(
+            "zelyra_public_token_hash".into(),
+            QueryValue::String(token_hash.clone()),
+        )],
+    )
+    .map_err(|error| {
+        eprintln!("zelyra web: public page token lookup failed: {error}");
+        RouteDataError::Query
+    })?;
+    let record = match result.rows.as_slice() {
+        [] => return Ok(None),
+        [row] if row.len() >= 2 => {
+            let id = row[0].parse::<i64>().map_err(|_| RouteDataError::Query)?;
+            let tenant = row[1].parse::<i64>().map_err(|_| RouteDataError::Query)?;
+            (id, tenant)
+        }
+        _ => return Err(RouteDataError::Query),
+    };
+    if let Some(viewed_column) = &target.viewed_column {
+        let update = format!(
+            "UPDATE {} SET {} = COALESCE({}, CURRENT_TIMESTAMP) WHERE {} = :zelyra_public_record_id AND {} = :zelyra_public_tenant_id AND {} = :zelyra_public_token_hash",
+            quote_ident(&target.table, is_postgres),
+            quote_ident(viewed_column, is_postgres),
+            quote_ident(viewed_column, is_postgres),
+            quote_ident(&target.id_column, is_postgres),
+            quote_ident(&target.tenant_column, is_postgres),
+            quote_ident(&target.hash_column, is_postgres),
+        );
+        zelyra_database::execute_query(
+            database_url,
+            &update,
+            vec![
+                ("zelyra_public_record_id".into(), QueryValue::Int(record.0)),
+                ("zelyra_public_tenant_id".into(), QueryValue::Int(record.1)),
+                (
+                    "zelyra_public_token_hash".into(),
+                    QueryValue::String(token_hash),
+                ),
+            ],
+        )
+        .map_err(|error| {
+            eprintln!("zelyra web: public page view timestamp update failed: {error}");
+            RouteDataError::Query
+        })?;
+    }
+    Ok(Some(record))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct LoadedRouteData {
     values: HashMap<String, String>,
@@ -15085,6 +16347,14 @@ fn load_route_data(
     let Some(database_url) = database_url else {
         return Err(RouteDataError::DatabaseUnavailable);
     };
+    let public_record = if let Some(target) = &route.public_token {
+        resolve_public_page_token(target, params, database_url)?
+    } else {
+        None
+    };
+    if route.public_token.is_some() && public_record.is_none() {
+        return Err(RouteDataError::NotFound);
+    }
     for data in &route.data {
         let mut query = data.query.clone();
         let mut query_params = params
@@ -15094,6 +16364,10 @@ fn load_route_data(
         query_params.extend(bound_query_values.iter().cloned());
         if let Some(user_id) = session_user_id {
             query_params.push(("user_id".into(), QueryValue::Int(user_id)));
+        }
+        if let Some((record_id, tenant_id)) = public_record {
+            query_params.push(("public_record_id".into(), QueryValue::Int(record_id)));
+            query_params.push(("public_tenant_id".into(), QueryValue::Int(tenant_id)));
         }
         if data.collection && route.page_size.is_some() && !loaded.values.contains_key("total") {
             let (count_source, count_parameters) = page_collection_query(
@@ -15112,11 +16386,15 @@ fn load_route_data(
             let count_query = format!("SELECT COUNT(*) FROM ({count_source}) AS zelyra_page_count");
             let mut count_query_params = query_params.clone();
             count_query_params.extend(count_parameters);
-            let count_result = match zelyra_database::execute_query(
-                database_url,
-                &count_query,
-                count_query_params,
-            ) {
+            let count_result = match if route.public_token.is_some() {
+                zelyra_database::execute_read_only_query(
+                    database_url,
+                    &count_query,
+                    count_query_params,
+                )
+            } else {
+                zelyra_database::execute_query(database_url, &count_query, count_query_params)
+            } {
                 Ok(result) => result,
                 Err(error) => {
                     eprintln!("zelyra web: page count query failed: {error}");
@@ -15161,7 +16439,11 @@ fn load_route_data(
             query = wrapped_query;
             query_params.extend(generated_params);
         }
-        let result = match zelyra_database::execute_query(database_url, &query, query_params) {
+        let result = match if route.public_token.is_some() {
+            zelyra_database::execute_read_only_query(database_url, &query, query_params)
+        } else {
+            zelyra_database::execute_query(database_url, &query, query_params)
+        } {
             Ok(result) => result,
             Err(error) => {
                 eprintln!("zelyra web: page data query failed: {error}");

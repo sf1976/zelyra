@@ -18,6 +18,17 @@ zulässig. Der proleptische gregorianische Kalender unterstützt die Jahre
 schon. Monat, Tag und Schaltjahr werden geprüft. Außerhalb des Bereichs liefern
 die Rechenfunktionen `Err`; es gibt keine automatische Monatskorrektur.
 
+## Monatsarithmetik im lokalen 1.9.6-Arbeitskandidaten
+
+`date_add_months_result(date, months)` ergänzt Monate als Kalenderarithmetik.
+Der Kalendertag wird auf den letzten gültigen Tag des Zielmonats begrenzt:
+`2026-01-31` plus einen Monat ergibt `2026-02-28`; im Schaltjahr ergibt
+`2024-01-31` plus einen Monat `2024-02-29`. Negative Monatsschritte sind
+zulässig. Ungültige Eingaben und Ergebnisse außerhalb der Jahre 0001 bis 9999
+liefern `Err`. Diese Funktion ist im lokalen 1.9.6-Kandidaten für native
+Vertragsverlängerungen ergänzt; sie ist keine Aussage über das veröffentlichte
+Release.
+
 `Date` benutzt ausschließlich `YYYY-MM-DD`, `Time` ausschließlich `HH:MM:SS`
 von `00:00:00` bis `23:59:59`. Constructoren `date`/`time` und JSON-Eingaben
 prüfen diese Werte. Schaltsekunden, Zeitzonen, Sommerzeit und lokale

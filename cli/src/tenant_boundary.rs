@@ -92,6 +92,34 @@ pub(crate) fn validate_tenant_access_boundaries(
             })
         })
         .collect::<Vec<_>>();
+    // Membership tables cannot be tenant-scoped themselves: they are the
+    // authority used to establish a request's tenant context. Permit a
+    // domain function to read a membership row only when its SELECT passes
+    // the same nominal tenant-parameter verifier as ordinary scoped tables.
+    let membership_tenant_requirements = tenant_requirements
+        .first()
+        .map(|scoped| {
+            membership_tables
+                .iter()
+                .filter(|membership| {
+                    schema.tables.iter().any(|table| {
+                        table.name.eq_ignore_ascii_case(membership)
+                            && table
+                                .columns
+                                .iter()
+                                .any(|column| column.name.eq_ignore_ascii_case("tenant_id"))
+                    })
+                })
+                .map(|membership| zelyra_database::sql::TenantScopeRequirement {
+                    table: membership.clone(),
+                    column: "tenant_id".into(),
+                    tenant_type: scoped.tenant_type.clone(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut verified_tenant_requirements = tenant_requirements.clone();
+    verified_tenant_requirements.extend(membership_tenant_requirements.iter().cloned());
     let check_query = |query: &str,
                        span: zelyra_ast::Span,
                        allowed_table: Option<&str>,
@@ -120,9 +148,6 @@ pub(crate) fn validate_tenant_access_boundaries(
                 if recipient_tables
                     .iter()
                     .any(|table| table.eq_ignore_ascii_case(&access.table))
-                    || membership_tables
-                        .iter()
-                        .any(|table| table.eq_ignore_ascii_case(&access.table))
                 {
                     return false;
                 }
@@ -130,21 +155,21 @@ pub(crate) fn validate_tenant_access_boundaries(
                     .iter()
                     .any(|table| table.eq_ignore_ascii_case(&access.table))
                 {
-                    return tenant_requirements
+                    return verified_tenant_requirements
                         .iter()
                         .any(|req| req.table.eq_ignore_ascii_case(&access.table));
                 }
                 true
             });
             let touches_any_scoped = accesses.iter().any(|access| {
-                tenant_requirements
+                verified_tenant_requirements
                     .iter()
                     .any(|req| req.table.eq_ignore_ascii_case(&access.table))
             });
             if touches_any_scoped && touches_only_verifiable_scoped {
                 match zelyra_database::sql::verify_tenant_scoped_sql(
                     query,
-                    &tenant_requirements,
+                    &verified_tenant_requirements,
                     Some(params),
                 ) {
                     Ok(_) => return true,
@@ -221,11 +246,23 @@ pub(crate) fn validate_tenant_access_boundaries(
             // executes user-provided SQL.
             continue;
         }
-        if form.table.as_ref().is_some_and(|table| {
-            protected_tables
-                .iter()
-                .any(|protected| protected.eq_ignore_ascii_case(table))
-        }) {
+        // A custom typed form action does not use the generated table insert
+        // path. Permit it to target a tenant-owned table only when every
+        // action is authenticated and uses a typed execution body; SQL in
+        // those bodies still passes through the tenant-scope checker below.
+        let typed_authenticated_actions = !form.actions.is_empty()
+            && form.actions.iter().all(|action| {
+                action.requires_auth
+                    && action.execute_body.is_some()
+                    && action.statements.is_empty()
+            });
+        if !typed_authenticated_actions
+            && form.table.as_ref().is_some_and(|table| {
+                protected_tables
+                    .iter()
+                    .any(|protected| protected.eq_ignore_ascii_case(table))
+            })
+        {
             let recipient_form = form.table.as_ref().is_some_and(|table| {
                 recipient_tables
                     .iter()
@@ -355,6 +392,42 @@ pub(crate) fn validate_tenant_access_boundaries(
     }
     for page in &program.pages {
         for data in &page.data {
+            if let Some(token) = &page.public_token {
+                let target = program
+                    .tables
+                    .iter()
+                    .find(|table| table.name.eq_ignore_ascii_case(&token.table));
+                let target_id =
+                    target.and_then(|table| table.columns.iter().find(|column| column.primary_key));
+                let target_scope = target.and_then(|table| table.tenant_scope.as_ref());
+                let (Some(target_id), Some(target_scope)) = (target_id, target_scope) else {
+                    diagnostic_with_span(
+                        path,
+                        "E-TENANT-003",
+                        "public token page target must be a declared tenant-scoped table with a primary key",
+                        data.span,
+                    );
+                    valid = false;
+                    continue;
+                };
+                let mut params = HashMap::new();
+                params.insert("public_tenant_id".into(), target_scope.tenant_type.clone());
+                params.insert("public_record_id".into(), target_id.ty.clone());
+                match zelyra_database::sql::verify_public_token_page_select(
+                    &data.query,
+                    &tenant_requirements,
+                    &token.table,
+                    &target_id.name,
+                    &params,
+                ) {
+                    Ok(()) => {}
+                    Err(reason) => {
+                        diagnostic_with_span(path, "E-TENANT-003", &reason, data.span);
+                        valid = false;
+                    }
+                }
+                continue;
+            }
             let membership_query = page
                 .session_user_id
                 .then(|| {

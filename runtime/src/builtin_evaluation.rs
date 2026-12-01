@@ -9,6 +9,9 @@ impl<'program, 'services> Interpreter<'program, 'services> {
         env: &mut Environment,
         span: Span,
     ) -> Result<Value, RuntimeError> {
+        if name == "validated_insert" {
+            return self.eval_validated_insert(type_args, args, env, span);
+        }
         if let Some(result) = self.eval_path_builtin(name, args, env, span) {
             return result;
         }
@@ -1325,7 +1328,10 @@ impl<'program, 'services> Interpreter<'program, 'services> {
                     .map(|value| Box::new(Value::String(value)))
                     .map_err(|message| Box::new(Value::String(message))),
             ))
-        } else if matches!(name, "date_add_days_result" | "date_days_between_result") {
+        } else if matches!(
+            name,
+            "date_add_days_result" | "date_add_months_result" | "date_days_between_result"
+        ) {
             if !type_args.is_empty() || args.len() != 2 {
                 return Err(self.runtime_error(
                     span,
@@ -1344,6 +1350,17 @@ impl<'program, 'services> Interpreter<'program, 'services> {
                             "date arithmetic is outside years 0001 through 9999".to_owned()
                         }),
                     _ => Err("date_add_days_result expects Date and Int".to_owned()),
+                }
+            } else if name == "date_add_months_result" {
+                match (left, right) {
+                    (Value::Date(date), Value::Int(months)) => {
+                        zelyra_ast::temporal::date_add_months(&date, months)
+                            .map(Value::Date)
+                            .ok_or_else(|| {
+                                "date arithmetic is outside years 0001 through 9999".to_owned()
+                            })
+                    }
+                    _ => Err("date_add_months_result expects Date and Int".to_owned()),
                 }
             } else {
                 match (left, right) {
@@ -1778,6 +1795,290 @@ impl<'program, 'services> Interpreter<'program, 'services> {
                 })
         } else {
             Err(self.runtime_error(span, format!("unknown function `{name}`")))
+        }
+    }
+
+    fn eval_validated_insert(
+        &mut self,
+        type_args: &[Type],
+        args: &[Expr],
+        env: &mut Environment,
+        span: Span,
+    ) -> Result<Value, RuntimeError> {
+        if type_args.len() != 1 || args.len() != 2 {
+            return Err(self.runtime_error(
+                span,
+                "validated_insert expects one table type argument and (tenant_id, input_record)",
+            ));
+        }
+        let Type::Named(table_name) = &type_args[0] else {
+            return Err(
+                self.runtime_error(span, "validated_insert type argument must name a table")
+            );
+        };
+        let table = self
+            .program_context
+            .tables
+            .get(table_name)
+            .copied()
+            .or_else(|| {
+                self.program_context.tables.values().copied().find(|table| {
+                    singular_table_type(&table.name).as_deref() == Some(table_name.as_str())
+                })
+            })
+            .ok_or_else(|| self.runtime_error(span, format!("unknown table `{table_name}`")))?;
+        let scope = table.tenant_scope.as_ref().ok_or_else(|| {
+            self.runtime_error(span, "validated_insert requires a tenant-scoped table")
+        })?;
+        if self.transactional_query.is_none() && self.database_transaction.is_none() {
+            return Err(self.runtime_error(
+                span,
+                "validated_insert is only allowed inside a database transaction",
+            ));
+        }
+        self.require_runtime_capability("Database(write)", "validated table insert", span)?;
+        let database_url = self.database_url.clone().ok_or_else(|| {
+            self.runtime_error(span, "validated_insert requires a database runtime")
+        })?;
+
+        let tenant = self.eval(&args[0], env)?;
+        if let SqlTenantContext::ApiSession(verified) = self.execution_context.sql_tenant {
+            let Value::Int(tenant_id) = &tenant else {
+                return Err(self.runtime_error(
+                    args[0].span,
+                    "verified API tenant scope requires an integer tenant id",
+                ));
+            };
+            if verified != Some(*tenant_id) {
+                return Err(self.runtime_error(
+                    args[0].span,
+                    "validated_insert tenant must match the verified API session",
+                ));
+            }
+        }
+
+        let input = self.eval(&args[1], env)?;
+        let Value::Object {
+            type_name: record_name,
+            fields: input_fields,
+            ..
+        } = input
+        else {
+            return Err(self.runtime_error(
+                args[1].span,
+                "validated_insert input must be a typed record",
+            ));
+        };
+        if !self
+            .program_context
+            .record_definitions
+            .contains_key(&record_name)
+        {
+            return Err(self.runtime_error(
+                args[1].span,
+                "validated_insert input must be a declared record",
+            ));
+        }
+        let mut values = input_fields;
+        if values.contains_key(&scope.column) {
+            return Err(self.runtime_error(
+                args[1].span,
+                "tenant scope is supplied separately and must not appear in the input record",
+            ));
+        }
+        for field in values.keys() {
+            let Some(column) = table.columns.iter().find(|column| column.name == *field) else {
+                return Err(self.runtime_error(
+                    args[1].span,
+                    format!("unknown input field `{field}` for `{table_name}`"),
+                ));
+            };
+            if column.auto || column.computed.is_some() {
+                return Err(self.runtime_error(
+                    args[1].span,
+                    format!(
+                        "generated field `{}.{}` cannot be supplied",
+                        table_name, column.name
+                    ),
+                ));
+            }
+        }
+        values.insert(scope.column.clone(), tenant);
+        for column in &table.columns {
+            if values.contains_key(&column.name)
+                || column.auto
+                || column.computed.is_some()
+                || column.name == scope.column
+            {
+                continue;
+            }
+            if column.auto_sequence.is_some() {
+                return Err(self.runtime_error(
+                    span,
+                    format!(
+                        "validated_insert requires the declared business sequence field `{}.{}`",
+                        table.name, column.name
+                    ),
+                ));
+            }
+            if let Some(default) = &column.default {
+                let value = match default {
+                    DefaultValue::Int(value) => Value::Int(*value),
+                    DefaultValue::Bool(value) => Value::Bool(*value),
+                    DefaultValue::String(value) => Value::String(value.clone()),
+                    DefaultValue::Ident(value) if value.eq_ignore_ascii_case("now") => continue,
+                    DefaultValue::Ident(value) => Value::String(value.clone()),
+                };
+                values.insert(column.name.clone(), value);
+            } else if matches!(column.ty, Type::Option(_)) {
+                values.insert(column.name.clone(), Value::Option(None));
+            }
+        }
+        let table_index = self
+            .program_context
+            .table_indices
+            .get(&table.name)
+            .copied()
+            .ok_or_else(|| {
+                self.runtime_error(span, "validated_insert table metadata is unavailable")
+            })?;
+        let mut pending = self
+            .program_context
+            .computed_column_functions
+            .iter()
+            .filter(|mapping| mapping.table_index == table_index)
+            .cloned()
+            .collect::<Vec<_>>();
+        while !pending.is_empty() {
+            let ready = pending
+                .iter()
+                .position(|mapping| {
+                    mapping.input_columns.iter().all(|name| {
+                        values.contains_key(name)
+                            || table
+                                .columns
+                                .iter()
+                                .find(|column| column.name == *name)
+                                .is_some_and(|column| matches!(column.ty, Type::Option(_)))
+                    })
+                })
+                .ok_or_else(|| {
+                    self.runtime_error(
+                        span,
+                        "computed table fields have missing inputs or a dependency cycle",
+                    )
+                })?;
+            let mapping = pending.remove(ready);
+            let column = table.columns.get(mapping.column_index).ok_or_else(|| {
+                self.runtime_error(
+                    span,
+                    "computed-column metadata references an unknown column",
+                )
+            })?;
+            let Some(expression) = &column.computed else {
+                return Err(self.runtime_error(
+                    span,
+                    "computed-column metadata references a non-computed column",
+                ));
+            };
+            let mut compute_env = Environment::new();
+            for name in &mapping.input_columns {
+                if let Some(value) = values.get(name) {
+                    compute_env.declare(name.clone(), value.clone(), false);
+                } else if table
+                    .columns
+                    .iter()
+                    .find(|field| field.name == *name)
+                    .is_some_and(|field| matches!(field.ty, Type::Option(_)))
+                {
+                    compute_env.declare(name.clone(), Value::Option(None), false);
+                }
+            }
+            let computed = self.eval(expression, &mut compute_env)?;
+            values.insert(column.name.clone(), computed);
+        }
+        for validation in &table.validations {
+            let mut validation_env = Environment::new();
+            for (name, value) in &values {
+                validation_env.declare(name.clone(), value.clone(), false);
+            }
+            match self.eval(&validation.condition, &mut validation_env)? {
+                Value::Bool(true) => {}
+                Value::Bool(false) => {
+                    return Ok(Value::Result(Err(Box::new(Value::String(
+                        validation.message.clone(),
+                    )))))
+                }
+                other => {
+                    return Err(self.runtime_error(
+                        validation.condition.span,
+                        format!("table validation returned {}, expected Bool", other.ty()),
+                    ))
+                }
+            }
+        }
+
+        let mut column_sql = Vec::new();
+        let mut placeholders = Vec::new();
+        let mut params = Vec::new();
+        let is_postgres = zelyra_database::is_postgres_url(&database_url);
+        let quote = |identifier: &str| {
+            if is_postgres {
+                format!("\"{}\"", identifier.replace('"', "\"\""))
+            } else {
+                format!("`{}`", identifier.replace('`', "``"))
+            }
+        };
+        for column in &table.columns {
+            let Some(value) = values.get(&column.name) else {
+                if column.required && column.default.is_none() && !column.auto {
+                    return Err(self.runtime_error(
+                        span,
+                        format!("missing required field `{}.{}`", table_name, column.name),
+                    ));
+                }
+                continue;
+            };
+            let param_name = format!("p{}", params.len());
+            column_sql.push(quote(
+                column.storage_name.as_deref().unwrap_or(&column.name),
+            ));
+            placeholders.push(format!(":{param_name}"));
+            params.push((param_name, value_to_query_value(value, span)?));
+        }
+        let scope_column_present = table
+            .columns
+            .iter()
+            .any(|column| column.name == scope.column && values.contains_key(&column.name));
+        if !scope_column_present {
+            return Err(self.runtime_error(
+                span,
+                "validated_insert could not bind the table tenant scope",
+            ));
+        }
+        let query = zelyra_database::Query {
+            sql: format!(
+                "INSERT INTO {} ({}) VALUES ({})",
+                quote(&table.name),
+                column_sql.join(", "),
+                placeholders.join(", ")
+            ),
+            params,
+        };
+        let result = if let Some(query_executor) = &mut self.transactional_query {
+            query_executor(&query)
+        } else if let Some(transaction) = &self.database_transaction {
+            transaction
+                .lock()
+                .map_err(|_| self.runtime_error(span, "database transaction is unavailable"))?
+                .execute(&query)
+                .map_err(|error| error.to_string())
+        } else {
+            unreachable!("transaction availability checked above")
+        };
+        match result {
+            Ok(_) => Ok(Value::Result(Ok(Box::new(Value::Unit)))),
+            Err(error) => Ok(Value::Result(Err(Box::new(Value::String(error))))),
         }
     }
 }

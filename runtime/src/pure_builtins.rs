@@ -113,6 +113,7 @@ pub fn is_pure_builtin(name: &str) -> bool {
             | "date_add_days"
             | "date_diff_days"
             | "date_add_days_result"
+            | "date_add_months_result"
             | "date_days_between_result"
             | "hash_sha256"
             | "base64_encode"
@@ -433,7 +434,9 @@ pub fn execute_pure_builtin(
                 .ok_or_else(|| builtin_error(span, "date difference overflow")),
             _ => Err(builtin_error(span, "date_diff_days expects two Dates")),
         },
-        "date_add_days_result" | "date_days_between_result" if arguments.len() == 2 => {
+        "date_add_days_result" | "date_add_months_result" | "date_days_between_result"
+            if arguments.len() == 2 =>
+        {
             let result = if name == "date_add_days_result" {
                 match arguments.as_slice() {
                     [Value::Date(date), Value::Int(days)] => {
@@ -446,6 +449,17 @@ pub fn execute_pure_builtin(
                             })
                     }
                     _ => Err("date_add_days_result expects Date and Int".to_owned()),
+                }
+            } else if name == "date_add_months_result" {
+                match arguments.as_slice() {
+                    [Value::Date(date), Value::Int(months)] => {
+                        zelyra_ast::temporal::date_add_months(date, *months)
+                            .map(Value::Date)
+                            .ok_or_else(|| {
+                                "date arithmetic is outside years 0001 through 9999".to_owned()
+                            })
+                    }
+                    _ => Err("date_add_months_result expects Date and Int".to_owned()),
                 }
             } else {
                 match arguments.as_slice() {
