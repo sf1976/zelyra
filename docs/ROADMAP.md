@@ -139,6 +139,11 @@ retention/deletion across versions and restore, subject exports and documented
 provider/location approval. [Privacy acceptance](release-plans/1.9.7-storage.en.md)
 remains open; no blanket GDPR compliance is claimed.
 
+**1.9.7 permission queries:** The shared query builder is verified on an isolated
+MariaDB for global/local grants, same-named roles across two tenants and
+revocation, and included in CI. Integrating reauthorization into all critical
+administration transactions remains open.
+
 **1.9.7 working status:** Permission-storage schema checking (`E-AUTH-043`)
 is implemented with positive and negative CLI tests. Production upgrades and
 transactional authorization remain open. A [shared email module](release-plans/1.9.7-email.en.md)

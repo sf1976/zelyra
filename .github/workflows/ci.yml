@@ -219,6 +219,11 @@ jobs:
         run: cargo test --workspace
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Verify tenant permission resolution and revocation on MariaDB
+        run: |
+          MYSQL_PWD=root mariadb --host=127.0.0.1 --user=root --execute='CREATE DATABASE zelyra_auth197_test'
+          ZELYRA_TEST_DATABASE_URL=mariadb://root:root@127.0.0.1:3306/zelyra_auth197_test \
+            cargo test --locked -p zelyra-web live_permission_queries_isolate_same_named_tenant_roles_and_revocations -- --ignored --nocapture
       - name: Verify scoped SQL on MariaDB and PostgreSQL
         run: |
           MYSQL_PWD=root mariadb --host=127.0.0.1 --user=root --execute='CREATE DATABASE zelyra_tenant_sql_ci'

@@ -147,6 +147,11 @@ Versionen und Restore, Auskunftsexport und dokumentierte Anbieter-/Standortfreig
 Die [Datenschutz-Abnahme](release-plans/1.9.7-storage.de.md) ist offen;
 eine pauschale DSGVO-Konformität wird nicht zugesagt.
 
+**1.9.7 Rechteabfrage:** Der gemeinsame Query-Builder ist mit einer isolierten
+MariaDB für globale/lokale Rechte, gleichnamige Rollen zweier Mandanten und
+Rechteentzug geprüft und in die CI aufgenommen. Die Integration der erneuten
+Autorisierung in alle kritischen Admintransaktionen bleibt offen.
+
 **1.9.7 Arbeitsstand:** Die Schema-Prüfung für Rechtetabellen (`E-AUTH-043`)
 ist implementiert und durch positive sowie negative CLI-Tests abgesichert.
 Produktions-Upgrade und transaktionale Autorisierung bleiben offen. Zusätzlich

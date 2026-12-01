@@ -23,6 +23,7 @@ use zelyra_database::{QueryValue, Schema};
 use zelyra_forms::validate;
 use zelyra_forms::FieldError;
 use zelyra_runtime::Value as RuntimeValue;
+mod auth_permissions;
 mod edit_snapshot;
 pub mod file_storage;
 mod forms;
@@ -35,6 +36,9 @@ mod password_reset;
 mod server;
 mod state_guards;
 mod ui;
+#[cfg(test)]
+use auth_permissions::delegated_access_permissions_query;
+use auth_permissions::user_permission_queries;
 use edit_snapshot::{form_snapshot_matches, sign_form_snapshot, verify_form_snapshot, EditValues};
 use forms::*;
 pub use forms::{localized_identifier, render_form};
@@ -7267,97 +7271,15 @@ fn load_user_permissions(
     tenant_id: Option<i64>,
     fallback: &[String],
 ) -> Result<Vec<String>, String> {
-    let has_database_permissions = auth.permissions_table.is_some()
-        || auth.roles_table.is_some()
-        || auth.delegated_access_table.is_some();
-    if !has_database_permissions {
+    if auth.permissions_table.is_none()
+        && auth.roles_table.is_none()
+        && auth.delegated_access_table.is_none()
+    {
         return Ok(fallback.to_vec());
     }
     let is_postgres = zelyra_database::is_postgres_url(database_url);
     let mut permissions = Vec::new();
-    if let Some(permissions_table) = &auth.permissions_table {
-        let tenant_scoped = auth_table_has_column(auth, permissions_table, "tenant_id");
-        let tenant_filter = if tenant_scoped {
-            if tenant_id.is_some() {
-                " AND (tenant_id IS NULL OR tenant_id = :tenant_id)"
-            } else {
-                " AND tenant_id IS NULL"
-            }
-        } else {
-            ""
-        };
-        let query = format!(
-            "SELECT permission FROM {} WHERE user_id = :user_id{tenant_filter}",
-            quote_ident(permissions_table, is_postgres),
-        );
-        let mut params = vec![("user_id".into(), zelyra_database::QueryValue::Int(user_id))];
-        if let Some(tenant_id) = tenant_id.filter(|_| tenant_scoped) {
-            params.push((
-                "tenant_id".into(),
-                zelyra_database::QueryValue::Int(tenant_id),
-            ));
-        }
-        let result = zelyra_database::execute_query(database_url, &query, params)
-            .map_err(|error| error.to_string())?;
-        permissions.extend(
-            result
-                .rows
-                .into_iter()
-                .filter_map(|row| row.into_iter().next()),
-        );
-    }
-    if let (Some(roles_table), Some(role_permissions_table)) =
-        (&auth.roles_table, &auth.role_permissions_table)
-    {
-        let user_roles_scoped = auth_table_has_column(auth, roles_table, "tenant_id");
-        let role_permissions_scoped =
-            auth_table_has_column(auth, role_permissions_table, "tenant_id");
-        let role_scope_join = match (user_roles_scoped, role_permissions_scoped) {
-            (true, true) => " AND ((rp.tenant_id IS NULL AND ur.tenant_id IS NULL) OR rp.tenant_id = ur.tenant_id)",
-            (false, true) => " AND rp.tenant_id IS NULL",
-            _ => "",
-        };
-        let user_role_scope = if user_roles_scoped {
-            if tenant_id.is_some() {
-                " AND (ur.tenant_id IS NULL OR ur.tenant_id = :tenant_id)"
-            } else {
-                " AND ur.tenant_id IS NULL"
-            }
-        } else {
-            ""
-        };
-        let role_permission_scope = if role_permissions_scoped {
-            if tenant_id.is_some() {
-                " AND (rp.tenant_id IS NULL OR rp.tenant_id = :tenant_id)"
-            } else {
-                " AND rp.tenant_id IS NULL"
-            }
-        } else {
-            ""
-        };
-        let query = format!(
-            "SELECT rp.permission FROM {} AS ur INNER JOIN {} AS rp ON rp.role = ur.role{role_scope_join} WHERE ur.user_id = :user_id{user_role_scope}{role_permission_scope}",
-            quote_ident(roles_table, is_postgres),
-            quote_ident(role_permissions_table, is_postgres),
-        );
-        let mut params = vec![("user_id".into(), zelyra_database::QueryValue::Int(user_id))];
-        if let Some(tenant_id) = tenant_id.filter(|_| user_roles_scoped || role_permissions_scoped)
-        {
-            params.push((
-                "tenant_id".into(),
-                zelyra_database::QueryValue::Int(tenant_id),
-            ));
-        }
-        let result = zelyra_database::execute_query(database_url, &query, params)
-            .map_err(|error| error.to_string())?;
-        permissions.extend(
-            result
-                .rows
-                .into_iter()
-                .filter_map(|row| row.into_iter().next()),
-        );
-    }
-    if let Some(query) = delegated_access_permissions_query(auth, user_id, tenant_id, is_postgres) {
+    for query in user_permission_queries(auth, user_id, tenant_id, is_postgres) {
         let result = zelyra_database::execute_query(database_url, &query.sql, query.params)
             .map_err(|error| error.to_string())?;
         permissions.extend(
@@ -7368,33 +7290,6 @@ fn load_user_permissions(
         );
     }
     Ok(permissions)
-}
-
-fn delegated_access_permissions_query(
-    auth: &AuthRoute,
-    user_id: i64,
-    tenant_id: Option<i64>,
-    is_postgres: bool,
-) -> Option<zelyra_database::Query> {
-    let grants_table = auth.delegated_access_table.as_deref()?;
-    let membership_table = auth.membership_table.as_deref()?;
-    let tenant_id = tenant_id?;
-    let active = if auth_table_has_column(auth, membership_table, "active") {
-        " AND zelyra_grantee_membership.active = true"
-    } else {
-        ""
-    };
-    Some(zelyra_database::Query {
-        sql: format!(
-            "SELECT zelyra_access_grant.permission FROM {} AS zelyra_access_grant INNER JOIN {} AS zelyra_grantee_membership ON zelyra_grantee_membership.tenant_id = zelyra_access_grant.grantee_tenant_id WHERE zelyra_access_grant.tenant_id = :tenant_id AND zelyra_grantee_membership.user_id = :user_id AND zelyra_access_grant.active = true AND zelyra_access_grant.expires_at > CURRENT_TIMESTAMP{active}",
-            quote_ident(grants_table, is_postgres),
-            quote_ident(membership_table, is_postgres),
-        ),
-        params: vec![
-            ("tenant_id".into(), zelyra_database::QueryValue::Int(tenant_id)),
-            ("user_id".into(), zelyra_database::QueryValue::Int(user_id)),
-        ],
-    })
 }
 
 fn auth_table_has_column(auth: &AuthRoute, table_name: &str, column_name: &str) -> bool {
