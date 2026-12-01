@@ -417,8 +417,22 @@ admin_last_role_status="$(request_status "${temp_dir}/primary-admin-last-role.ht
     --data-urlencode "user_id=${primary_user_id}" \
     --data-urlencode "role=${admin_role}" \
     "${base_url}/admin/access")"
-[[ "${admin_last_role_status}" == "409" ]]
-grep -Fq "last administrator role assignment" "${temp_dir}/primary-admin-last-role.html"
+[[ "${admin_last_role_status}" == "303" ]]
+[[ "$(client --batch --skip-column-names -e "SELECT COUNT(*) FROM user_roles WHERE user_id = '${primary_user_id}' AND role = '${admin_role}'")" == "0" ]]
+[[ "$(request_status "${temp_dir}/primary-admin-after-role-revoke.html" \
+    --cookie "${primary_cookie}" "${base_url}/admin/access")" == "200" ]]
+global_audit_before_last_permission="$(client --batch --skip-column-names -e "SELECT COUNT(*) FROM auth_audit_log")"
+admin_last_permission_status="$(request_status "${temp_dir}/primary-admin-last-permission.html" \
+    --cookie "${primary_cookie}" \
+    --data-urlencode "_zelyra_csrf=${admin_csrf}" \
+    --data-urlencode "operation=revoke_permission" \
+    --data-urlencode "role=${primary_role}" \
+    --data-urlencode "permission=auth.manage" \
+    "${base_url}/admin/access")"
+[[ "${admin_last_permission_status}" == "409" ]]
+grep -Fq "last active administrator cannot be removed" "${temp_dir}/primary-admin-last-permission.html"
+[[ "$(client --batch --skip-column-names -e "SELECT COUNT(*) FROM role_permissions WHERE role = '${primary_role}' AND permission = 'auth.manage'")" == "1" ]]
+[[ "$(client --batch --skip-column-names -e "SELECT COUNT(*) FROM auth_audit_log")" == "${global_audit_before_last_permission}" ]]
 
 custom_form_status="$(request_status "${temp_dir}/primary-custom-form.html" \
     --cookie "${primary_cookie}" \

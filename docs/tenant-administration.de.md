@@ -119,9 +119,14 @@ benutzt die gesperrte Mandantentransaktion; sie prüft Mandant und Zielkonto.
 Diese Pfade sind auf MariaDB/PostgreSQL getestet. Die Kontoanlage erteilt keine
 Mitgliedschaft oder Rolle automatisch.
 
-Die Deaktivierung kann noch den letzten **Mandanten**administrator entfernen;
-dieser übergreifende Schutz und Betreiber-CLI-Entzüge bleiben Release-Arbeit.
-Beliebige SQL-Schreiber außerhalb des Lock-Protokolls werden nicht serialisiert.
+Globale Rollenentzüge und Kontodeaktivierung prüfen ebenfalls den
+Mandantenadmin-Endzustand: Der Vorgang sperrt die Mandantenzeilen in stabiler
+Reihenfolge, prüft aktive Konten/Mitgliedschaften und Rechte vor sowie nach der
+Änderung und rollt zurück, wenn ein zuvor verwalteter Mandant keinen aktiven
+Administrator mehr hat. Globale Rollen- und Rollenrechte-Entzüge über die
+Betreiber-CLI verwenden dieselbe Prüfung; MariaDB- und PostgreSQL-Fälle decken
+den letzten Admin und einen gültigen Ersatz ab. Beliebige SQL-Schreiber
+außerhalb des Lock-Protokolls werden nicht serialisiert.
 
 ## Zeitpunkt der Prüfung und Fehler
 
@@ -155,7 +160,7 @@ den verketteten Auditpfad. Die Tests akzeptieren ausschließlich die
 Wegwerf-Datenbank `zelyra_admin197_test` über `ZELYRA_TEST_DATABASE_URL`.
 Sie senden keine E-Mail und verwenden keine produktiven Konten.
 
-Vor Release bleiben das vollständige Letzter-Admin-Verhalten einschließlich
-Kontodeaktivierung im Mandanten, Upgrade bestehender Produktionsdaten und die gesamte
+Vor Release bleiben Upgrade bestehender Produktionsdaten, Lastmessung der
+globalen Sperren bei großen Konto-/Mandantenbeständen und die breite
 HTTP-/Browser-Abnahme offen. Die oben beschriebenen Teilnachweise ersetzen
 keine vollständige Freigabe von 1.9.7.

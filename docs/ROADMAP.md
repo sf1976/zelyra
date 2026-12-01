@@ -143,8 +143,10 @@ remains open; no blanket GDPR compliance is claimed.
 verified on MariaDB/PostgreSQL and serialized per target table through commit.
 Live cases cover eight parallel processes, shared targets across different
 project mappings and audit rollback. Errors/panic/deadline expiry roll back
-and release locks; see [CLI configuration](auth-role-cli.en.md). Complete
-last-administrator protection and production upgrades remain open.
+and release locks; see [CLI configuration](auth-role-cli.en.md). Operator CLI
+role revocations now protect the last global and previously present tenant
+administrator; a valid replacement permits the revocation. Production upgrades
+and lock-load measurement remain open.
 
 **1.9.7 global role web actions:** Role and role-permission grant/revoke
 recheck the session and global admin right in the write transaction, preserve
@@ -152,30 +154,34 @@ local rows and serialize per target table with the CLI. MariaDB/PostgreSQL HTTP
 live cases cover revocation, stale source and audit rollback. Role/permission
 revocation now protects the last active global administrator using poststate.
 Global account, session and membership-grant writes now reauthorize in their
-write transaction; deactivation protects the last global admin. Protecting the
-last tenant admin during deactivation and operator CLI revocation remains open.
+write transaction; deactivation protects the last global admin. Global role
+revocation and deactivation also preserve the last tenant admin. Operator CLI
+role revocations use the same poststate checks.
 
 **1.9.7 tenant-admin poststate:** Role, role-permission and membership
 revocation check active accounts/memberships and direct plus role-based admin
 rights after mutation in the same transaction. MariaDB/PostgreSQL cases cover
-replacement rights, a second role and an inactive backup. Tenant protection
-during global account deactivation remains open.
+replacement rights, a second role, an inactive backup, global role revocation,
+account deactivation and operator CLI revocation.
 
 **1.9.7 tenant-admin transactions:** The write path rereads and locks sessions,
 grants and tenant access; role assignment also rechecks target membership and
 role. MariaDB/PostgreSQL live cases verify denial after revocation, shared audit
 rollback and actual lock waits. The native [example and configuration](tenant-administration.en.md)
-are documented. Complete last-administrator protection and production upgrades
-remain open.
+are documented. Production upgrades, load measurement for large account/tenant
+sets and broad HTTP/browser acceptance remain open.
 
 **1.9.7 permission queries:** The shared query builder is verified on an isolated
 MariaDB for global/local grants, same-named roles across two tenants and
 revocation, and included in CI. Integrating reauthorization into all critical
-administration transactions remains open.
+administration transactions is complete for the current global and tenant
+account, role, permission and membership paths.
 
 **1.9.7 working status:** Permission-storage schema checking (`E-AUTH-043`)
-is implemented with positive and negative CLI tests. Production upgrades and
-transactional authorization of other global mutations remain open. A [shared email module](release-plans/1.9.7-email.en.md)
+is implemented with positive and negative CLI tests. Global account, session,
+membership and role mutations, including last-global/tenant-admin guards, now
+use transactional checks in the web and operator paths. Production upgrades,
+lock-load measurement and broad HTTP/browser acceptance remain open. A [shared email module](release-plans/1.9.7-email.en.md)
 is also planned for SMTP, relay adapters (including Mailjet/Mailchimp
 Transactional), tenant-bound delivery accounts, templates, attachments and
 delivery status. It builds on existing mail/outbox support and will be

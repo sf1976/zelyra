@@ -495,6 +495,21 @@ fn prove_global_role_mutations_recheck_actor_and_preserve_local_rows(db: &TestDa
         .rows
         .is_empty());
     db.apply("INSERT INTO user_permissions (user_id, tenant_id, permission) VALUES (2, NULL, 'auth.manage'); DELETE FROM user_roles WHERE role = 'global_worker' AND tenant_id = 11; DELETE FROM role_permissions WHERE role = 'global_worker' AND tenant_id = 11;");
+    db.apply("DELETE FROM user_roles WHERE tenant_id = 11 AND role = 'admin'; DELETE FROM role_permissions WHERE tenant_id = 11 AND role = 'admin'; INSERT INTO user_roles (user_id, tenant_id, role) VALUES (4, NULL, 'tenant_wide_admin'); INSERT INTO role_permissions (tenant_id, role, permission) VALUES (NULL, 'tenant_wide_admin', 'auth.tenant.manage');");
+    let body = "_zelyra_csrf=sessions-csrf&operation=revoke_role&user_id=4&role=tenant_wide_admin";
+    let request = parse_request(&format!("POST /admin/access HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nCookie: zelyra_session=global-token\r\nContent-Length: {}\r\n\r\n{body}", body.len())).unwrap();
+    let audit_before = db.count("auth_audit_log");
+    assert_eq!(
+        crate::dispatch_auth_admin_post(&db.auth, &request, &db.url, Some(2)).status,
+        409
+    );
+    assert_eq!(db.count("auth_audit_log"), audit_before);
+    db.apply("INSERT INTO user_permissions (user_id, tenant_id, permission) VALUES (1, 11, 'auth.tenant.manage');");
+    assert_eq!(
+        crate::dispatch_auth_admin_post(&db.auth, &request, &db.url, Some(2)).status,
+        303
+    );
+    db.apply("DELETE FROM user_permissions WHERE user_id = 1 AND tenant_id = 11 AND permission = 'auth.tenant.manage'; INSERT INTO role_permissions (tenant_id, role, permission) VALUES (11, 'admin', 'auth.tenant.manage'); INSERT INTO user_roles (user_id, tenant_id, role) VALUES (1, 11, 'admin'), (4, 11, 'admin'); DELETE FROM role_permissions WHERE role = 'tenant_wide_admin';");
 }
 
 fn prove_global_last_admin_poststate(db: &TestDatabase) {
@@ -631,6 +646,27 @@ fn prove_global_account_mutations(db: &TestDatabase) {
         "1"
     );
     db.apply("INSERT INTO user_permissions (user_id, tenant_id, permission) VALUES (2, NULL, 'auth.manage');");
+    db.apply("DELETE FROM user_roles WHERE user_id = 1 AND tenant_id = 11 AND role = 'admin';");
+    let before_audit = db.count("auth_audit_log");
+    assert_eq!(
+        post(2, "global-token", "operation=deactivate_user&user_id=4").status,
+        409
+    );
+    assert_eq!(db.count("auth_audit_log"), before_audit);
+    assert_eq!(
+        db.query(
+            "SELECT COUNT(*) FROM users WHERE id = 4 AND active = true",
+            vec![]
+        )
+        .rows[0][0],
+        "1"
+    );
+    db.apply("INSERT INTO user_roles (user_id, tenant_id, role) VALUES (1, 11, 'admin');");
+    assert_eq!(
+        post(2, "global-token", "operation=deactivate_user&user_id=4").status,
+        303
+    );
+    db.apply("UPDATE users SET active = true WHERE id = 4;");
     assert_eq!(
         post(3, "ordinary-token", "operation=deactivate_user&user_id=3").status,
         303
@@ -648,6 +684,21 @@ fn prove_global_account_mutations(db: &TestDatabase) {
         303
     );
     db.query("INSERT INTO auth_sessions (user_id, token_hash, expires_at) VALUES (3, :hash, '2099-01-01 00:00:00')", vec![("hash".into(), QueryValue::String(session_token_hash("ordinary-token")))]);
+    // Global account deactivation must preserve the target's tenant-admin
+    // duties, and must allow deactivation when another tenant admin remains.
+    db.apply("DELETE FROM user_roles WHERE user_id = 1 AND tenant_id = 11 AND role = 'admin';");
+    let before_audit = db.count("auth_audit_log");
+    assert_eq!(
+        post(2, "global-token", "operation=deactivate_user&user_id=4").status,
+        409
+    );
+    assert_eq!(db.count("auth_audit_log"), before_audit);
+    db.apply("INSERT INTO user_roles (user_id, tenant_id, role) VALUES (1, 11, 'admin');");
+    assert_eq!(
+        post(2, "global-token", "operation=deactivate_user&user_id=4").status,
+        303
+    );
+    db.apply("UPDATE users SET active = true WHERE id = 4;");
     db.apply("DELETE FROM user_roles WHERE role = 'account_admin'; DELETE FROM role_permissions WHERE role = 'account_admin'; DELETE FROM tenant_memberships WHERE user_id = 3 AND tenant_id = 22; DELETE FROM users WHERE email = 'new@example.test';");
 }
 

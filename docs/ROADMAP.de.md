@@ -152,7 +152,9 @@ Zuordnungen getrennt, auf MariaDB/PostgreSQL geprüft und pro Zieltabelle bis
 zum Commit serialisiert. Livefälle decken acht parallele Prozesse, gemeinsame
 Ziele verschiedener Projektzuordnungen und Audit-Rollback ab. Fehler/Panic/
 Budgetablauf lösen Rollback und Sperrfreigabe aus; siehe [CLI-Konfiguration](auth-role-cli.de.md).
-Vollständiger Letzter-Admin-Schutz und Produktionsdaten-Upgrades bleiben offen.
+CLI-Rollen- und Rollenrechte-Entzüge schützen jetzt den letzten globalen
+Administrator und jeden zuvor vorhandenen Mandantenadmin; ein gültiger Ersatz
+erlaubt den Entzug. Produktionsdaten-Upgrades und Lastmessung bleiben offen.
 
 **1.9.7 globale Rollen-Webaktionen:** Grant/Revoke von Rollen und Rollenrechten
 prüfen Sitzung und globales Adminrecht in der Schreibtransaktion erneut, erhalten
@@ -161,30 +163,35 @@ auf MariaDB/PostgreSQL prüfen Entzug, veraltetes Modell und Audit-Rollback.
 Rollen-/Rechteentzüge schützen jetzt den letzten aktiven globalen Admin anhand
 des Endzustands. Globale Konto-, Sitzungs- und Mitgliedschafts-Grants werden
 jetzt in der Schreibtransaktion erneut autorisiert; Kontodeaktivierung schützt
-den letzten globalen Admin. Mandantenadmin-Schutz bei Kontodeaktivierung und
-CLI-Operatorentzüge bleiben offen.
+den letzten globalen Admin. Globale Rollenentzüge und Kontodeaktivierung
+prüfen auch den Mandantenadmin-Endzustand. Die Betreiber-CLI verwendet für
+Rollenentzüge dieselben Endzustandsprüfungen.
 
 **1.9.7 Mandantenadmin-Endzustand:** Rollen-, Rollenrechte- und
 Mitgliedschaftsentzug prüfen nach der Änderung aktive Konten/Mitgliedschaften
 und direkte wie rollenbasierte Adminrechte in derselben Transaktion.
-MariaDB-/PostgreSQL-Fälle decken Ersatzrecht, zweite Rolle und inaktives Backup
-ab. Mandantenadmin-Schutz bei globaler Kontodeaktivierung bleibt offen.
+MariaDB-/PostgreSQL-Fälle decken Ersatzrecht, zweite Rolle, inaktives Backup,
+globalen Rollenentzug, Kontodeaktivierung und Betreiber-CLI-Entzüge ab.
 
 **1.9.7 Mandantenadmin-Transaktionen:** Sitzung, Rechte und Mandantenzugang
 werden im Schreibpfad erneut unter Sperren geprüft; Rollenvergabe prüft auch
 Zielmitgliedschaft und Rolle. MariaDB-/PostgreSQL-Livefälle belegen Ablehnung
 nach Entzug, gemeinsamen Audit-Rollback und echte Lock-Waits. Das native
 [Beispiel und die Konfiguration](tenant-administration.de.md) sind dokumentiert.
-Vollständiger Letzter-Admin-Schutz und Produktions-Upgrade bleiben offen.
+Produktions-Upgrade, Lastmessung bei großen Konto-/Mandantenbeständen und breite
+HTTP-/Browser-Abnahme bleiben offen.
 
 **1.9.7 Rechteabfrage:** Der gemeinsame Query-Builder ist mit einer isolierten
 MariaDB für globale/lokale Rechte, gleichnamige Rollen zweier Mandanten und
-Rechteentzug geprüft und in die CI aufgenommen. Die Integration der erneuten
-Autorisierung in alle kritischen Admintransaktionen bleibt offen.
+Rechteentzug geprüft und in die CI aufgenommen. Die kritischen Web- und
+Betreiber-Schreibpfade prüfen Autorisierung und Admin-Endzustand transaktional.
 
 **1.9.7 Arbeitsstand:** Die Schema-Prüfung für Rechtetabellen (`E-AUTH-043`)
 ist implementiert und durch positive sowie negative CLI-Tests abgesichert.
-Produktions-Upgrade und transaktionale Autorisierung der übrigen globalen Adminmutationen bleiben offen. Zusätzlich
+Globale Konto-, Sitzungs-, Mitgliedschafts- und Rollenänderungen sowie der
+letzte globale/Mandantenadmin sind im Web- und Betreiberpfad transaktional
+geschützt. Produktions-Upgrade, Sperr-Lastmessung und breite HTTP-/Browser-
+Abnahme bleiben offen. Zusätzlich
 ist ein [gemeinsames E-Mail-Modul](release-plans/1.9.7-email.de.md) für SMTP,
 Relay-Adapter (u. a. Mailjet/Mailchimp Transactional), mandantengebundene
 Versandkonten, Vorlagen, Anhänge und Versandstatus eingeplant. Es baut auf der

@@ -78,13 +78,18 @@ Real CLI processes are tested on disposable MariaDB/PostgreSQL: a mixed model
 with a non-NULL tenant default, stale source against an upgraded database,
 same-named local grants, grant/revoke, eight
 parallel grants, shared targets across different project mappings, unknown
-users, audit rollback, tenant-only models and legacy global tables. A separate
-regression checks rollback/lock release after errors, panic, ignored SQL errors
-and deadline expiry with a one-connection pool. Tests require database name
+users, audit rollback, tenant-only models and legacy global tables. Operator
+CLI revocation tests deny removal of the final global or tenant administrator
+and allow revocation when a valid replacement remains on MariaDB and
+PostgreSQL. A separate regression checks rollback/lock release after errors,
+panic, ignored SQL errors and deadline expiry with a one-connection pool. Tests require database name
 `zelyra_auth_cli197_test`.
 
-Locks coordinate these CLI paths; arbitrary SQL writers outside the protocol
-are not automatically protected. Existing duplicate global NULL assignments
-are never silently repaired. Production upgrades, other global web-administration
-mutations and complete last-administrator protection remain open parts of the
-authorization package.
+Global role and role-permission revocations through the operator CLI use the
+same locked poststate checks as web administration. The transaction rolls back
+both mutation and audit if it would remove the last global administrator or
+leave a previously administered tenant without an active administrator.
+Arbitrary SQL writers outside this protocol are not serialized. Existing
+duplicate global NULL assignments are never silently repaired. Production-data
+upgrades, load measurement with large account/tenant sets, and broad
+HTTP/browser acceptance remain open before release.

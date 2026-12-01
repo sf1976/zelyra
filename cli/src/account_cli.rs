@@ -8,14 +8,12 @@ fn auth_usage() {
 
 #[derive(Clone)]
 struct AuthRoleTables {
-    users: String,
+    auth: AuthRoute,
     database_url: String,
     assignments: String,
     assignments_tenant: Option<bool>,
     permissions: String,
     permissions_tenant: Option<bool>,
-    audit: Option<String>,
-    audit_chain: bool,
 }
 
 fn auth_role_tables(path: &str) -> Result<AuthRoleTables, ExitCode> {
@@ -42,6 +40,44 @@ fn auth_role_tables(path: &str) -> Result<AuthRoleTables, ExitCode> {
         }
         ExitCode::from(1)
     })?;
+    let csrf = CsrfProtection::generate().map_err(|error| {
+        eprintln!("error[E-WEB-003]: cannot create an internal auth context: {error}");
+        ExitCode::from(1)
+    })?;
+    let auth_route = AuthRoute {
+        table: auth.table.clone(),
+        login_enabled_column: auth.login_enabled_column.clone(),
+        membership_table: auth.membership_table.clone(),
+        delegated_access_table: auth.delegated_access_table.clone(),
+        tenant_owner_table: auth.tenant_owner_table.clone(),
+        tenant_owner_column: auth.tenant_owner_column.clone(),
+        session_table: auth.session_table.clone(),
+        permissions_table: auth.permissions_table.clone(),
+        roles_table: auth.roles_table.clone(),
+        role_permissions_table: auth.role_permissions_table.clone(),
+        audit_table: auth.audit_table.clone(),
+        audit_chain: auth.audit_chain,
+        admin_path: auth.admin_path.clone(),
+        admin_permission: auth.admin_permission.clone(),
+        admin_role: auth.admin_role.clone(),
+        login_rate_limit: auth.login_rate_limit.unwrap_or(zelyra_ast::ApiRateLimit {
+            requests: 5,
+            window_seconds: 15 * 60,
+        }),
+        login_block_seconds: auth.login_block_seconds.unwrap_or(60),
+        reset_tokens_table: auth.reset_tokens_table.clone(),
+        reset_rate_limits_table: auth.reset_rate_limits_table.clone(),
+        reset_rate_limit: auth
+            .reset_rate_limit
+            .unwrap_or(zelyra_web::DEFAULT_RESET_RATE_LIMIT),
+        reset_block_seconds: auth
+            .reset_block_seconds
+            .unwrap_or(zelyra_web::DEFAULT_RESET_BLOCK_SECONDS),
+        mfa_table: auth.mfa_table.clone(),
+        mfa_recovery_table: auth.mfa_recovery_table.clone(),
+        schema: schema.clone(),
+        csrf,
+    };
     let tenant_nullable = |name: &str| {
         schema
             .tables
@@ -56,14 +92,12 @@ fn auth_role_tables(path: &str) -> Result<AuthRoleTables, ExitCode> {
             .map(|column| column.nullable)
     };
     Ok(AuthRoleTables {
-        users: auth.table.clone(),
+        auth: auth_route,
         database_url: auth_role_database_url(path, &program)?,
         assignments_tenant: tenant_nullable(&assignments),
         permissions_tenant: tenant_nullable(&permissions),
         assignments,
         permissions,
-        audit: auth.audit_table.clone(),
-        audit_chain: auth.audit_chain,
     })
 }
 
@@ -114,110 +148,13 @@ fn auth_role_database_url(path: &str, program: &zelyra_ast::Program) -> Result<S
 
 fn execute_auth_role_mutation(
     tables: &AuthRoleTables,
-    query: Query,
-    event: &str,
-    target_user_id: Option<i64>,
-    details: String,
+    mutation: zelyra_web::OperatorGlobalRoleMutation<'_>,
 ) -> Result<(), zelyra_database::DatabaseError> {
-    let database_url = &tables.database_url;
-    let postgres = zelyra_database::is_postgres_url(database_url);
-    let mut queries = vec![query];
-    if let Some(audit_table) = tables.audit.as_deref() {
-        queries.extend(
-            zelyra_web::audit_insert_queries_for(
-                audit_table,
-                tables.audit_chain,
-                None,
-                event,
-                target_user_id,
-                &details,
-                postgres,
-            )
-            .map_err(|message| zelyra_database::DatabaseError { message })?,
-        );
-    }
-    let target_table = if event.starts_with("role_permission.") {
-        &tables.permissions
-    } else {
-        &tables.assignments
-    };
-    let scope = zelyra_web::global_auth_lock_scope(target_table);
-    zelyra_database::with_advisory_decision_transaction(database_url, &scope, |transaction| {
-        let expected = if event.starts_with("role_permission.") {
-            tables.permissions_tenant
-        } else {
-            tables.assignments_tenant
-        };
-        verify_global_role_storage(transaction, target_table, expected, postgres)?;
-        if event == "role.grant" {
-            let user = transaction.execute(&Query {
-                sql: format!(
-                    "SELECT id FROM {} WHERE id = :user_id FOR UPDATE",
-                    quote_ident(&tables.users, postgres)
-                ),
-                params: vec![(
-                    "user_id".into(),
-                    QueryValue::Int(target_user_id.unwrap_or(0)),
-                )],
-            })?;
-            if user.rows.is_empty() {
-                return Err(zelyra_database::DatabaseError {
-                    message: "role grant requires an existing user".into(),
-                });
-            }
-        }
-        for query in &queries {
-            transaction.execute(query)?;
-        }
-        Ok(())
-    })
-}
-
-fn verify_global_role_storage(
-    transaction: &mut zelyra_database::DecisionTransaction<'_>,
-    table: &str,
-    expected: Option<bool>,
-    postgres: bool,
-) -> Result<(), DatabaseError> {
-    // Opening the physical relation under the transaction also blocks concurrent
-    // DDL from changing its tenant meaning between catalog validation and write.
-    transaction.execute(&Query {
-        sql: format!("SELECT 1 FROM {} WHERE 1 = 0", quote_ident(table, postgres)),
-        params: vec![],
-    })?;
-    let query = if postgres {
-        Query {
-            sql: "SELECT CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END FROM pg_attribute AS a WHERE a.attrelid = to_regclass(:relation) AND lower(a.attname) = 'tenant_id' AND a.attnum > 0 AND NOT a.attisdropped".into(),
-            params: vec![("relation".into(), QueryValue::String(quote_ident(table, true)))],
-        }
-    } else {
-        Query {
-            sql: "SELECT IS_NULLABLE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table_name AND COLUMN_NAME = 'tenant_id'".into(),
-            params: vec![("table_name".into(), QueryValue::String(table.to_owned()))],
-        }
-    };
-    let result = transaction.execute(&query)?;
-    let actual = match result.rows.as_slice() {
-        [] => None,
-        [row] => match row.first().map(String::as_str) {
-            Some("YES") => Some(true),
-            Some("NO") => Some(false),
-            _ => {
-                return Err(DatabaseError {
-                    message: "cannot verify authentication table tenant scope".into(),
-                })
-            }
-        },
-        _ => {
-            return Err(DatabaseError {
-                message: "authentication table tenant scope is ambiguous".into(),
-            })
-        }
-    };
-    if actual != expected {
-        return Err(DatabaseError { message: format!("authentication table `{table}` tenant scope differs from the checked source; synchronize the schema/model before changing global grants") });
-    }
-    Ok(())
+    zelyra_web::execute_operator_global_role_admin_mutation(
+        &tables.auth,
+        &tables.database_url,
+        mutation,
+    )
 }
 
 fn global_role_table_scope(table: &str, tenant_nullable: Option<bool>) -> Result<bool, ExitCode> {
@@ -261,47 +198,28 @@ fn auth_role_command(mut args: impl Iterator<Item = String>) -> ExitCode {
         Ok(tables) => tables,
         Err(code) => return code,
     };
-    let postgres = zelyra_database::is_postgres_url(&tables.database_url);
-    let scoped = match global_role_table_scope(&tables.assignments, tables.assignments_tenant) {
-        Ok(scoped) => scoped,
+    match global_role_table_scope(&tables.assignments, tables.assignments_tenant) {
+        Ok(_) => (),
         Err(code) => return code,
-    };
-    let predicate = if scoped { " AND tenant_id IS NULL" } else { "" };
-    let tenant_column = if scoped { ", tenant_id" } else { "" };
-    let tenant_value = if scoped { ", NULL" } else { "" };
-    let (sql, message) = if operation == "grant" {
+    }
+    let (mutation, message) = if operation == "grant" {
         (
-            format!(
-                "INSERT INTO {} (user_id, role{tenant_column}) SELECT :user_id, :role{tenant_value} WHERE NOT EXISTS (SELECT 1 FROM {} WHERE user_id = :user_id AND role = :role{predicate})",
-                quote_ident(&tables.assignments, postgres),
-                quote_ident(&tables.assignments, postgres),
-            ),
+            zelyra_web::OperatorGlobalRoleMutation::GrantRole {
+                user_id,
+                role: &role,
+            },
             "role granted",
         )
     } else {
         (
-            format!(
-                "DELETE FROM {} WHERE user_id = :user_id AND role = :role{predicate}",
-                quote_ident(&tables.assignments, postgres),
-            ),
+            zelyra_web::OperatorGlobalRoleMutation::RevokeRole {
+                user_id,
+                role: &role,
+            },
             "role revoked",
         )
     };
-    let event = format!("role.{operation}");
-    let details = format!("source=cli;role={role}");
-    match execute_auth_role_mutation(
-        &tables,
-        Query {
-            sql,
-            params: vec![
-                ("user_id".into(), QueryValue::Int(user_id)),
-                ("role".into(), QueryValue::String(role.clone())),
-            ],
-        },
-        &event,
-        Some(user_id),
-        details,
-    ) {
+    match execute_auth_role_mutation(&tables, mutation) {
         Ok(_) => {
             println!("{message}: user {user_id} -> {role}");
             ExitCode::SUCCESS
@@ -342,47 +260,28 @@ fn auth_role_permission_command(mut args: impl Iterator<Item = String>) -> ExitC
         Ok(tables) => tables,
         Err(code) => return code,
     };
-    let postgres = zelyra_database::is_postgres_url(&tables.database_url);
-    let scoped = match global_role_table_scope(&tables.permissions, tables.permissions_tenant) {
-        Ok(scoped) => scoped,
+    match global_role_table_scope(&tables.permissions, tables.permissions_tenant) {
+        Ok(_) => (),
         Err(code) => return code,
-    };
-    let predicate = if scoped { " AND tenant_id IS NULL" } else { "" };
-    let tenant_column = if scoped { ", tenant_id" } else { "" };
-    let tenant_value = if scoped { ", NULL" } else { "" };
-    let (sql, message) = if operation == "grant" {
+    }
+    let (mutation, message) = if operation == "grant" {
         (
-            format!(
-                "INSERT INTO {} (role, permission{tenant_column}) SELECT :role, :permission{tenant_value} WHERE NOT EXISTS (SELECT 1 FROM {} WHERE role = :role AND permission = :permission{predicate})",
-                quote_ident(&tables.permissions, postgres),
-                quote_ident(&tables.permissions, postgres),
-            ),
+            zelyra_web::OperatorGlobalRoleMutation::GrantRolePermission {
+                role: &role,
+                permission: &permission,
+            },
             "permission granted",
         )
     } else {
         (
-            format!(
-                "DELETE FROM {} WHERE role = :role AND permission = :permission{predicate}",
-                quote_ident(&tables.permissions, postgres),
-            ),
+            zelyra_web::OperatorGlobalRoleMutation::RevokeRolePermission {
+                role: &role,
+                permission: &permission,
+            },
             "permission revoked",
         )
     };
-    let event = format!("role_permission.{operation}");
-    let details = format!("source=cli;role={role};permission={permission}");
-    match execute_auth_role_mutation(
-        &tables,
-        Query {
-            sql,
-            params: vec![
-                ("role".into(), QueryValue::String(role.clone())),
-                ("permission".into(), QueryValue::String(permission.clone())),
-            ],
-        },
-        &event,
-        None,
-        details,
-    ) {
+    match execute_auth_role_mutation(&tables, mutation) {
         Ok(_) => {
             println!("{message}: {role} -> {permission}");
             ExitCode::SUCCESS

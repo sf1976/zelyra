@@ -43,6 +43,9 @@ use auth_admin_security::{
     execute_tenant_auth_admin_mutation, global_role_table_scope, AdminActor, GlobalAccountMutation,
     GlobalRoleMutation, TenantAdminRemovalGuard, TenantAuthAdminMutation,
 };
+pub use auth_admin_security::{
+    execute_operator_global_role_admin_mutation, OperatorGlobalRoleMutation,
+};
 #[cfg(test)]
 use auth_permissions::delegated_access_permissions_query;
 use auth_permissions::user_permission_queries;
@@ -6858,6 +6861,12 @@ fn dispatch_auth_admin_post(
             return Response::html(
                 409,
                 "<h1>409 Conflict</h1><p>The last active administrator cannot be removed.</p>",
+            );
+        }
+        if auth_admin_security::is_last_tenant_admin_denial(&error) {
+            return Response::html(
+                409,
+                "<h1>409 Conflict</h1><p>The last tenant administrator cannot be removed.</p>",
             );
         }
         if auth_admin_security::is_missing_admin_target(&error) {

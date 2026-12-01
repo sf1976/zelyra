@@ -95,7 +95,8 @@ locks. At least one active, approved account with global
 `auth.admin_permission` must remain when one existed before the change.
 Removing the last global administrator returns HTTP 409 and rolls back audit.
 Direct grants and other roles count as replacements; inactive accounts do not.
-Operator CLI revocation does not yet participate in this poststate check.
+Operator CLI role and role-permission revocations use the same poststate check;
+MariaDB/PostgreSQL cases cover final-admin denial and a valid replacement.
 Global revocation currently locks all active accounts for the poststate check;
 its cost on large user sets needs measurement before release acceptance.
 
@@ -109,9 +110,13 @@ grants use the locked tenant transaction, which verifies the tenant and target
 account. These paths are tested on MariaDB/PostgreSQL. Account creation grants
 no membership or role automatically.
 
-Deactivation can still remove the last **tenant** administrator; that
-cross-path safeguard and operator CLI revocation remain release work. SQL
-writers outside the lock protocol are not serialized.
+Global role revocation and account deactivation check tenant-admin
+poststate too: they lock tenant rows in stable order, check active accounts,
+memberships and grants before and after the change, and roll back if a tenant
+that previously had an administrator would have none. Operator CLI role and
+role-permission revocations use the same check, with MariaDB/PostgreSQL cases
+for final-admin denial and a valid replacement. SQL writers outside the lock
+protocol are not serialized.
 
 ## Check timing and failures
 
@@ -143,6 +148,6 @@ session revocation. MariaDB also covers chained audit. Tests accept only the
 disposable `zelyra_admin197_test` database through `ZELYRA_TEST_DATABASE_URL`.
 They send no email and use no production accounts.
 
-Complete last-administrator behavior, including tenant protection during
-account deactivation, production-data upgrades and full HTTP/browser acceptance remain open before
-release. These bounded results do not constitute full 1.9.7 release acceptance.
+Production-data upgrades, load measurement for large account/tenant sets and
+broad HTTP/browser acceptance remain open before release. These bounded results
+do not constitute full 1.9.7 release acceptance.

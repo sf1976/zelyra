@@ -8,6 +8,17 @@ use zelyra_database::{DatabaseError, DecisionTransaction, Query, QueryValue};
 
 const AUTHORIZATION_DENIED: &str = "ZELYRA_ADMIN_AUTHORIZATION_REVOKED";
 const LAST_GLOBAL_ADMIN_DENIED: &str = "ZELYRA_LAST_GLOBAL_ADMIN";
+const LAST_TENANT_ADMIN_DENIED: &str = "ZELYRA_LAST_TENANT_ADMIN";
+
+struct TenantAdminState {
+    tenant_id: i64,
+    has_admin: bool,
+}
+
+struct TenantAdminSnapshot {
+    membership_table: String,
+    tenants: Vec<TenantAdminState>,
+}
 
 /// Shared database lock scope for a trusted global mutation's physical table.
 /// Other auth mappings must not split the lock for a shared target table.
@@ -118,6 +129,11 @@ pub(super) fn execute_global_account_admin_mutation(
         );
     }
     zelyra_database::with_decision_transaction(database_url, |transaction| {
+        let tenant_admins_before = if mutation.action == "user.deactivate" {
+            lock_tenant_admin_poststates(auth, transaction, postgres)?
+        } else {
+            None
+        };
         authorize_admin_transaction(auth, transaction, mutation.actor, None, postgres)?;
         let admin_before = if mutation.protect_last_admin {
             global_has_active_admin(auth, transaction, postgres)?
@@ -152,6 +168,7 @@ pub(super) fn execute_global_account_admin_mutation(
                 message: LAST_GLOBAL_ADMIN_DENIED.into(),
             });
         }
+        ensure_tenant_admin_poststates(auth, transaction, postgres, tenant_admins_before.as_ref())?;
         Ok(zelyra_database::QueryResult::default())
     })
 }
@@ -182,6 +199,12 @@ pub(super) fn execute_global_role_admin_mutation(
         database_url,
         &global_auth_lock_scope(mutation.table),
         |transaction| {
+            let tenant_admins_before =
+                if matches!(mutation.action, "role.revoke" | "role_permission.revoke") {
+                    lock_tenant_admin_poststates(auth, transaction, postgres)?
+                } else {
+                    None
+                };
             verify_global_role_storage(transaction, mutation.table, expected, postgres)?;
             authorize_admin_transaction(auth, transaction, mutation.actor, None, postgres)?;
             let admin_before =
@@ -215,9 +238,183 @@ pub(super) fn execute_global_role_admin_mutation(
                     message: LAST_GLOBAL_ADMIN_DENIED.into(),
                 });
             }
+            ensure_tenant_admin_poststates(
+                auth,
+                transaction,
+                postgres,
+                tenant_admins_before.as_ref(),
+            )?;
             Ok(zelyra_database::QueryResult::default())
         },
     )
+}
+
+/// A typed global role mutation used by the trusted operator CLI.
+pub enum OperatorGlobalRoleMutation<'a> {
+    GrantRole { user_id: i64, role: &'a str },
+    RevokeRole { user_id: i64, role: &'a str },
+    GrantRolePermission { role: &'a str, permission: &'a str },
+    RevokeRolePermission { role: &'a str, permission: &'a str },
+}
+
+/// Execute a trusted operator CLI role mutation while preserving the same
+/// administrator poststate guarantees as the authenticated web paths.
+pub fn execute_operator_global_role_admin_mutation(
+    auth: &AuthRoute,
+    database_url: &str,
+    mutation: OperatorGlobalRoleMutation<'_>,
+) -> Result<(), DatabaseError> {
+    let (action, target_user_id, role, permission) = match mutation {
+        OperatorGlobalRoleMutation::GrantRole { user_id, role } => {
+            ("role.grant", Some(user_id), role, None)
+        }
+        OperatorGlobalRoleMutation::RevokeRole { user_id, role } => {
+            ("role.revoke", Some(user_id), role, None)
+        }
+        OperatorGlobalRoleMutation::GrantRolePermission { role, permission } => {
+            ("role_permission.grant", None, role, Some(permission))
+        }
+        OperatorGlobalRoleMutation::RevokeRolePermission { role, permission } => {
+            ("role_permission.revoke", None, role, Some(permission))
+        }
+    };
+    if role.is_empty()
+        || permission.is_some_and(str::is_empty)
+        || target_user_id.is_some_and(|user_id| user_id <= 0)
+    {
+        return Err(DatabaseError {
+            message: "operator role mutation has invalid input".into(),
+        });
+    }
+    let postgres = zelyra_database::is_postgres_url(database_url);
+    let (table, scoped) = if permission.is_some() {
+        let table = auth
+            .role_permissions_table
+            .as_deref()
+            .ok_or_else(|| DatabaseError {
+                message: "role-permission table is not configured".into(),
+            })?;
+        (table, global_role_table_scope(auth, table)?)
+    } else {
+        let table = auth.roles_table.as_deref().ok_or_else(|| DatabaseError {
+            message: "role table is not configured".into(),
+        })?;
+        (table, global_role_table_scope(auth, table)?)
+    };
+    let quoted_table = quote_ident(table, postgres);
+    let (tenant_column, tenant_value, tenant_predicate) = if scoped {
+        (", tenant_id", ", NULL", " AND tenant_id IS NULL")
+    } else {
+        ("", "", "")
+    };
+    let mut params = vec![("role".into(), QueryValue::String(role.to_owned()))];
+    let sql = match (action, target_user_id, permission) {
+        ("role.grant", Some(user_id), None) => {
+            params.insert(0, ("user_id".into(), QueryValue::Int(user_id)));
+            format!(
+                "INSERT INTO {quoted_table} (user_id, role{tenant_column}) SELECT :user_id, :role{tenant_value} WHERE NOT EXISTS (SELECT 1 FROM {quoted_table} WHERE user_id = :user_id AND role = :role{tenant_predicate})"
+            )
+        }
+        ("role.revoke", Some(user_id), None) => {
+            params.insert(0, ("user_id".into(), QueryValue::Int(user_id)));
+            format!(
+                "DELETE FROM {quoted_table} WHERE user_id = :user_id AND role = :role{tenant_predicate}"
+            )
+        }
+        ("role_permission.grant", None, Some(permission)) => {
+            params.push((
+                "permission".into(),
+                QueryValue::String(permission.to_owned()),
+            ));
+            format!(
+                "INSERT INTO {quoted_table} (role, permission{tenant_column}) SELECT :role, :permission{tenant_value} WHERE NOT EXISTS (SELECT 1 FROM {quoted_table} WHERE role = :role AND permission = :permission{tenant_predicate})"
+            )
+        }
+        ("role_permission.revoke", None, Some(permission)) => {
+            params.push((
+                "permission".into(),
+                QueryValue::String(permission.to_owned()),
+            ));
+            format!(
+                "DELETE FROM {quoted_table} WHERE role = :role AND permission = :permission{tenant_predicate}"
+            )
+        }
+        _ => {
+            return Err(DatabaseError {
+                message: "operator role mutation has invalid input".into(),
+            });
+        }
+    };
+    let details = match permission {
+        Some(permission) => format!("source=cli;role={role};permission={permission}"),
+        None => format!("source=cli;role={role}"),
+    };
+    let mut queries = vec![Query { sql, params }];
+    if let Some(audit_table) = auth.audit_table.as_deref() {
+        queries.extend(
+            audit_insert_queries_for(
+                audit_table,
+                auth.audit_chain,
+                None,
+                action,
+                target_user_id,
+                &details,
+                postgres,
+            )
+            .map_err(|message| DatabaseError { message })?,
+        );
+    }
+    zelyra_database::with_advisory_decision_transaction(
+        database_url,
+        &global_auth_lock_scope(table),
+        |transaction| {
+            verify_global_role_storage(transaction, table, scoped, postgres)?;
+            let tenant_admins_before = if action.ends_with(".revoke") {
+                lock_tenant_admin_poststates(auth, transaction, postgres)?
+            } else {
+                None
+            };
+            let global_admin_before =
+                if action.ends_with(".revoke") && auth.admin_permission.is_some() {
+                    global_has_active_admin(auth, transaction, postgres)?
+                } else {
+                    false
+                };
+            if action == "role.grant" {
+                let target = target_user_id.ok_or_else(|| DatabaseError {
+                    message: "role grant requires a target user".into(),
+                })?;
+                let user = transaction.execute(&Query {
+                    sql: format!(
+                        "SELECT id FROM {} WHERE id = :target_user_id FOR UPDATE",
+                        quote_ident(&auth.table, postgres)
+                    ),
+                    params: vec![("target_user_id".into(), QueryValue::Int(target))],
+                })?;
+                if user.rows.is_empty() {
+                    return Err(DatabaseError {
+                        message: "role grant requires an existing user".into(),
+                    });
+                }
+            }
+            for query in &queries {
+                transaction.execute(query)?;
+            }
+            if global_admin_before && !global_has_active_admin(auth, transaction, postgres)? {
+                return Err(DatabaseError {
+                    message: LAST_GLOBAL_ADMIN_DENIED.into(),
+                });
+            }
+            ensure_tenant_admin_poststates(
+                auth,
+                transaction,
+                postgres,
+                tenant_admins_before.as_ref(),
+            )?;
+            Ok(zelyra_database::QueryResult::default())
+        },
+    )
+    .map(|_| ())
 }
 
 pub(super) struct AdminActor {
@@ -256,6 +453,10 @@ pub(super) fn is_missing_admin_target(error: &DatabaseError) -> bool {
             | "membership grant requires an existing user"
             | "account mutation requires an existing user"
     )
+}
+
+pub(super) fn is_last_tenant_admin_denial(error: &DatabaseError) -> bool {
+    error.message == LAST_TENANT_ADMIN_DENIED
 }
 
 fn global_has_active_admin(
@@ -306,6 +507,73 @@ fn global_has_active_admin(
         has_admin |= has_permission(auth, transaction, id, None, permission, postgres)?;
     }
     Ok(has_admin)
+}
+
+fn lock_tenant_admin_poststates(
+    auth: &AuthRoute,
+    transaction: &mut DecisionTransaction<'_>,
+    postgres: bool,
+) -> Result<Option<TenantAdminSnapshot>, DatabaseError> {
+    if auth.membership_table.is_none() {
+        return Ok(None);
+    }
+    let (membership, tenant) = auth_admin_membership_tables(auth)
+        .map_err(|message| DatabaseError { message })?
+        .ok_or_else(|| DatabaseError {
+            message: "tenant administration is not configured".into(),
+        })?;
+    let rows = transaction.execute(&Query {
+        sql: format!(
+            "SELECT id FROM {} ORDER BY id FOR UPDATE",
+            quote_ident(&tenant.name, postgres)
+        ),
+        params: vec![],
+    })?;
+    let mut states = Vec::with_capacity(rows.rows.len());
+    for row in rows.rows {
+        let tenant_id = row
+            .first()
+            .and_then(|id| id.parse::<i64>().ok())
+            .ok_or_else(|| DatabaseError {
+                message: "tenant ID is invalid".into(),
+            })?;
+        let has_admin =
+            tenant_has_active_admin(auth, transaction, &membership.name, tenant_id, postgres)?;
+        states.push(TenantAdminState {
+            tenant_id,
+            has_admin,
+        });
+    }
+    Ok(Some(TenantAdminSnapshot {
+        membership_table: membership.name.clone(),
+        tenants: states,
+    }))
+}
+
+fn ensure_tenant_admin_poststates(
+    auth: &AuthRoute,
+    transaction: &mut DecisionTransaction<'_>,
+    postgres: bool,
+    snapshot: Option<&TenantAdminSnapshot>,
+) -> Result<(), DatabaseError> {
+    if let Some(snapshot) = snapshot {
+        for state in &snapshot.tenants {
+            if state.has_admin
+                && !tenant_has_active_admin(
+                    auth,
+                    transaction,
+                    &snapshot.membership_table,
+                    state.tenant_id,
+                    postgres,
+                )?
+            {
+                return Err(DatabaseError {
+                    message: LAST_TENANT_ADMIN_DENIED.into(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The caller locks the affected tenant before entering. Every authorization

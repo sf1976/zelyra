@@ -86,12 +86,17 @@ Mischmodell mit einem Nicht-NULL-Default, veraltetes Quellmodell gegen eine
 aktualisierte Datenbank, lokale Namensgleichheit, Grant/Revoke,
 acht parallele Vergaben, gemeinsam genutztes Ziel bei unterschiedlichen
 Projektzuordnungen, unbekannter Benutzer, Audit-Rollback, reine lokale Modelle
-und globale Alttabellen. Eine separate Regression prüft Rollback/Sperrfreigabe
+und globale Alttabellen. Betreiber-CLI-Entzüge weisen den letzten globalen
+oder Mandantenadministrator zurück und erlauben einen Entzug mit gültigem
+Ersatz; beide Datenbanktypen sind abgedeckt. Eine separate Regression prüft Rollback/Sperrfreigabe
 bei Fehler, Panic, ignoriertem SQL-Fehler und Budgetablauf mit einem Verbindungspool
 von Größe eins. Die Testdatenbank heißt zwingend `zelyra_auth_cli197_test`.
 
-Die Sperre koordiniert diese CLI-Pfade; beliebige SQL-Schreiber außerhalb des
-Protokolls sind nicht automatisch geschützt. Bestehende doppelte globale
-NULL-Zuordnungen werden nicht still bereinigt. Die Produktionsdaten-Upgrade-Prüfung,
-die übrige globale Webadministration und der vollständige Letzter-Admin-Schutz
-bleiben eigene offene Teile des Rechtepakets.
+Globale Rollen- und Rollenrechte-Entzüge der Betreiber-CLI verwenden denselben
+gesperrten Poststate-Schutz wie die Webverwaltung. Mutation und Audit werden
+gemeinsam zurückgerollt, wenn der letzte globale oder zuvor vorhandene
+Mandantenadministrator verloren ginge. Beliebige SQL-Schreiber außerhalb
+dieses Protokolls werden nicht serialisiert. Bestehende doppelte globale
+NULL-Zuordnungen werden nicht still bereinigt. Vor Release bleiben
+Produktionsdaten-Upgrade, Lastmessung bei großen Konto-/Mandantenbeständen und
+breite HTTP-/Browser-Abnahme offen.

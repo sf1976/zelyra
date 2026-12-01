@@ -389,6 +389,37 @@ fn cli_global_role_operations_preserve_tenant_rows_and_serialize_grants() {
             1
         );
 
+        // Trusted operator revocations must retain both global and tenant
+        // administrators using the same transactional poststate rules.
+        db.apply("INSERT INTO tenant_memberships (user_id, tenant_id) VALUES (1, 11); INSERT INTO user_roles (user_id, tenant_id, role) VALUES (1, NULL, 'guard_admin'); INSERT INTO role_permissions (tenant_id, role, permission) VALUES (NULL, 'guard_admin', 'auth.manage'), (NULL, 'guard_admin', 'auth.tenant.manage');");
+        let audit_before = db.count("SELECT COUNT(*) FROM auth_audit_log");
+        let last_global = db.run("role", "revoke", "1", "guard_admin");
+        assert!(!last_global.status.success());
+        assert_eq!(db.count("SELECT COUNT(*) FROM user_roles WHERE user_id = 1 AND tenant_id IS NULL AND role = 'guard_admin'"), 1);
+        assert_eq!(
+            db.count("SELECT COUNT(*) FROM auth_audit_log"),
+            audit_before
+        );
+        db.apply("INSERT INTO tenant_memberships (user_id, tenant_id) VALUES (2, 11); INSERT INTO user_permissions (user_id, tenant_id, permission) VALUES (2, NULL, 'auth.manage'), (2, 11, 'auth.tenant.manage');");
+        db.success("role", "revoke", "1", "guard_admin");
+        db.apply("INSERT INTO user_roles (user_id, tenant_id, role) VALUES (1, NULL, 'guard_admin'); DELETE FROM user_permissions WHERE user_id = 2 AND tenant_id = 11 AND permission = 'auth.tenant.manage';");
+        let last_tenant = db.run(
+            "role-permission",
+            "revoke",
+            "guard_admin",
+            "auth.tenant.manage",
+        );
+        assert!(!last_tenant.status.success());
+        assert_eq!(db.count("SELECT COUNT(*) FROM role_permissions WHERE tenant_id IS NULL AND role = 'guard_admin' AND permission = 'auth.tenant.manage'"), 1);
+        db.apply("INSERT INTO user_permissions (user_id, tenant_id, permission) VALUES (2, 11, 'auth.tenant.manage');");
+        db.success(
+            "role-permission",
+            "revoke",
+            "guard_admin",
+            "auth.tenant.manage",
+        );
+        db.apply("DELETE FROM user_roles WHERE role = 'guard_admin'; DELETE FROM role_permissions WHERE role = 'guard_admin'; DELETE FROM user_permissions WHERE user_id = 2; DELETE FROM tenant_memberships WHERE user_id IN (1, 2) AND tenant_id = 11;");
+
         // Tenant-only models must reject a global operation before connecting.
         let tenant_only = fs::read_to_string(&db.source)
             .unwrap()
