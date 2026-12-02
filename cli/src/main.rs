@@ -48,6 +48,7 @@ use zelyra_web::{
     RouteData, RouteQuery, TableViewFilter, TableViewFilterKind, TableViewRoute, UiLanguage,
     UiLevel, WebApp, PROJECT_THEME_CSS_PATH,
 };
+use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(test)]
 static TEST_ENVIRONMENT_LOCK: Mutex<()> = Mutex::new(());
@@ -500,6 +501,11 @@ ZELYRA_DB_TLS_MODE=disabled
 # ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP=false
 # Optional private CA path; for Compose, mount it read-only into the container.
 # ZELYRA_STORAGE_S3_CA_CERT=/run/secrets/s3-ca.pem
+# For separate operator-owned tenant accounts, copy
+# secrets/storage-accounts.example.toml to storage-accounts.toml, set its mode
+# to 0600, and use backend=tenant_accounts. In Compose, keep the file in ./secrets.
+# ZELYRA_STORAGE_BACKEND=tenant_accounts
+# ZELYRA_STORAGE_ACCOUNTS_FILE=secrets/storage-accounts.toml
 # Optional password recovery mail delivery. Configure these values only when
 # auth declares a reset_tokens table; credentials remain local secrets.
 # ZELYRA_PUBLIC_BASE_URL=https://app.example.test
@@ -1094,6 +1100,11 @@ console = false
         // This directory is the optional, path-bounded static document root.
         // Apache/Nginx may still serve it directly and proxy app routes.
         ("public/.keep", String::new()),
+        ("secrets/.keep", String::new()),
+        (
+            "secrets/storage-accounts.example.toml",
+            "# Copy to storage-accounts.toml and set ZELYRA_STORAGE_BACKEND=tenant_accounts.\n# Keep real credentials in the ignored storage-accounts.toml file.\n\n[[accounts]]\ntenant_id = 7\nbackend = \"s3\"\nendpoint = \"https://s3.eu-central-1.amazonaws.com\"\nregion = \"eu-central-1\"\nbucket = \"company-private-files\"\naccess_key_id = \"replace-with-operator-key\"\nsecret_access_key = \"replace-with-operator-secret\"\nprefix = \"tenant-7\"\nallow_private_endpoint = false\nallow_local_http = false\n# ca_certificate = \"secrets/s3-ca.pem\"\n\n# Local accounts are also supported:\n# [[accounts]]\n# tenant_id = 8\n# backend = \"local\"\n# root = \"storage/tenant-8\"\n".to_owned(),
+        ),
         // Keep the conventional module source directory present so the
         // generated Dockerfile can copy it even for a fresh single-file app.
         ("src/.keep", String::new()),
@@ -1212,6 +1223,7 @@ console = false
       ZELYRA_SMTP_USERNAME: ${ZELYRA_SMTP_USERNAME:-}
       ZELYRA_SMTP_PASSWORD: ${ZELYRA_SMTP_PASSWORD:-}
       ZELYRA_STORAGE_BACKEND: ${ZELYRA_STORAGE_BACKEND:-local}
+      ZELYRA_STORAGE_ACCOUNTS_FILE: ${ZELYRA_STORAGE_ACCOUNTS_FILE:+/run/zelyra-secrets/storage-accounts.toml}
       ZELYRA_STORAGE_S3_ENDPOINT: ${ZELYRA_STORAGE_S3_ENDPOINT:-}
       ZELYRA_STORAGE_S3_REGION: ${ZELYRA_STORAGE_S3_REGION:-}
       ZELYRA_STORAGE_S3_BUCKET: ${ZELYRA_STORAGE_S3_BUCKET:-}
@@ -1227,6 +1239,8 @@ console = false
         condition: service_healthy
     ports:
       - "127.0.0.1:__HOST_PORT__:__WEB_PORT__"
+    volumes:
+      - ./secrets:/run/zelyra-secrets:ro
 
 volumes:
   zelyra_mariadb_data:
@@ -1286,11 +1300,11 @@ CMD ["zelyra", "serve", "main.zyl", "0.0.0.0:__WEB_PORT__"]
             ),
             (
                 ".dockerignore",
-                ".git\ntarget\n.env\n.env.*\n*.sqlite3\n*.db\n*.pem\n*.key\n*.p12\n*.pfx\n".to_owned(),
+                ".git\ntarget\n.env\n.env.*\nsecrets/*.toml\n*.sqlite3\n*.db\n*.pem\n*.key\n*.p12\n*.pfx\n".to_owned(),
             ),
             (
                 ".gitignore",
-                ".env\ntarget/\n.zelyra/schedules.cron\n".to_owned(),
+                ".env\ntarget/\n.zelyra/schedules.cron\nsecrets/*.toml\n!secrets/*.example.toml\n".to_owned(),
             ),
         ]);
     } else {
@@ -1299,7 +1313,7 @@ CMD ["zelyra", "serve", "main.zyl", "0.0.0.0:__WEB_PORT__"]
                 ".env.example",
                 "# Copy settings here when the project needs them.\n# DATABASE_URL=mariadb://<user>:<password>@127.0.0.1:3306/<database>\n".to_owned(),
             ),
-            (".gitignore", ".env\ntarget/\n.zelyra/schedules.cron\n".to_owned()),
+            (".gitignore", ".env\ntarget/\n.zelyra/schedules.cron\nsecrets/*.toml\n!secrets/*.example.toml\n".to_owned()),
         ]);
     }
     for (name, contents) in files {
@@ -10310,7 +10324,10 @@ fn project_upload_storage_config(
     path: &str,
     project_root: &Path,
 ) -> Result<zelyra_web::file_storage::UploadStorageConfig, String> {
-    use zelyra_web::file_storage::{S3StorageBackend, S3StorageConfig, UploadStorageConfig};
+    use zelyra_web::file_storage::{
+        FileStorageBackend, S3StorageBackend, S3StorageConfig, TenantStorageRegistry,
+        UploadStorageConfig,
+    };
 
     let backend =
         project_optional_setting(path, "ZELYRA_STORAGE_BACKEND")?.unwrap_or_else(|| "local".into());
@@ -10326,11 +10343,18 @@ fn project_upload_storage_config(
                 "ZELYRA_STORAGE_S3_ALLOW_PRIVATE_ENDPOINT",
                 "ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP",
                 "ZELYRA_STORAGE_S3_CA_CERT",
+                "ZELYRA_STORAGE_ACCOUNTS_FILE",
             ] {
                 if project_optional_setting(path, key)?.is_some() {
-                    return Err(format!(
-                        "{key} is configured; set ZELYRA_STORAGE_BACKEND=s3 to enable S3 storage"
-                    ));
+                    return Err(if key == "ZELYRA_STORAGE_ACCOUNTS_FILE" {
+                        format!(
+                            "{key} is configured; set ZELYRA_STORAGE_BACKEND=tenant_accounts to enable tenant storage"
+                        )
+                    } else {
+                        format!(
+                            "{key} is configured; set ZELYRA_STORAGE_BACKEND=s3 to enable S3 storage"
+                        )
+                    });
                 }
             }
             Ok(UploadStorageConfig::LocalRoot(
@@ -10338,6 +10362,12 @@ fn project_upload_storage_config(
             ))
         }
         "s3" => {
+            if project_optional_setting(path, "ZELYRA_STORAGE_ACCOUNTS_FILE")?.is_some() {
+                return Err(
+                    "ZELYRA_STORAGE_ACCOUNTS_FILE requires ZELYRA_STORAGE_BACKEND=tenant_accounts"
+                        .into(),
+                );
+            }
             let required = |key: &str| {
                 project_optional_setting(path, key)?
                     .ok_or_else(|| format!("{key} is required when S3 storage is enabled"))
@@ -10372,8 +10402,294 @@ fn project_upload_storage_config(
                 .map_err(|error| format!("invalid S3 storage configuration: {error}"))?;
             Ok(UploadStorageConfig::Backend(Arc::new(backend)))
         }
-        _ => Err("ZELYRA_STORAGE_BACKEND must be `local` or `s3`".into()),
+        "tenant_accounts" => {
+            for key in [
+                "ZELYRA_STORAGE_S3_ENDPOINT",
+                "ZELYRA_STORAGE_S3_REGION",
+                "ZELYRA_STORAGE_S3_BUCKET",
+                "ZELYRA_STORAGE_S3_ACCESS_KEY_ID",
+                "ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY",
+                "ZELYRA_STORAGE_S3_PREFIX",
+                "ZELYRA_STORAGE_S3_ALLOW_PRIVATE_ENDPOINT",
+                "ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP",
+                "ZELYRA_STORAGE_S3_CA_CERT",
+            ] {
+                if project_optional_setting(path, key)?.is_some() {
+                    return Err(format!(
+                        "{key} cannot be combined with ZELYRA_STORAGE_BACKEND=tenant_accounts"
+                    ));
+                }
+            }
+            let accounts_file = project_optional_setting(path, "ZELYRA_STORAGE_ACCOUNTS_FILE")?
+                .ok_or_else(|| {
+                    "ZELYRA_STORAGE_ACCOUNTS_FILE is required when tenant_accounts storage is enabled"
+                        .to_owned()
+                })?;
+            let mut document = read_tenant_storage_accounts(path, &accounts_file)?;
+            if document.accounts.is_empty() || document.accounts.len() > 1_000 {
+                return Err(
+                    "storage accounts file must contain between 1 and 1000 tenant accounts".into(),
+                );
+            }
+            let mut registry = TenantStorageRegistry::default();
+            for mut account in document.accounts.drain(..) {
+                let backend: Arc<dyn FileStorageBackend> = match account.backend {
+                    TenantStorageBackendKind::Local => {
+                        if account.has_s3_settings() || account.root.is_none() {
+                            return Err(format!(
+                                "tenant {} local storage requires only a `root` path",
+                                account.tenant_id
+                            ));
+                        }
+                        let root = account.root.take().expect("validated local root");
+                        let root =
+                            tenant_local_storage_root(root, project_root, account.tenant_id)?;
+                        let local =
+                            zelyra_web::file_storage::FileStorage::new(root).map_err(|error| {
+                                format!(
+                                    "tenant {} local storage is invalid: {error}",
+                                    account.tenant_id
+                                )
+                            })?;
+                        Arc::new(local)
+                    }
+                    TenantStorageBackendKind::S3 => {
+                        if account.root.is_some() {
+                            return Err(format!(
+                                "tenant {} S3 storage must not set `root`",
+                                account.tenant_id
+                            ));
+                        }
+                        if account.endpoint.is_none()
+                            || account.region.is_none()
+                            || account.bucket.is_none()
+                            || account.access_key_id.is_none()
+                            || account.secret_access_key.is_none()
+                        {
+                            return Err(format!(
+                                "tenant {} S3 account requires endpoint, region, bucket, access_key_id, and secret_access_key",
+                                account.tenant_id
+                            ));
+                        }
+                        let mut access_key_id =
+                            Zeroizing::new(account.required_secret("access_key_id")?);
+                        let mut secret_access_key =
+                            Zeroizing::new(account.required_secret("secret_access_key")?);
+                        let mut config = S3StorageConfig::new(
+                            account.required("endpoint")?,
+                            account.required("region")?,
+                            account.required("bucket")?,
+                            std::mem::take(&mut *access_key_id),
+                            std::mem::take(&mut *secret_access_key),
+                        );
+                        if let Some(prefix) = account.prefix.take() {
+                            config = config.with_prefix(prefix);
+                        }
+                        if account.allow_private_endpoint.unwrap_or(false) {
+                            config = config.with_private_endpoint_access(true);
+                        }
+                        if account.allow_local_http.unwrap_or(false) {
+                            config = config.with_local_http(true);
+                        }
+                        if let Some(certificate_path) = account.ca_certificate.take() {
+                            let pem = project_storage_ca_certificate(
+                                path,
+                                certificate_path.to_string_lossy().as_ref(),
+                            )?;
+                            config = config.with_root_certificate_pem(pem);
+                        }
+                        let s3 = S3StorageBackend::new(config).map_err(|error| {
+                            format!(
+                                "tenant {} S3 storage is invalid: {error}",
+                                account.tenant_id
+                            )
+                        })?;
+                        Arc::new(s3)
+                    }
+                };
+                registry
+                    .register(account.tenant_id, backend)
+                    .map_err(|error| {
+                        format!(
+                            "invalid storage account for tenant {}: {error}",
+                            account.tenant_id
+                        )
+                    })?;
+            }
+            Ok(UploadStorageConfig::TenantAccounts(Arc::new(registry)))
+        }
+        _ => Err("ZELYRA_STORAGE_BACKEND must be `local`, `s3`, or `tenant_accounts`".into()),
     }
+}
+
+const MAX_TENANT_STORAGE_CONFIG_BYTES: u64 = 64 * 1024;
+
+fn tenant_local_storage_root(
+    configured_root: PathBuf,
+    project_root: &Path,
+    tenant_id: i64,
+) -> Result<PathBuf, String> {
+    let candidate = if configured_root.is_absolute() {
+        configured_root
+    } else {
+        project_root.join(configured_root)
+    };
+    let root_existed = fs::symlink_metadata(&candidate).is_ok();
+    fs::create_dir_all(&candidate)
+        .map_err(|_| format!("tenant {tenant_id} local storage directory cannot be created"))?;
+    let canonical_root = fs::canonicalize(&candidate)
+        .map_err(|_| format!("tenant {tenant_id} local storage directory is invalid"))?;
+    let canonical_project = fs::canonicalize(project_root)
+        .map_err(|_| "project directory cannot be resolved for local storage".to_owned())?;
+    let is_filesystem_root = canonical_root.parent().is_none();
+    if is_filesystem_root
+        || canonical_root == canonical_project
+        || canonical_project.starts_with(&canonical_root)
+    {
+        return Err(format!(
+            "tenant {tenant_id} local storage must use a dedicated directory, not the project directory or a parent"
+        ));
+    }
+    #[cfg(unix)]
+    if root_existed {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = fs::symlink_metadata(&canonical_root)
+            .map_err(|_| format!("tenant {tenant_id} local storage directory is invalid"))?;
+        if !metadata.file_type().is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+            return Err(format!(
+                "tenant {tenant_id} existing local storage directory must already be private (mode 0700 or stricter)"
+            ));
+        }
+    }
+    Ok(canonical_root)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TenantStorageAccountsDocument {
+    accounts: Vec<TenantStorageAccountConfig>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TenantStorageAccountConfig {
+    tenant_id: i64,
+    backend: TenantStorageBackendKind,
+    root: Option<PathBuf>,
+    endpoint: Option<String>,
+    region: Option<String>,
+    bucket: Option<String>,
+    access_key_id: Option<String>,
+    secret_access_key: Option<String>,
+    prefix: Option<String>,
+    allow_private_endpoint: Option<bool>,
+    allow_local_http: Option<bool>,
+    ca_certificate: Option<PathBuf>,
+}
+
+impl Drop for TenantStorageAccountConfig {
+    fn drop(&mut self) {
+        self.access_key_id.zeroize();
+        self.secret_access_key.zeroize();
+    }
+}
+
+impl TenantStorageAccountConfig {
+    fn has_s3_settings(&self) -> bool {
+        self.endpoint.is_some()
+            || self.region.is_some()
+            || self.bucket.is_some()
+            || self.access_key_id.is_some()
+            || self.secret_access_key.is_some()
+            || self.prefix.is_some()
+            || self.allow_private_endpoint.is_some()
+            || self.allow_local_http.is_some()
+            || self.ca_certificate.is_some()
+    }
+
+    fn required(&mut self, field: &str) -> Result<String, String> {
+        match field {
+            "endpoint" => self.endpoint.take(),
+            "region" => self.region.take(),
+            "bucket" => self.bucket.take(),
+            _ => None,
+        }
+        .ok_or_else(|| format!("tenant {} S3 account requires `{field}`", self.tenant_id))
+    }
+
+    fn required_secret(&mut self, field: &str) -> Result<String, String> {
+        match field {
+            "access_key_id" => self.access_key_id.take(),
+            "secret_access_key" => self.secret_access_key.take(),
+            _ => None,
+        }
+        .ok_or_else(|| format!("tenant {} S3 account requires `{field}`", self.tenant_id))
+    }
+}
+
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TenantStorageBackendKind {
+    Local,
+    S3,
+}
+
+fn read_tenant_storage_accounts(
+    entry_path: &str,
+    configured_path: &str,
+) -> Result<TenantStorageAccountsDocument, String> {
+    let configured_path = PathBuf::from(configured_path);
+    let project_directory = Path::new(entry_path)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let path = if configured_path.is_absolute() {
+        configured_path
+    } else {
+        project_directory.join(configured_path)
+    };
+    let metadata = fs::symlink_metadata(&path)
+        .map_err(|_| "cannot inspect tenant storage accounts file".to_owned())?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_TENANT_STORAGE_CONFIG_BYTES {
+        return Err(
+            "tenant storage accounts file must be a regular file no larger than 64 KiB".into(),
+        );
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|_| "cannot open tenant storage accounts file".to_owned())?;
+    let opened_metadata = file
+        .metadata()
+        .map_err(|_| "cannot inspect tenant storage accounts file".to_owned())?;
+    if !opened_metadata.is_file() || opened_metadata.len() > MAX_TENANT_STORAGE_CONFIG_BYTES {
+        return Err(
+            "tenant storage accounts file must be a regular file no larger than 64 KiB".into(),
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if opened_metadata.permissions().mode() & 0o077 != 0 {
+            return Err("tenant storage accounts file permissions must be 0600 or stricter".into());
+        }
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(opened_metadata.len() as usize));
+    file.take(MAX_TENANT_STORAGE_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read tenant storage accounts file".to_owned())?;
+    if bytes.len() as u64 > MAX_TENANT_STORAGE_CONFIG_BYTES {
+        return Err("tenant storage accounts file exceeds 64 KiB".into());
+    }
+    let source = std::str::from_utf8(&bytes)
+        .map_err(|_| "tenant storage accounts file must be UTF-8 TOML".to_owned())?;
+    toml::from_str(source).map_err(|_| "tenant storage accounts file is invalid TOML".to_owned())
 }
 
 fn project_bool_setting(path: &str, key: &str, default: bool) -> Result<bool, String> {

@@ -267,8 +267,11 @@ duplicates. Configuration and a complete example are in
 `zelyra serve` uses private local storage under `storage/zelyra` by default.
 Optionally, configure one S3-compatible storage account shared by all tenants.
 The server separates objects with fixed tenant and FileRef namespaces.
-Application requests cannot select an account, endpoint or bucket. Separate
-accounts per tenant are not yet available through project CLI configuration.
+Application requests cannot select an account, endpoint or bucket. Operators
+can instead configure separate local or S3 accounts per tenant. Selection uses
+only the server-authenticated tenant ID; an unmapped tenant has no fallback to
+a global account. The config file does not grant management permissions and is
+not yet connected to a role/audit interface.
 
 ```dotenv
 ZELYRA_STORAGE_BACKEND=s3
@@ -286,7 +289,8 @@ ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP=false
 
 | Variable | Default and allowed values | Classification and effect |
 |---|---|---|
-| `ZELYRA_STORAGE_BACKEND` | `local` (default) or `s3` | Operator setting for `zelyra serve` and the managed service. Unknown values fail startup. |
+| `ZELYRA_STORAGE_BACKEND` | `local` (default), `s3`, or `tenant_accounts` | Operator setting for `zelyra serve` and the managed service. Unknown values fail startup. `tenant_accounts` requires the file below. |
+| `ZELYRA_STORAGE_ACCOUNTS_FILE` | Required for `tenant_accounts`; TOML file path | Operator file, at most 64 KiB, regular file without symlinks. Unix permissions must be `0600` or stricter. Relative paths start at the project directory. TOML errors never print file contents. |
 | `ZELYRA_STORAGE_S3_ENDPOINT` | Required for `s3`; HTTPS URL | No path, URL credentials, query or fragment. Private IP addresses require the explicit opt-in below. |
 | `ZELYRA_STORAGE_S3_REGION` | Required for `s3`; ASCII letters, digits and `-` | Not a secret. Region expected by the S3 service. |
 | `ZELYRA_STORAGE_S3_BUCKET` | Required for `s3`; 3–63 lowercase letters, digits, `.` and `-` | Not a secret. Cannot start/end with `.` or `-` or contain `..`. |
@@ -297,8 +301,59 @@ ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP=false
 | `ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP` | Boolean `true`/`false`; defaults to `false` | Plain HTTP only for test endpoints whose DNS answers are all loopback addresses. |
 | `ZELYRA_STORAGE_S3_CA_CERT` | Optional PEM file path; at most 64 KiB | Trust material, not a secret. Relative paths start at the project directory. For Compose, mount it read-only into the container. TLS certificate and hostname checks remain enabled. |
 
+The file supports at most 1,000 unique tenant accounts. Unknown keys, duplicate
+tenant IDs, and missing required values fail startup. Relative `root` and
+`ca_certificate` paths are relative to the project directory. An S3 account
+uses the same endpoint, bucket, TLS and DNS rules as shared S3 configuration.
+Parse errors do not include TOML values. The read buffer and parsed keys are
+zeroized after use; the active S3 backend retains the credentials needed for
+requests.
+
+| TOML key | Allowed values and meaning |
+| --- | --- |
+| `accounts` | Required list with 1 to 1,000 entries. |
+| `tenant_id` | Non-negative integer, unique within the file; maps to the authenticated tenant. |
+| `backend` | `local` or `s3`; unknown values fail startup. |
+| `root` | Required for `local`; a dedicated project-relative or absolute directory. The project root and its parents are rejected. Existing directories must already be `0700` or stricter. Forbidden for `s3`. |
+| `endpoint`, `region`, `bucket` | Required for `s3`; same validation and DNS rules as the shared S3 backend. |
+| `access_key_id`, `secret_access_key` | Required for `s3`; operator secrets. |
+| `prefix` | Optional S3 object prefix; defaults to `zelyra`. |
+| `allow_private_endpoint`, `allow_local_http` | Optional booleans; both default to `false`. HTTP remains limited to loopback test endpoints. |
+| `ca_certificate` | Optional PEM file path, project-relative or absolute, up to 64 KiB. |
+
+```toml
+[[accounts]]
+tenant_id = 7
+backend = "s3"
+endpoint = "https://s3.eu-central-1.amazonaws.com"
+region = "eu-central-1"
+bucket = "company-private-files"
+access_key_id = "replace-with-operator-key"
+secret_access_key = "replace-with-operator-secret"
+prefix = "tenant-7"
+allow_private_endpoint = false
+allow_local_http = false
+
+[[accounts]]
+tenant_id = 8
+backend = "local"
+root = "storage/tenant-8"
+```
+
+```dotenv
+ZELYRA_STORAGE_BACKEND=tenant_accounts
+ZELYRA_STORAGE_ACCOUNTS_FILE=secrets/storage-accounts.toml
+```
+
+For Compose, place the file in the ignored `./secrets` directory. The generated
+service mounts this directory read-only at `/run/zelyra-secrets` and maps the
+host `ZELYRA_STORAGE_ACCOUNTS_FILE` setting to a fixed in-container path. The
+TOML is never copied into the image or changed by application requests.
+`secrets/*.toml` is excluded from Git and the Docker build context by default;
+the `.example.toml` template contains placeholders only.
+
 The process environment overrides project `.env`. Generated Compose passes
-the variables to the server; `.env` and PEM/key files are excluded from the
+the variables to the server; `.env`, storage account files and PEM/key files are excluded from the
 build context. DNS is checked at setup and pinned. Proxy environment variables
 are not used. S3 downloads are currently capped at 100 MiB, hash-verified and
 buffered in memory. For versioned buckets, Zelyra pins each manifest and file

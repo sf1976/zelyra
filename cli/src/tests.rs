@@ -477,6 +477,7 @@ fn project_storage_configuration_selects_local_or_server_owned_s3() {
         "ZELYRA_STORAGE_S3_ALLOW_PRIVATE_ENDPOINT",
         "ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP",
         "ZELYRA_STORAGE_S3_CA_CERT",
+        "ZELYRA_STORAGE_ACCOUNTS_FILE",
     ];
     let previous = keys
         .iter()
@@ -543,6 +544,114 @@ fn project_storage_configuration_selects_local_or_server_owned_s3() {
     let invalid_flag =
         project_upload_storage_config(entry.to_str().unwrap(), &directory).unwrap_err();
     assert!(invalid_flag.contains("ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP must be `true` or `false`"));
+
+    let accounts_file = directory.join("storage-accounts.toml");
+    let accounts_source = concat!(
+        "[[accounts]]\n",
+        "tenant_id = 7\n",
+        "backend = \"local\"\n",
+        "root = \"storage/tenant-7\"\n\n",
+        "[[accounts]]\n",
+        "tenant_id = 8\n",
+        "backend = \"s3\"\n",
+        "endpoint = \"http://127.0.0.1:19090\"\n",
+        "region = \"us-east-1\"\n",
+        "bucket = \"tenant-eight-files\"\n",
+        "access_key_id = \"tenant-eight-access\"\n",
+        "secret_access_key = \"tenant-eight-secret\"\n",
+        "prefix = \"tenant-eight\"\n",
+        "allow_private_endpoint = true\n",
+        "allow_local_http = true\n",
+    );
+    fs::write(&accounts_file, accounts_source).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&accounts_file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    fs::write(
+        directory.join(".env"),
+        "ZELYRA_STORAGE_BACKEND=tenant_accounts\nZELYRA_STORAGE_ACCOUNTS_FILE=storage-accounts.toml\n",
+    )
+    .unwrap();
+    let tenant_accounts =
+        project_upload_storage_config(entry.to_str().unwrap(), &directory).unwrap();
+    assert!(
+        tenant_accounts.open().is_err(),
+        "tenant accounts have no fallback"
+    );
+    let tenant_seven = tenant_accounts.open_for_tenant(7).unwrap();
+    let tenant_eight = tenant_accounts.open_for_tenant(8).unwrap();
+    assert!(!Arc::ptr_eq(&tenant_seven, &tenant_eight));
+    assert!(tenant_seven.capabilities().streaming_writes);
+    assert!(tenant_eight.capabilities().streaming_writes);
+    assert!(tenant_accounts.open_for_tenant(9).is_err());
+    assert!(!format!("{tenant_accounts:?}").contains("tenant-eight-secret"));
+
+    fs::write(
+        &accounts_file,
+        accounts_source
+            .replace("root = \"storage/tenant-7\"", "root = \".\"")
+            .replace(
+                "[[accounts]]\ntenant_id = 8\nbackend = \"s3\"",
+                "[[accounts]]\ntenant_id = 8\nbackend = \"local\"\nroot = \"storage/tenant-8\"",
+            ),
+    )
+    .unwrap();
+    let unsafe_root =
+        project_upload_storage_config(entry.to_str().unwrap(), &directory).unwrap_err();
+    assert!(unsafe_root.contains("dedicated directory"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shared_root = directory.join("storage/shared");
+        fs::create_dir_all(&shared_root).unwrap();
+        fs::set_permissions(&shared_root, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            &accounts_file,
+            accounts_source.replace("storage/tenant-7", "storage/shared"),
+        )
+        .unwrap();
+        let shared_root_error =
+            project_upload_storage_config(entry.to_str().unwrap(), &directory).unwrap_err();
+        assert!(shared_root_error.contains("must already be private"));
+        assert_eq!(
+            fs::metadata(&shared_root).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&accounts_file, fs::Permissions::from_mode(0o644)).unwrap();
+        let error = project_upload_storage_config(entry.to_str().unwrap(), &directory).unwrap_err();
+        assert!(error.contains("permissions must be 0600"));
+        fs::set_permissions(&accounts_file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fs::write(
+        &accounts_file,
+        accounts_source.replace("tenant_id = 8", "tenant_id = 7"),
+    )
+    .unwrap();
+    let duplicate = project_upload_storage_config(entry.to_str().unwrap(), &directory).unwrap_err();
+    assert!(duplicate.contains("tenant 7"));
+
+    fs::write(&accounts_file, "secret_access_key = \"must-not-leak\"\n[").unwrap();
+    let malformed = project_upload_storage_config(entry.to_str().unwrap(), &directory).unwrap_err();
+    assert!(malformed.contains("invalid TOML"));
+    assert!(!malformed.contains("must-not-leak"));
+
+    fs::write(
+        directory.join(".env"),
+        "ZELYRA_STORAGE_BACKEND=tenant_accounts\n",
+    )
+    .unwrap();
+    let missing_file =
+        project_upload_storage_config(entry.to_str().unwrap(), &directory).unwrap_err();
+    assert!(missing_file.contains("ZELYRA_STORAGE_ACCOUNTS_FILE is required"));
 
     fs::remove_dir_all(directory).unwrap();
     for (key, value) in previous {
@@ -5776,6 +5885,8 @@ fn generated_mariadb_template_uses_selected_web_port() {
     assert!(env_example.contains("ZELYRA_SMTP_SECURITY=local_plaintext"));
     assert!(env_example.contains("never point local tests at real recipients"));
     assert!(env_example.contains("ZELYRA_STORAGE_BACKEND=s3"));
+    assert!(env_example.contains("ZELYRA_STORAGE_BACKEND=tenant_accounts"));
+    assert!(env_example.contains("ZELYRA_STORAGE_ACCOUNTS_FILE=secrets/storage-accounts.toml"));
     assert!(
         env_example.contains("ZELYRA_STORAGE_S3_ENDPOINT=https://s3.eu-central-1.amazonaws.com")
     );
@@ -5792,6 +5903,10 @@ fn generated_mariadb_template_uses_selected_web_port() {
     assert!(compose.contains("ZELYRA_DB_TLS_CA_CERT_FILE: ${ZELYRA_DB_TLS_CA_CERT_FILE:-}"));
     assert!(compose.contains("ZELYRA_SMTP_SECURITY: ${ZELYRA_SMTP_SECURITY:-}"));
     assert!(compose.contains("ZELYRA_STORAGE_BACKEND: ${ZELYRA_STORAGE_BACKEND:-local}"));
+    assert!(compose.contains(
+        "ZELYRA_STORAGE_ACCOUNTS_FILE: ${ZELYRA_STORAGE_ACCOUNTS_FILE:+/run/zelyra-secrets/storage-accounts.toml}"
+    ));
+    assert!(compose.contains("./secrets:/run/zelyra-secrets:ro"));
     assert!(compose
         .contains("ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY: ${ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY:-}"));
     assert!(compose.contains("ZELYRA_STORAGE_S3_CA_CERT: ${ZELYRA_STORAGE_S3_CA_CERT:-}"));
@@ -5807,8 +5922,15 @@ fn generated_mariadb_template_uses_selected_web_port() {
     assert!(dockerfile.contains("0.0.0.0:8080"));
     assert!(dockerignore.contains(".env"));
     assert!(dockerignore.contains(".env.*"));
+    assert!(dockerignore.contains("secrets/*.toml"));
     assert!(gitignore.contains(".env"));
     assert!(gitignore.contains(".zelyra/schedules.cron"));
+    assert!(gitignore.contains("secrets/*.toml"));
+    assert!(gitignore.contains("!secrets/*.example.toml"));
+    let storage_accounts_example =
+        fs::read_to_string(path.join("secrets/storage-accounts.example.toml")).unwrap();
+    assert!(storage_accounts_example.contains("tenant_id = 7"));
+    assert!(storage_accounts_example.contains("backend = \"s3\""));
 
     fs::remove_dir_all(path).unwrap();
 }

@@ -138,10 +138,15 @@ Anwendungen mit jedem Schritt konkret verbessert:
 hat einen backend-neutralen FileRef-Vertrag, ein streamendes lokales Backend,
 serverseitige Mandantenzuordnung und einen S3-Grundadapter für private
 FileRefs. S3-Versionierungsstatus und Object-Lock-Bucketkonfiguration können
-schreibgeschützt abgefragt werden; Objektversionszugriffe und das Setzen sowie
-Durchsetzen von Object Lock bleiben offen.
-`zelyra serve` kann ein serverseitiges gemeinsames S3-Konto über
-Umgebungsvariablen auswählen; getrennte Konten je Mandant bleiben offen.
+schreibgeschützt abgefragt werden; Manifest und Inhalt werden auf gemeldete
+Objektversionen festgelegt. Versionsgebundene Retention und Legal-Hold-Bausteine
+setzen Sperren ohne Governance-Bypass und lesen den bestätigten Zustand zurück.
+FileRef-weite Vorschau, Bestätigung, Rollenprüfung, Audit, Versionshistorie und
+Abnahme der Anbieter-Garantien bleiben offen.
+`zelyra serve` kann ein serverseitiges gemeinsames S3-Konto oder getrennte
+lokale/S3-Konten je Mandant aus einer restriktiv berechtigten TOML-Datei
+auswählen. Rollenprüfung, Audit, Rotation und Deaktivierung dieser Konten
+bleiben offen.
 Weitere S3-Abnahmedienste, SFTP, HTTPS-WebDAV, FTPS, explizites Legacy-FTP und
 optionales `rclone` sind ebenfalls offen. Zur
 Abnahme gehören Transferstatus, Backup/Restore und Datenschutzanforderungen;
