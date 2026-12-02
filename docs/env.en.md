@@ -372,10 +372,12 @@ the `.example.toml` template contains placeholders only.
 The process environment overrides project `.env`. Generated Compose passes
 the variables to the server; `.env`, storage account files and PEM/key files are excluded from the
 build context. DNS is checked at setup and pinned. Proxy environment variables
-are not used. S3 downloads are currently capped at 100 MiB, hash-verified and
-buffered in memory. For versioned buckets, Zelyra pins each manifest and file
-to the version returned by `HEAD`; the role needs `s3:GetObjectVersion` in addition to ordinary
-object read access. Removing a FileRef sends a regular `DeleteObject` without
+are not used. S3 downloads are capped at 100 MiB, streamed to a private
+temporary file, and checked against the hash and metadata before release. The
+HTTP response path still buffers the content; end-to-end streaming to the
+client remains open. For versioned buckets, Zelyra pins each manifest and file
+to the version returned by `HEAD`; the role needs `s3:GetObjectVersion` in
+addition to ordinary object read access. Removing a FileRef sends a regular `DeleteObject` without
 a version ID. In versioned buckets, S3 hides older versions behind a delete
 marker but does not physically erase them. Full version-history erasure is not
 implemented. These settings do not enable bucket versioning or Object Lock.

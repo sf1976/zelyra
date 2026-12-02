@@ -397,10 +397,12 @@ Prozessumgebung hat Vorrang vor Projekt-`.env`. Das generierte Compose reicht
 die Variablen an den Server weiter; `.env`, Speicherkontodateien sowie PEM- und
 Schlüsseldateien sind vom Build-Kontext ausgeschlossen. DNS wird bei der Einrichtung geprüft und
 festgehalten. Proxy-Umgebungsvariablen werden nicht genutzt. Der S3-Download
-ist derzeit auf 100 MiB begrenzt, hashgeprüft und im Speicher gepuffert. Bei
-versionierten Buckets pinnt Zelyra Manifest und Datei auf die per `HEAD`
-ermittelte Version. Die Rolle braucht dazu `s3:GetObjectVersion` zusätzlich zu den
-normalen Objekt-Leserechten. Beim Entfernen eines FileRefs wird ein reguläres
+ist auf 100 MiB begrenzt, wird in eine private temporäre Datei gestreamt und
+vor Freigabe auf Hash und Metadaten geprüft. Der HTTP-Antwortpfad puffert den
+Inhalt noch; Ende-zu-Ende-Streaming bis zum Client ist offen. Bei versionierten
+Buckets pinnt Zelyra Manifest und Datei auf die per `HEAD` ermittelte Version.
+Die Rolle braucht dazu `s3:GetObjectVersion` zusätzlich zu den normalen
+Objekt-Leserechten. Beim Entfernen eines FileRefs wird ein reguläres
 `DeleteObject` ohne Versions-ID gesendet. S3 blendet damit in versionierten
 Buckets ältere Versionen per Delete-Marker aus, löscht sie aber nicht
 physisch. Vollständige Löschung der Versionshistorie ist nicht umgesetzt.
