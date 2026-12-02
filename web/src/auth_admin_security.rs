@@ -468,34 +468,11 @@ fn global_has_active_admin(
         .admin_permission
         .as_deref()
         .ok_or_else(authorization_denied)?;
-    let active = if auth_table_has_column(auth, &auth.table, "active") {
-        " WHERE active = true"
-    } else {
-        ""
-    };
-    let enabled = auth
-        .login_enabled_column
-        .as_deref()
-        .map_or_else(String::new, |column| {
-            format!(
-                "{}{} = true",
-                if active.is_empty() {
-                    " WHERE "
-                } else {
-                    " AND "
-                },
-                quote_ident(column, postgres)
-            )
-        });
-    // The row locks serialize concurrent web revocations even when the
-    // mutations target different permission tables.
-    let candidates = transaction.execute(&Query {
-        sql: format!(
-            "SELECT id FROM {}{active}{enabled} ORDER BY id FOR UPDATE",
-            quote_ident(&auth.table, postgres)
-        ),
-        params: vec![],
-    })?;
+    // Lock only users who currently hold the global permission. Large account
+    // tables with few administrators should not turn a role revoke into a
+    // full-table locking read.
+    let candidates =
+        transaction.execute(&global_admin_candidate_query(auth, permission, postgres))?;
     let mut has_admin = false;
     for row in candidates.rows {
         let id = row
@@ -507,6 +484,76 @@ fn global_has_active_admin(
         has_admin |= has_permission(auth, transaction, id, None, permission, postgres)?;
     }
     Ok(has_admin)
+}
+
+fn global_admin_candidate_query(auth: &AuthRoute, permission: &str, postgres: bool) -> Query {
+    let mut permission_sources = Vec::new();
+    let mut params = Vec::new();
+    if let Some(table) = auth.permissions_table.as_deref() {
+        let tenant_filter = if auth_table_has_column(auth, table, "tenant_id") {
+            " AND direct_grant.tenant_id IS NULL"
+        } else {
+            ""
+        };
+        permission_sources.push(format!(
+            "EXISTS (SELECT 1 FROM {} AS direct_grant WHERE direct_grant.user_id = u.id AND direct_grant.permission = :global_direct_permission{tenant_filter})",
+            quote_ident(table, postgres),
+        ));
+        params.push((
+            "global_direct_permission".into(),
+            QueryValue::String(permission.to_owned()),
+        ));
+    }
+    if let (Some(roles_table), Some(role_permissions_table)) = (
+        auth.roles_table.as_deref(),
+        auth.role_permissions_table.as_deref(),
+    ) {
+        let role_tenant_filter = if auth_table_has_column(auth, roles_table, "tenant_id") {
+            " AND user_role.tenant_id IS NULL"
+        } else {
+            ""
+        };
+        let permission_tenant_filter =
+            if auth_table_has_column(auth, role_permissions_table, "tenant_id") {
+                " AND role_permission.tenant_id IS NULL"
+            } else {
+                ""
+            };
+        permission_sources.push(format!(
+            "EXISTS (SELECT 1 FROM {} AS user_role INNER JOIN {} AS role_permission ON role_permission.role = user_role.role WHERE user_role.user_id = u.id AND role_permission.permission = :global_role_permission{role_tenant_filter}{permission_tenant_filter})",
+            quote_ident(roles_table, postgres),
+            quote_ident(role_permissions_table, postgres),
+        ));
+        params.push((
+            "global_role_permission".into(),
+            QueryValue::String(permission.to_owned()),
+        ));
+    }
+    let active_filter =
+        auth_table_has_column(auth, &auth.table, "active").then_some("u.active = true");
+    let enabled_filter = auth
+        .login_enabled_column
+        .as_deref()
+        .map(|column| format!("u.{} = true", quote_ident(column, postgres)));
+    let account_filters = active_filter
+        .into_iter()
+        .map(str::to_owned)
+        .chain(enabled_filter)
+        .collect::<Vec<_>>();
+    let mut filters = account_filters;
+    filters.push(if permission_sources.is_empty() {
+        "1 = 0".into()
+    } else {
+        format!("({})", permission_sources.join(" OR "))
+    });
+    Query {
+        sql: format!(
+            "SELECT u.id FROM {} AS u WHERE {} ORDER BY u.id FOR UPDATE",
+            quote_ident(&auth.table, postgres),
+            filters.join(" AND "),
+        ),
+        params,
+    }
 }
 
 fn lock_tenant_admin_poststates(
@@ -737,9 +784,8 @@ fn tenant_has_active_admin(
         .map_or(String::new(), |column| {
             format!(" AND u.{} = true", quote_ident(column, postgres))
         });
-    // Lock every eligible membership and account before checking rights.
-    // Concurrent status writes cannot interleave with this transaction; their
-    // own last-admin check remains a separate release requirement.
+    // Lock eligible memberships and accounts before checking rights. Account
+    // status mutations lock and validate these same tenant poststates.
     let candidates = transaction.execute(&Query {
         sql: format!(
             "SELECT m.user_id FROM {} AS m INNER JOIN {} AS u ON u.id = m.user_id WHERE m.tenant_id = :tenant_id{active_member}{active_user}{enabled} ORDER BY m.user_id FOR UPDATE",

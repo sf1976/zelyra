@@ -10,6 +10,50 @@ struct TestDatabase {
     auth: AuthRoute,
 }
 
+#[test]
+fn global_admin_candidate_query_filters_to_global_grants_and_active_accounts() {
+    let source = r#"
+        table users { id: Id primary auto active: Bool required enabled: Bool required }
+        table user_permissions { id: Id primary auto user_id: Id required tenant_id: Id? permission: String(100) required }
+        table user_roles { id: Id primary auto user_id: Id required tenant_id: Id? role: String(100) required }
+        table role_permissions { id: Id primary auto tenant_id: Id? role: String(100) required permission: String(100) required }
+    "#;
+    let program = zelyra_parser::parse(&zelyra_lexer::lex(source).unwrap()).unwrap();
+    let mut auth = crate::account_sessions_test_auth();
+    auth.schema = zelyra_database::build_schema(&program).unwrap();
+    auth.permissions_table = Some("user_permissions".into());
+    auth.roles_table = Some("user_roles".into());
+    auth.role_permissions_table = Some("role_permissions".into());
+    auth.login_enabled_column = Some("enabled".into());
+
+    for (postgres, permissions_table, enabled_filter) in [
+        (false, "`user_permissions`", "u.`enabled` = true"),
+        (true, "\"user_permissions\"", "u.\"enabled\" = true"),
+    ] {
+        let query = global_admin_candidate_query(&auth, "auth.manage", postgres);
+        assert!(query.sql.contains("u.active = true"));
+        assert!(query.sql.contains(enabled_filter));
+        assert!(query.sql.contains("direct_grant.tenant_id IS NULL"));
+        assert!(query.sql.contains("user_role.tenant_id IS NULL"));
+        assert!(query.sql.contains("role_permission.tenant_id IS NULL"));
+        assert!(query.sql.contains("ORDER BY u.id FOR UPDATE"));
+        assert!(query.sql.contains(&format!(
+            "EXISTS (SELECT 1 FROM {permissions_table} AS direct_grant"
+        )));
+        assert_eq!(query.params.len(), 2);
+        assert_eq!(query.params[0].0, "global_direct_permission");
+        assert!(matches!(
+            &query.params[0].1,
+            QueryValue::String(value) if value == "auth.manage"
+        ));
+        assert_eq!(query.params[1].0, "global_role_permission");
+        assert!(matches!(
+            &query.params[1].1,
+            QueryValue::String(value) if value == "auth.manage"
+        ));
+    }
+}
+
 impl TestDatabase {
     fn open() -> Self {
         let url = std::env::var("ZELYRA_TEST_DATABASE_URL")
