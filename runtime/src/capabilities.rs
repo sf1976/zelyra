@@ -1202,6 +1202,10 @@ pub fn builtin_capability_requirements(name: &str) -> &'static [(&'static str, &
             "transactional mail queue write",
         )],
         "calendar_occupied_intervals" => &[("Database(read)", "calendar occupied-interval query")],
+        "calendar_reserve_lock_intervals" => &[
+            ("Database(read)", "calendar occupied-interval query"),
+            ("Database(write)", "calendar reservation lock"),
+        ],
         "mail_deliver" => &[("Email", "email delivery")],
         "run_process" | "run_process_piped" => &[("Process", "process execution")],
         "read_text" | "read_text_result" | "file_exists" | "dir_exists" | "file_size"

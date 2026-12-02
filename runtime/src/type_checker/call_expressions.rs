@@ -2247,7 +2247,8 @@ impl Checker<'_> {
             self.expect_type(&Type::String, &time_zone, args[2].span);
             self.expect_type(&Type::String, &policy, args[3].span);
             Type::Result(Box::new(Type::Timestamp), Box::new(Type::String))
-        } else if name == "calendar_occupied_intervals" {
+        } else if name == "calendar_occupied_intervals" || name == "calendar_reserve_lock_intervals"
+        {
             if !type_args.is_empty() || args.len() != 5 {
                 self.error(
                     span,

@@ -222,8 +222,15 @@ Freifensterberechnung führt die gelieferten Intervalle mit expliziten
 nichtnegativen Puffern zusammen und begrenzt sie. `calendar_weekly_windows_result`
 expandiert übergebene Wochenpläne und Datums-Ausnahmen mit expliziter
 Zeitzone/DST-Strategie zu UTC-Fenstern, lädt oder autorisiert aber keine
-gespeicherten Pläne. Persistente Wochenpläne/Ausnahmen, Kapazität, atomare
-Buchung, Ansichten, öffentliche Tokens,
+gespeicherten Pläne. `calendar_reserve_lock_intervals` sperrt innerhalb einer
+aktiven Transaktion zuerst eine mandanteneigene Ressourcenzeile und liest dann
+Terminintervalle mit `FOR UPDATE`; außerhalb einer Transaktion wird es
+abgewiesen. Erforderlich sind Lesezugriffe auf Termin- und Ressourcentabelle
+sowie Schreibzugriff auf die Termintabelle. Der Aufrufer muss Konflikte prüfen
+und den Termin in derselben Transaktion einfügen. PostgreSQL erfordert
+`READ COMMITTED`; höhere Isolationsstufen werden wegen möglicher alter
+Transaktionssnapshots abgewiesen. Persistente Wochenpläne/Ausnahmen, Kapazität,
+vollständige atomare Buchung mit Idempotenz, Ansichten, öffentliche Tokens,
 iCalendar-Erzeugung und Provideradapter bleiben offen.
 
 ### Zusätzliche verbindliche 2.0.0-Gate: Projektinitialisierung & Datenbankkonfiguration

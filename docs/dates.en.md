@@ -73,6 +73,23 @@ Passing these rows to `calendar_free_windows_result` provides the shared
 buffered free-window calculation. Weekly schedules, exceptions, capacity,
 atomic reservations, and browser views remain outside this query operation.
 
+For a transactional reservation check, use
+`calendar_reserve_lock_intervals("Appointments", tenant_id, resource_id,
+start, end)`. This builtin is allowed only inside an active
+`transaction { ... }` block or a caller-provided active transaction. It first
+locks the tenant-owned resource row, then reads overlapping occupying events
+with a current `FOR UPDATE` query. The lock remains until that same transaction
+ends. It requires read access to the calendar and resource tables and write
+access to the calendar table. An authenticated API must pass the verified
+session tenant.
+
+The builtin does not decide conflicts or insert an event. The application must
+check conflicts and insert the event in the same transaction before it ends.
+It serializes callers that reserve the same resource through this builtin.
+PostgreSQL transactions are accepted only at `READ COMMITTED`, because higher
+isolation levels can retain a stale snapshot for the following conflict check.
+Capacity rules, idempotency, and a complete booking flow remain separate work.
+
 ## Timestamp and Duration
 
 `Timestamp` is a UTC instant expressed in integer Unix milliseconds.

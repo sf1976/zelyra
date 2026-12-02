@@ -2137,6 +2137,227 @@ fn main() {}
 }
 
 #[test]
+fn calendar_reservation_lock_requires_transaction_and_locks_resource_before_reading_events() {
+    let source = r#"
+database Main { engine: mariadb }
+type TenantId = Id
+table rooms scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+}
+table appointments scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    room: Room required
+    begins_at: Timestamp required
+    finishes_at: Timestamp required
+    status: String(24) required default "Requested"
+    states status {
+        Requested -> Confirmed, Cancelled
+        Confirmed -> Cancelled
+        Cancelled -> final
+    }
+    calendar Appointments {
+        resource: room
+        starts_at: begins_at
+        ends_at: finishes_at
+        state: status
+        occupying_states: [Requested, Confirmed]
+    }
+}
+fn reserve(tenant: TenantId, room_id: Id, start: Timestamp, end: Timestamp) -> Tuple<Timestamp, Timestamp>[] uses Database(read: [appointments, rooms]), Database(write: [appointments]) {
+    transaction {
+        return calendar_reserve_lock_intervals("Appointments", tenant, room_id, start, end)
+    }
+}
+fn no_transaction(tenant: TenantId, room_id: Id, start: Timestamp, end: Timestamp) -> Tuple<Timestamp, Timestamp>[] uses Database(read: [appointments, rooms]), Database(write: [appointments]) {
+    return calendar_reserve_lock_intervals("Appointments", tenant, room_id, start, end)
+}
+fn wrong_scope(tenant: TenantId, room_id: Id, start: Timestamp, end: Timestamp) -> Tuple<Timestamp, Timestamp>[] uses Database(read: [appointments]), Database(write: [appointments]) {
+    transaction {
+        return calendar_reserve_lock_intervals("Appointments", tenant, room_id, start, end)
+    }
+}
+fn main() {}
+"#;
+    let program = parse(&lex(source).unwrap()).unwrap();
+    check(&program).unwrap();
+    check_capabilities(&program).expect("calendar reservation lock declares read and write access");
+
+    let no_transaction_error = execute_function_with_capabilities_and_policies(
+        &program,
+        "no_transaction",
+        vec![
+            Value::Int(7),
+            Value::Int(12),
+            Value::Timestamp(500),
+            Value::Timestamp(2_500),
+        ],
+        None,
+        None,
+        None,
+    )
+    .expect_err("calendar reservation locks must not run outside a transaction");
+    assert!(no_transaction_error
+        .message
+        .contains("requires an active database transaction"));
+
+    struct CalendarReservationHost {
+        queries: Arc<std::sync::Mutex<Vec<zelyra_database::Query>>>,
+        postgres_isolation: String,
+    }
+    impl HostServices for CalendarReservationHost {
+        fn unix_time_millis(&self) -> Result<i64, String> {
+            Ok(0)
+        }
+
+        fn environment_variable(&self, _name: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+
+        fn fill_random(&self, output: &mut [u8]) -> Result<(), String> {
+            output.fill(0);
+            Ok(())
+        }
+
+        fn run_database_transaction(
+            &self,
+            _database_url: &str,
+            operation: &mut DatabaseTransactionOperation<'_>,
+        ) -> Result<(), String> {
+            let queries = Arc::clone(&self.queries);
+            let postgres_isolation = self.postgres_isolation.clone();
+            let mut query_executor = move |query: &zelyra_database::Query| {
+                if query.sql == "SHOW transaction_isolation" {
+                    return Ok(zelyra_database::QueryResult {
+                        columns: vec!["transaction_isolation".into()],
+                        rows: vec![vec![postgres_isolation.clone()]],
+                        nulls: vec![vec![false]],
+                        column_types: vec![zelyra_database::QueryColumnType::Text],
+                    });
+                }
+                let mut queries = queries
+                    .lock()
+                    .map_err(|_| "query capture lock poisoned".to_owned())?;
+                queries.push(query.clone());
+                if queries.len() == 1 {
+                    Ok(zelyra_database::QueryResult {
+                        columns: vec!["calendar_resource_id".into()],
+                        rows: vec![vec!["12".into()]],
+                        nulls: vec![vec![false]],
+                        column_types: vec![zelyra_database::QueryColumnType::Integer],
+                    })
+                } else {
+                    Ok(zelyra_database::QueryResult {
+                        columns: vec!["calendar_start".into(), "calendar_end".into()],
+                        rows: vec![vec![
+                            "1970-01-01 00:00:01.000".into(),
+                            "1970-01-01 00:00:02.000".into(),
+                        ]],
+                        nulls: vec![vec![false, false]],
+                        column_types: vec![
+                            zelyra_database::QueryColumnType::Timestamp,
+                            zelyra_database::QueryColumnType::Timestamp,
+                        ],
+                    })
+                }
+            };
+            operation(&mut query_executor)
+        }
+
+        fn validate_database_storage(
+            &self,
+            _database_url: &str,
+            _schema: &zelyra_database::Schema,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let host: Arc<dyn HostServices> = Arc::new(CalendarReservationHost {
+        queries: Arc::clone(&queries),
+        postgres_isolation: "read committed".into(),
+    });
+    let result = execute_function_with_host_services_and_capabilities_and_policies(
+        &program,
+        "reserve",
+        vec![
+            Value::Int(7),
+            Value::Int(12),
+            Value::Timestamp(500),
+            Value::Timestamp(2_500),
+        ],
+        Some("mysql://operator:secret@localhost/calendar_test"),
+        None,
+        None,
+        Arc::clone(&host),
+    );
+    assert_eq!(
+        result,
+        Ok(Value::Array(vec![Value::Tuple(vec![
+            Value::Timestamp(1_000),
+            Value::Timestamp(2_000),
+        ])])),
+    );
+    let captured_queries = queries.lock().unwrap();
+    assert_eq!(captured_queries.len(), 2);
+    assert!(captured_queries[0].sql.contains("FROM `rooms`"));
+    assert!(captured_queries[0].sql.ends_with("LIMIT 1 FOR UPDATE"));
+    assert!(captured_queries[1].sql.ends_with("LIMIT 100001 FOR UPDATE"));
+    assert!(captured_queries[0]
+        .sql
+        .contains("`tenant_id` = :calendar_resource_tenant_id"));
+    assert!(captured_queries[1]
+        .sql
+        .contains("`tenant_id` = :calendar_tenant_id"));
+    drop(captured_queries);
+
+    let restricted_error = execute_function_with_host_services_and_capabilities_and_policies(
+        &program,
+        "wrong_scope",
+        vec![
+            Value::Int(7),
+            Value::Int(12),
+            Value::Timestamp(500),
+            Value::Timestamp(2_500),
+        ],
+        Some("mysql://operator:secret@localhost/calendar_test"),
+        None,
+        None,
+        host,
+    )
+    .expect_err("calendar locks must require a resource-table read scope");
+    assert!(restricted_error.message.contains("Database(read: [rooms])"));
+    assert_eq!(queries.lock().unwrap().len(), 2);
+
+    let postgres_queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let postgres_host: Arc<dyn HostServices> = Arc::new(CalendarReservationHost {
+        queries: Arc::clone(&postgres_queries),
+        postgres_isolation: "repeatable read".into(),
+    });
+    let isolation_error = execute_function_with_host_services_and_capabilities_and_policies(
+        &program,
+        "reserve",
+        vec![
+            Value::Int(7),
+            Value::Int(12),
+            Value::Timestamp(500),
+            Value::Timestamp(2_500),
+        ],
+        Some("postgres://operator:secret@localhost/calendar_test"),
+        None,
+        None,
+        postgres_host,
+    )
+    .expect_err("PostgreSQL repeatable-read cannot provide the required current read");
+    assert!(isolation_error
+        .message
+        .contains("requires READ COMMITTED transaction isolation"));
+    assert!(postgres_queries.lock().unwrap().is_empty());
+}
+
+#[test]
 fn decimal_quantize_rejects_invalid_scale_and_rounding_mode() {
     assert!(quantize_decimal(1, 10, "half_up").is_err());
     assert!(quantize_decimal(1, 2, "bankers_maybe").is_err());

@@ -79,6 +79,25 @@ lehnt Ergebnisse über 100.000 ab. Zusammen mit
 Wochenpläne, Ausnahmen, Kapazität, atomare Buchungen und Browseransichten sind
 noch nicht Teil dieser Abfrageoperation.
 
+Für eine transaktionale Reservierungsprüfung gibt es außerdem
+`calendar_reserve_lock_intervals("Appointments", tenant_id, resource_id,
+start, ende)`. Das Builtin ist nur in einem aktiven `transaction { ... }`-
+Block oder einer vom Aufrufer bereitgestellten aktiven Transaktion erlaubt.
+Es sperrt zuerst die mandantengebundene Ressourcenzeile und liest anschließend
+die überlappenden belegenden Termine mit einer aktuellen `FOR UPDATE`-Abfrage.
+Die Sperre bleibt bis zum Ende derselben Transaktion bestehen. Dafür sind
+Leserechte auf Kalender- und Ressourcentabelle sowie Schreibrecht auf die
+Kalendertabelle erforderlich. In einer authentifizierten API muss der
+Mandantenwert dem verifizierten Session-Mandanten entsprechen.
+
+Das Builtin führt selbst keine Konfliktentscheidung und kein INSERT aus. Die
+Anwendung muss Konflikte prüfen und den Termin in derselben Transaktion
+einfügen, bevor sie endet. Es serialisiert Aufrufer, die dieselbe Ressource
+über dieses Builtin reservieren. Bei PostgreSQL wird die Transaktion nur mit
+`READ COMMITTED` akzeptiert, weil höhere Isolationsstufen einen veralteten
+Snapshot für die anschließende Konfliktprüfung behalten können. Kapazitätsregeln,
+Idempotenz und der vollständige Buchungsablauf bleiben separate Arbeiten.
+
 ## Timestamp und Duration
 
 `Timestamp` ist ein UTC-Instant in ganzzahligen Unix-Millisekunden.

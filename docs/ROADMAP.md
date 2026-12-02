@@ -202,9 +202,15 @@ local-time/DST resolver is also implemented. The effectful
 statically checked tenant, resource, state, and UTC-range binding, requires an
 exact table read capability, enforces the verified API tenant, and supports
 MariaDB/PostgreSQL. A pure checked free-window calculation merges and clips
-the returned intervals with explicit non-negative buffers. Weekly schedules,
-exceptions, capacity, atomic booking, views, public tokens, iCalendar
-generation, and provider adapters remain open.
+the returned intervals with explicit non-negative buffers. The transactional
+`calendar_reserve_lock_intervals` operation locks a tenant-owned resource row
+and then reads event intervals with `FOR UPDATE`; it fails closed outside an
+active transaction and requires event/resource read scopes plus event write
+scope. Callers still need to check conflicts and insert within that same
+transaction. PostgreSQL transactions must use `READ COMMITTED`; higher
+isolation levels are rejected to prevent a stale snapshot. Persistent
+schedules, capacity, complete atomic booking with idempotency, views, public
+tokens, iCalendar generation, and provider adapters remain open.
 
 ### Additional Binding 2.0.0 Gate: Project Initialization & Database Configuration
 

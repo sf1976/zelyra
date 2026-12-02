@@ -12,6 +12,9 @@ impl<'program, 'services> Interpreter<'program, 'services> {
         if name == "calendar_occupied_intervals" {
             return self.eval_calendar_occupied_intervals(args, env, span);
         }
+        if name == "calendar_reserve_lock_intervals" {
+            return self.eval_calendar_reserve_lock_intervals(args, env, span);
+        }
         if name == "validated_insert" {
             return self.eval_validated_insert(type_args, args, env, span);
         }

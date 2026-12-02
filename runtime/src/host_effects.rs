@@ -126,6 +126,232 @@ impl<'program, 'services> Interpreter<'program, 'services> {
         ))
     }
 
+    pub(crate) fn eval_calendar_reserve_lock_intervals(
+        &mut self,
+        args: &[Expr],
+        env: &mut Environment,
+        span: Span,
+    ) -> Result<Value, RuntimeError> {
+        if self.transactional_query.is_none() && self.database_transaction.is_none() {
+            return Err(self.runtime_error(
+                span,
+                "calendar_reserve_lock_intervals requires an active database transaction",
+            ));
+        }
+        let [calendar_expr, tenant_expr, resource_expr, window_start_expr, window_end_expr] = args
+        else {
+            return Err(self.runtime_error(
+                span,
+                "calendar_reserve_lock_intervals expects a literal calendar name, tenant ID, resource ID, and start/end Timestamps",
+            ));
+        };
+        let ExprKind::String(calendar_name) = &calendar_expr.kind else {
+            return Err(self.runtime_error(
+                calendar_expr.span,
+                "calendar_reserve_lock_intervals requires a literal calendar name",
+            ));
+        };
+        let matched = self.program_context.tables.values().find_map(|table| {
+            table
+                .calendars
+                .iter()
+                .find(|calendar| calendar.name == *calendar_name)
+                .map(|calendar| ((*table).clone(), calendar.clone()))
+        });
+        let (table, calendar) = matched.ok_or_else(|| {
+            self.runtime_error(
+                calendar_expr.span,
+                "calendar name is not declared in this project",
+            )
+        })?;
+        let resource = table
+            .columns
+            .iter()
+            .find(|column| column.name == calendar.resource_field)
+            .ok_or_else(|| self.runtime_error(span, "calendar resource column is missing"))?;
+        let resource_type = self.runtime_alias_type(&resource.ty, resource.span)?;
+        let Type::Named(resource_type) = resource_type else {
+            return Err(self.runtime_error(
+                resource.span,
+                "calendar resource column must reference a declared table",
+            ));
+        };
+        let resource_table = self
+            .program_context
+            .tables
+            .values()
+            .find(|candidate| {
+                candidate.name == resource_type
+                    || crate::type_checker::singular_table_type(&candidate.name).as_deref()
+                        == Some(resource_type.as_str())
+            })
+            .ok_or_else(|| {
+                self.runtime_error(
+                    resource.span,
+                    "calendar resource relation target is unknown",
+                )
+            })?;
+        let resource_table_name = resource_table.name.clone();
+        self.require_runtime_capability(
+            &format!("Database(read: [{}])", table.name),
+            "calendar occupied-interval query",
+            span,
+        )?;
+        self.require_runtime_capability(
+            &format!("Database(read: [{}])", resource_table_name),
+            "calendar resource lock",
+            span,
+        )?;
+        self.require_runtime_capability(
+            &format!("Database(write: [{}])", table.name),
+            "calendar reservation lock",
+            span,
+        )?;
+        let database_url = self.database_url.clone().ok_or_else(|| {
+            self.runtime_error(span, "calendar queries require a database runtime")
+        })?;
+        let credentials = zelyra_database::ParsedDatabaseCredentials::parse(&database_url)
+            .map_err(|error| self.runtime_error(span, error.to_string()))?;
+        if credentials.backend == zelyra_database::Backend::Sqlite {
+            return Err(self.runtime_error(
+                span,
+                "calendar queries currently require MariaDB/MySQL or PostgreSQL",
+            ));
+        }
+
+        let tenant = self.eval(tenant_expr, env)?;
+        if let SqlTenantContext::ApiSession(verified) = self.execution_context.sql_tenant {
+            let Value::Int(tenant_id) = &tenant else {
+                return Err(self.runtime_error(
+                    tenant_expr.span,
+                    "verified API calendar scope requires an integer tenant ID",
+                ));
+            };
+            if verified != Some(*tenant_id) {
+                return Err(self.runtime_error(
+                    tenant_expr.span,
+                    "calendar tenant must match the verified API session",
+                ));
+            }
+        }
+        let resource_id = self.eval(resource_expr, env)?;
+        let Value::Timestamp(window_start) = self.eval(window_start_expr, env)? else {
+            return Err(
+                self.runtime_error(window_start_expr.span, "calendar start must be a Timestamp")
+            );
+        };
+        let Value::Timestamp(window_end) = self.eval(window_end_expr, env)? else {
+            return Err(
+                self.runtime_error(window_end_expr.span, "calendar end must be a Timestamp")
+            );
+        };
+        let tenant_query_value = value_to_query_value(&tenant, tenant_expr.span)?;
+        let resource_query_value = value_to_query_value(&resource_id, resource_expr.span)?;
+        let definition = crate::calendar::CalendarQueryDefinition {
+            tables: &self.program_context.tables,
+            aliases: &self.program_context.type_aliases,
+            table: &table,
+            calendar: &calendar,
+            backend: credentials.backend,
+        };
+        let (resource_lock, locked_resource_table) = crate::calendar::build_resource_lock_query(
+            definition,
+            tenant_query_value.clone(),
+            resource_query_value.clone(),
+        )
+        .map_err(|message| self.runtime_error(span, message))?;
+        if locked_resource_table != resource_table_name {
+            return Err(self.runtime_error(span, "calendar resource binding is inconsistent"));
+        }
+        let mut occupied_query = crate::calendar::build_occupied_intervals_query(
+            definition,
+            crate::calendar::CalendarQueryScope {
+                tenant_id: tenant_query_value,
+                resource_id: resource_query_value,
+                window_start,
+                window_end,
+            },
+        )
+        .map_err(|message| self.runtime_error(span, message))?;
+        occupied_query.sql.push_str(" FOR UPDATE");
+
+        self.ensure_database_storage(span)?;
+        if credentials.backend == zelyra_database::Backend::Postgres {
+            // PostgreSQL repeatable-read keeps a transaction snapshot that can
+            // hide bookings committed while this call waited on the resource
+            // row. READ COMMITTED gives the following locking read a fresh view.
+            let isolation_query = zelyra_database::Query {
+                sql: "SHOW transaction_isolation".into(),
+                params: Vec::new(),
+            };
+            let isolation_result = self.execute_calendar_transaction_query(
+                &isolation_query,
+                span,
+                "calendar transaction isolation check",
+            )?;
+            let isolation = isolation_result
+                .rows
+                .first()
+                .filter(|row| row.len() == 1)
+                .map(|row| row[0].trim().replace(['-', '_'], " "));
+            if isolation_result.rows.len() != 1
+                || !isolation
+                    .as_deref()
+                    .is_some_and(|value| value.eq_ignore_ascii_case("read committed"))
+            {
+                return Err(self.runtime_error(
+                    span,
+                    "PostgreSQL calendar reservation requires READ COMMITTED transaction isolation",
+                ));
+            }
+        }
+        let resource_result = self.execute_calendar_transaction_query(
+            &resource_lock,
+            span,
+            "calendar resource lock",
+        )?;
+        if resource_result.rows.len() != 1 {
+            return Err(self.runtime_error(span, "calendar resource could not be locked"));
+        }
+        let occupied_result = self.execute_calendar_transaction_query(
+            &occupied_query,
+            span,
+            "calendar occupied-interval query",
+        )?;
+        let intervals = sql_results::decode_calendar_timestamp_pairs(occupied_result, span)?;
+        Ok(Value::Array(
+            intervals
+                .into_iter()
+                .map(|(start, end)| {
+                    Value::Tuple(vec![Value::Timestamp(start), Value::Timestamp(end)])
+                })
+                .collect(),
+        ))
+    }
+
+    fn execute_calendar_transaction_query(
+        &mut self,
+        query: &zelyra_database::Query,
+        span: Span,
+        operation: &str,
+    ) -> Result<zelyra_database::QueryResult, RuntimeError> {
+        let result = if let Some(query_executor) = &mut self.transactional_query {
+            query_executor(query)
+        } else if let Some(transaction) = &self.database_transaction {
+            transaction
+                .lock()
+                .map_err(|_| self.runtime_error(span, "database transaction is unavailable"))?
+                .execute(query)
+                .map_err(|error| error.to_string())
+        } else {
+            return Err(self.runtime_error(
+                span,
+                "calendar_reserve_lock_intervals requires an active database transaction",
+            ));
+        };
+        result.map_err(|error| self.runtime_error(span, format!("{operation} failed: {error}")))
+    }
+
     pub(crate) fn prepare_template_mail(
         &mut self,
         args: &[Expr],
