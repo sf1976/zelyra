@@ -1844,8 +1844,6 @@ pub fn execute_pure_builtin(
     }
 }
 
-const MAX_CALENDAR_BUSY_INTERVALS: usize = 100_000;
-
 /// Computes half-open UTC free windows after expanding each occupied interval
 /// by the supplied buffers. Results are ordered, clipped to the requested
 /// window, and merge touching or overlapping occupied intervals.
@@ -1868,9 +1866,10 @@ fn calendar_free_windows(
     if buffer_before < 0 || buffer_after < 0 {
         return Err("calendar buffers must be non-negative durations".into());
     }
-    if busy_intervals.len() > MAX_CALENDAR_BUSY_INTERVALS {
+    if busy_intervals.len() > crate::calendar::MAX_CALENDAR_BUSY_INTERVALS {
         return Err(format!(
-            "calendar query exceeds the limit of {MAX_CALENDAR_BUSY_INTERVALS} occupied intervals"
+            "calendar query exceeds the limit of {} occupied intervals",
+            crate::calendar::MAX_CALENDAR_BUSY_INTERVALS
         ));
     }
 

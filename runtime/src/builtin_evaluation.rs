@@ -9,6 +9,9 @@ impl<'program, 'services> Interpreter<'program, 'services> {
         env: &mut Environment,
         span: Span,
     ) -> Result<Value, RuntimeError> {
+        if name == "calendar_occupied_intervals" {
+            return self.eval_calendar_occupied_intervals(args, env, span);
+        }
         if name == "validated_insert" {
             return self.eval_validated_insert(type_args, args, env, span);
         }

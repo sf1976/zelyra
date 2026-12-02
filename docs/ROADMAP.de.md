@@ -209,10 +209,12 @@ verschachtelten `calendar`-Block in mandantengebundenen Termintabellen. Geprüft
 werden Mandantenidentität der Ressource, erforderliche UTC-Zeitstempel und
 belegende Zustände aus der Tabellen-Zustandsmaschine. `zelyra reflect`
 exportiert Bindung und Quellorte; auch der lokale Zeit-/DST-Resolver ist
-umgesetzt. Eine typgeprüfte Freifensterberechnung führt bis zu 100.000 vom
-Aufrufer gelieferte UTC-Belegungen mit expliziten nichtnegativen Puffern
-zusammen und begrenzt sie; Datenbankabfrage und Mandanten-/Ressourcenrechte
-bleiben in Verantwortung des Aufrufers. Gemeinsame Kalenderabfragen,
+umgesetzt. `calendar_occupied_intervals` lädt bis zu 100.000 Ereignisse über
+die statisch geprüfte Bindung für Mandant, Ressource, Status und UTC-Zeitraum,
+verlangt eine exakte Tabellen-Leseberechtigung, erzwingt den verifizierten
+API-Mandanten und unterstützt MariaDB/PostgreSQL. Eine reine
+Freifensterberechnung führt die gelieferten Intervalle mit expliziten
+nichtnegativen Puffern zusammen und begrenzt sie. Wochenpläne, Ausnahmen,
 Kapazität, atomare Buchung, Ansichten, öffentliche Tokens,
 iCalendar-Erzeugung und Provideradapter bleiben offen.
 

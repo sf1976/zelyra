@@ -1,6 +1,131 @@
 use super::*;
 
 impl<'program, 'services> Interpreter<'program, 'services> {
+    pub(crate) fn eval_calendar_occupied_intervals(
+        &mut self,
+        args: &[Expr],
+        env: &mut Environment,
+        span: Span,
+    ) -> Result<Value, RuntimeError> {
+        let [calendar_expr, tenant_expr, resource_expr, window_start_expr, window_end_expr] = args
+        else {
+            return Err(self.runtime_error(
+                span,
+                "calendar_occupied_intervals expects a literal calendar name, tenant ID, resource ID, and start/end Timestamps",
+            ));
+        };
+        let ExprKind::String(calendar_name) = &calendar_expr.kind else {
+            return Err(self.runtime_error(
+                calendar_expr.span,
+                "calendar_occupied_intervals requires a literal calendar name",
+            ));
+        };
+        let matched = self.program_context.tables.values().find_map(|table| {
+            table
+                .calendars
+                .iter()
+                .find(|calendar| calendar.name == *calendar_name)
+                .map(|calendar| ((*table).clone(), calendar.clone()))
+        });
+        let (table, calendar) = matched.ok_or_else(|| {
+            self.runtime_error(
+                calendar_expr.span,
+                "calendar name is not declared in this project",
+            )
+        })?;
+        self.require_runtime_capability(
+            &format!("Database(read: [{}])", table.name),
+            "calendar occupied-interval query",
+            span,
+        )?;
+        let database_url = self.database_url.clone().ok_or_else(|| {
+            self.runtime_error(span, "calendar queries require a database runtime")
+        })?;
+        let credentials = zelyra_database::ParsedDatabaseCredentials::parse(&database_url)
+            .map_err(|error| self.runtime_error(span, error.to_string()))?;
+        if credentials.backend == zelyra_database::Backend::Sqlite {
+            return Err(self.runtime_error(
+                span,
+                "calendar queries currently require MariaDB/MySQL or PostgreSQL",
+            ));
+        }
+
+        let tenant = self.eval(tenant_expr, env)?;
+        if let SqlTenantContext::ApiSession(verified) = self.execution_context.sql_tenant {
+            let Value::Int(tenant_id) = &tenant else {
+                return Err(self.runtime_error(
+                    tenant_expr.span,
+                    "verified API calendar scope requires an integer tenant ID",
+                ));
+            };
+            if verified != Some(*tenant_id) {
+                return Err(self.runtime_error(
+                    tenant_expr.span,
+                    "calendar tenant must match the verified API session",
+                ));
+            }
+        }
+        let resource = self.eval(resource_expr, env)?;
+        let Value::Timestamp(window_start) = self.eval(window_start_expr, env)? else {
+            return Err(
+                self.runtime_error(window_start_expr.span, "calendar start must be a Timestamp")
+            );
+        };
+        let Value::Timestamp(window_end) = self.eval(window_end_expr, env)? else {
+            return Err(
+                self.runtime_error(window_end_expr.span, "calendar end must be a Timestamp")
+            );
+        };
+        let tenant = value_to_query_value(&tenant, tenant_expr.span)?;
+        let resource = value_to_query_value(&resource, resource_expr.span)?;
+        let query = crate::calendar::build_occupied_intervals_query(
+            crate::calendar::CalendarQueryDefinition {
+                tables: &self.program_context.tables,
+                aliases: &self.program_context.type_aliases,
+                table: &table,
+                calendar: &calendar,
+                backend: credentials.backend,
+            },
+            crate::calendar::CalendarQueryScope {
+                tenant_id: tenant,
+                resource_id: resource,
+                window_start,
+                window_end,
+            },
+        )
+        .map_err(|message| self.runtime_error(span, message))?;
+        self.ensure_database_storage(span)?;
+        let result = if let Some(query_executor) = &mut self.transactional_query {
+            query_executor(&query).map_err(|error| {
+                self.runtime_error(span, format!("calendar query failed: {error}"))
+            })?
+        } else if let Some(transaction) = &self.database_transaction {
+            transaction
+                .lock()
+                .map_err(|_| self.runtime_error(span, "database transaction is unavailable"))?
+                .execute(&query)
+                .map_err(|error| {
+                    self.runtime_error(span, format!("calendar query failed: {error}"))
+                })?
+        } else {
+            execute_database_query_with_host(
+                &database_url,
+                &query,
+                self.execution_context.host_services.as_ref(),
+                span,
+            )?
+        };
+        let intervals = sql_results::decode_calendar_timestamp_pairs(result, span)?;
+        Ok(Value::Array(
+            intervals
+                .into_iter()
+                .map(|(start, end)| {
+                    Value::Tuple(vec![Value::Timestamp(start), Value::Timestamp(end)])
+                })
+                .collect(),
+        ))
+    }
+
     pub(crate) fn prepare_template_mail(
         &mut self,
         args: &[Expr],

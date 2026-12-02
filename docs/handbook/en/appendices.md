@@ -296,6 +296,7 @@ capability.
 
 ### 5. Dates, options, results, and conversions
 
+- `calendar_occupied_intervals(calendar_name, tenant_id, resource_id, start, end) -> Tuple<Timestamp, Timestamp>[]`: Reads at most 100,000 overlapping event intervals from a literal compiler-checked calendar binding. It binds tenant, resource, occupying states, and UTC boundaries; it requires `Database(read)` and rejects SQLite. API requests must pass the verified session tenant.
 - `calendar_free_windows_result(start: Timestamp, end: Timestamp, occupied: List<Tuple<Timestamp, Timestamp>>, buffer_before: Duration, buffer_after: Duration) -> Result<List<Tuple<Timestamp, Timestamp>>, String>`: Computes sorted, clipped half-open UTC free windows from at most 100,000 preselected occupied intervals. Buffers must be non-negative. It does not fetch calendar events or enforce tenant/resource authorization.
 - `date_add_days(date, days) -> Date`: Adds or subtracts calendar days; results
   must remain in years 0001 through 9999.

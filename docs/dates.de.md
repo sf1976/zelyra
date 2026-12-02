@@ -64,6 +64,21 @@ Statusfilter: Aufrufende müssen ausschließlich autorisierte Kalenderdaten
 übergeben. Das ist ein gemeinsamer Verfügbarkeitsbaustein, noch keine
 vollständige Kalenderabfrage oder Buchungsoperation.
 
+Kalenderdeklarationen können belegte Intervalle außerdem sicher mit
+`calendar_occupied_intervals("Appointments", tenant_id, resource_id, start,
+ende) -> Tuple<Timestamp, Timestamp>[]` laden. Der Kalendername muss eine
+literale, compilergeprüfte Bindung sein. Die Abfrage bindet immer die
+Mandantenspalte der Ereignistabelle, Ressource, belegende Zustände und die
+halboffene Zeitüberschneidung; alle Werte sind SQL-Parameter. Der Aufrufer
+benötigt `Database(read)` oder eine passende tabellenbeschränkte Leseberechtigung.
+In einer authentifizierten API muss `tenant_id` dem verifizierten
+Session-Mandanten entsprechen. MariaDB/MySQL und PostgreSQL werden unterstützt;
+SQLite wird abgewiesen. Die Abfrage liefert sortierte Ereignisintervalle und
+lehnt Ergebnisse über 100.000 ab. Zusammen mit
+`calendar_free_windows_result` berechnet sie gepufferte freie Zeitfenster.
+Wochenpläne, Ausnahmen, Kapazität, atomare Buchungen und Browseransichten sind
+noch nicht Teil dieser Abfrageoperation.
+
 ## Timestamp und Duration
 
 `Timestamp` ist ein UTC-Instant in ganzzahligen Unix-Millisekunden.

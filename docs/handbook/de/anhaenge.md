@@ -260,6 +260,7 @@ Die eingebaute Zelyra-Standardbibliothek umfasst Funktionen für Mathematik, Tex
 - `entries(map: Map<K, V>) -> Tuple<K, V>[]`: Liefert Schlüssel-Wert-Paare als Tupel-Array, das sich mit `for (schluessel, wert) in entries(map)` typgeprüft zerlegen lässt.
 
 ### 6. Datums- & Kalenderberechnung
+- `calendar_occupied_intervals(kalendername, tenant_id, resource_id, start, ende) -> Tuple<Timestamp, Timestamp>[]`: Liest höchstens 100.000 überschneidende Terminintervalle über eine literale, compilergeprüfte Kalenderbindung. Mandant, Ressource, belegende Zustände und UTC-Grenzen werden gebunden; erforderlich ist `Database(read)`, SQLite wird abgewiesen. API-Aufrufe müssen den verifizierten Session-Mandanten übergeben.
 - `calendar_free_windows_result(start: Timestamp, ende: Timestamp, belegt: List<Tuple<Timestamp, Timestamp>>, puffer_vor: Duration, puffer_nach: Duration) -> Result<List<Tuple<Timestamp, Timestamp>>, String>`: Berechnet sortierte, begrenzte halboffene UTC-Fenster aus höchstens 100.000 vorgefilterten belegten Intervallen. Puffer müssen nichtnegativ sein. Die Funktion fragt keine Termine ab und erzwingt keine Mandanten-/Ressourcenrechte.
 - `date_add_days(d: Date, days: Int) -> Date`: Addiert oder subtrahiert Kalendertage von einem `Date` (`YYYY-MM-DD`); Ergebnisse müssen zwischen den Jahren 0001 und 9999 liegen.
 - `date_diff_days(start: Date, end: Date) -> Int`: Berechnet `start - end` in Kalendertagen. Für verbleibende Tage daher `date_diff_days(frist, heute)` aufrufen.

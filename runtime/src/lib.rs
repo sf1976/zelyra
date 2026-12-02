@@ -177,6 +177,7 @@ pub fn uuid_v4_with_host_services(host_services: &dyn HostServices) -> Result<St
 }
 
 mod api_validation;
+mod calendar;
 mod value;
 pub(crate) use api_validation::contains_class_reference_type;
 pub use api_validation::{check_apis, ApiDiagnostic};

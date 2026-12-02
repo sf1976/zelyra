@@ -2247,6 +2247,104 @@ impl Checker<'_> {
             self.expect_type(&Type::String, &time_zone, args[2].span);
             self.expect_type(&Type::String, &policy, args[3].span);
             Type::Result(Box::new(Type::Timestamp), Box::new(Type::String))
+        } else if name == "calendar_occupied_intervals" {
+            if !type_args.is_empty() || args.len() != 5 {
+                self.error(
+                    span,
+                    "calendar_occupied_intervals expects a literal calendar name, tenant ID, resource ID, start Timestamp, and end Timestamp, with no type arguments",
+                );
+                return Type::Unknown;
+            }
+            let ExprKind::String(calendar_name) = &args[0].kind else {
+                self.error(
+                    args[0].span,
+                    "calendar_occupied_intervals requires a literal calendar name",
+                );
+                return Type::Unknown;
+            };
+            let bindings = self
+                ._program
+                .tables
+                .iter()
+                .flat_map(|table| {
+                    table
+                        .calendars
+                        .iter()
+                        .filter(|calendar| calendar.name == *calendar_name)
+                        .map(move |calendar| (table, calendar))
+                })
+                .collect::<Vec<_>>();
+            if bindings.len() != 1 {
+                self.error(
+                    args[0].span,
+                    if bindings.is_empty() {
+                        "calendar_occupied_intervals names an unknown calendar"
+                    } else {
+                        "calendar_occupied_intervals calendar name is ambiguous"
+                    },
+                );
+                return Type::Unknown;
+            }
+            let (tenant_type, resource_id_type) = {
+                let (table, calendar) = bindings[0];
+                let Some(scope) = &table.tenant_scope else {
+                    self.error(args[0].span, "calendar event table must be tenant-scoped");
+                    return Type::Unknown;
+                };
+                let Some(resource) = table
+                    .columns
+                    .iter()
+                    .find(|column| column.name == calendar.resource_field)
+                else {
+                    self.error(args[0].span, "calendar resource column is missing");
+                    return Type::Unknown;
+                };
+                let resource_type = self.normalize_alias(&resource.ty, resource.span);
+                let Type::Named(resource_type) = resource_type else {
+                    self.error(
+                        resource.span,
+                        "calendar resource must reference a declared table",
+                    );
+                    return Type::Unknown;
+                };
+                let Some(resource_table) = self._program.tables.iter().find(|candidate| {
+                    candidate.name == resource_type
+                        || singular_table_type(&candidate.name).as_deref()
+                            == Some(resource_type.as_str())
+                }) else {
+                    self.error(
+                        resource.span,
+                        "calendar resource relation target is unknown",
+                    );
+                    return Type::Unknown;
+                };
+                let Some(resource_id) = resource_table
+                    .columns
+                    .iter()
+                    .find(|column| column.name == "id" && column.primary_key)
+                else {
+                    self.error(
+                        resource.span,
+                        "calendar resource table requires an id primary key",
+                    );
+                    return Type::Unknown;
+                };
+                (scope.tenant_type.clone(), resource_id.ty.clone())
+            };
+            let calendar_name_type = self.check_expr(&args[0], scopes);
+            let tenant_id = self.check_expr(&args[1], scopes);
+            let resource_id = self.check_expr(&args[2], scopes);
+            let window_start = self.check_expr(&args[3], scopes);
+            let window_end = self.check_expr(&args[4], scopes);
+            self.expect_type(&Type::String, &calendar_name_type, args[0].span);
+            self.expect_type(&tenant_type, &tenant_id, args[1].span);
+            self.expect_type(&resource_id_type, &resource_id, args[2].span);
+            self.expect_type(&Type::Timestamp, &window_start, args[3].span);
+            self.expect_type(&Type::Timestamp, &window_end, args[4].span);
+            Type::Array(Box::new(Type::Tuple(vec![
+                Type::Timestamp,
+                Type::Timestamp,
+            ])))
         } else if name == "calendar_free_windows_result" {
             if !type_args.is_empty() || args.len() != 5 {
                 self.error(

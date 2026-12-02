@@ -1903,6 +1903,240 @@ fn main() {}
 }
 
 #[test]
+fn calendar_occupied_query_is_typed_and_requires_database_read() {
+    let prefix = r#"
+type TenantId = Id
+table rooms scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+}
+table appointments scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    room: Room required
+    begins_at: Timestamp required
+    finishes_at: Timestamp required
+    status: String(24) required default "Requested"
+    states status {
+        Requested -> Confirmed, Cancelled
+        Confirmed -> Cancelled
+        Cancelled -> final
+    }
+    calendar Appointments {
+        resource: room
+        starts_at: begins_at
+        ends_at: finishes_at
+        state: status
+        occupying_states: [Requested, Confirmed]
+    }
+}
+"#;
+    let valid = format!(
+        "{prefix}\nfn load(tenant: TenantId, room_id: Id, start: Timestamp, end: Timestamp) -> Tuple<Timestamp, Timestamp>[] uses Database(read) {{ return calendar_occupied_intervals(\"Appointments\", tenant, room_id, start, end) }}\nfn main() {{}}"
+    );
+    let program = parse(&lex(&valid).unwrap()).unwrap();
+    check(&program).expect("calendar query inputs match checked binding");
+    check_capabilities(&program).expect("calendar query declares database read");
+
+    let unprivileged = valid.replace(" uses Database(read)", "");
+    let program = parse(&lex(&unprivileged).unwrap()).unwrap();
+    check(&program).expect("ordinary type checking is separate from effects");
+    assert!(check_capabilities(&program).is_err());
+
+    let wrong_resource = valid.replace("room_id: Id", "room_id: String");
+    let program = parse(&lex(&wrong_resource).unwrap()).unwrap();
+    assert!(check(&program).is_err());
+
+    let dynamic_name = valid.replace(
+        "calendar_occupied_intervals(\"Appointments\", tenant",
+        "calendar_occupied_intervals(calendar_name, tenant",
+    );
+    let dynamic_name = dynamic_name.replace(
+        "fn load(tenant: TenantId,",
+        "fn load(calendar_name: String, tenant: TenantId,",
+    );
+    let program = parse(&lex(&dynamic_name).unwrap()).unwrap();
+    assert!(check(&program).is_err());
+}
+
+#[test]
+fn calendar_occupied_query_executes_parameterized_tenant_scoped_sql() {
+    struct CalendarDatabaseHost {
+        query: std::sync::Mutex<Option<zelyra_database::Query>>,
+    }
+
+    impl HostServices for CalendarDatabaseHost {
+        fn unix_time_millis(&self) -> Result<i64, String> {
+            Ok(0)
+        }
+
+        fn environment_variable(&self, _name: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+
+        fn fill_random(&self, output: &mut [u8]) -> Result<(), String> {
+            output.fill(0);
+            Ok(())
+        }
+
+        fn execute_database_query(
+            &self,
+            database_url: &str,
+            query: &zelyra_database::Query,
+        ) -> Result<zelyra_database::QueryResult, String> {
+            assert_eq!(
+                database_url,
+                "mysql://operator:secret@localhost/calendar_test"
+            );
+            *self
+                .query
+                .lock()
+                .map_err(|_| "query capture lock poisoned".to_owned())? = Some(query.clone());
+            Ok(zelyra_database::QueryResult {
+                columns: vec!["calendar_start".into(), "calendar_end".into()],
+                rows: vec![vec![
+                    "1970-01-01 00:00:01.000".into(),
+                    "1970-01-01 00:00:02.000".into(),
+                ]],
+                nulls: vec![vec![false, false]],
+                column_types: vec![
+                    zelyra_database::QueryColumnType::Timestamp,
+                    zelyra_database::QueryColumnType::Timestamp,
+                ],
+            })
+        }
+
+        fn validate_database_storage(
+            &self,
+            _database_url: &str,
+            _schema: &zelyra_database::Schema,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let source = r#"
+database Main { engine: mariadb }
+type TenantId = Id
+table rooms scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+}
+table appointments scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    room: Room required
+    begins_at: Timestamp required
+    finishes_at: Timestamp required
+    status: String(24) required default "Requested"
+    states status {
+        Requested -> Confirmed, Cancelled
+        Confirmed -> Cancelled
+        Cancelled -> final
+    }
+    calendar Appointments {
+        resource: room
+        starts_at: begins_at
+        ends_at: finishes_at
+        state: status
+        occupying_states: [Requested, Confirmed]
+    }
+}
+fn load(tenant: TenantId, room_id: Id, start: Timestamp, end: Timestamp) -> Tuple<Timestamp, Timestamp>[] uses Database(read: [appointments]) {
+    return calendar_occupied_intervals("Appointments", tenant, room_id, start, end)
+}
+fn main() {}
+"#;
+    let program = parse(&lex(source).unwrap()).unwrap();
+    check(&program).unwrap();
+    let host = Arc::new(CalendarDatabaseHost {
+        query: std::sync::Mutex::new(None),
+    });
+    let host_services: Arc<dyn HostServices> = host.clone();
+    let result = execute_function_with_host_services_and_capabilities_and_policies(
+        &program,
+        "load",
+        vec![
+            Value::Int(7),
+            Value::Int(12),
+            Value::Timestamp(500),
+            Value::Timestamp(2_500),
+        ],
+        Some("mysql://operator:secret@localhost/calendar_test"),
+        None,
+        None,
+        host_services,
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        Value::Array(vec![Value::Tuple(vec![
+            Value::Timestamp(1_000),
+            Value::Timestamp(2_000),
+        ])])
+    );
+    let query = host.query.lock().unwrap().clone().unwrap();
+    assert!(query.sql.contains("`tenant_id` = :calendar_tenant_id"));
+    assert!(query.sql.contains("`room_id` = :calendar_resource_id"));
+    assert!(query.sql.contains("`status` IN ("));
+    assert!(query.sql.contains("`begins_at` < :calendar_window_end"));
+    assert!(query.sql.contains("`finishes_at` > :calendar_window_start"));
+    assert!(matches!(
+        query.params[0].1,
+        zelyra_database::QueryValue::Int(7)
+    ));
+    assert!(matches!(
+        query.params[1].1,
+        zelyra_database::QueryValue::Int(12)
+    ));
+
+    let denied_host = Arc::new(CalendarDatabaseHost {
+        query: std::sync::Mutex::new(None),
+    });
+    let denied_host_services: Arc<dyn HostServices> = denied_host.clone();
+    let restricted_source = source.replace(
+        "uses Database(read: [appointments])",
+        "uses Database(read: [rooms])",
+    );
+    let restricted_program = parse(&lex(&restricted_source).unwrap()).unwrap();
+    check(&restricted_program).unwrap();
+    let error = execute_function_with_host_services_and_capabilities_and_policies(
+        &restricted_program,
+        "load",
+        vec![
+            Value::Int(7),
+            Value::Int(12),
+            Value::Timestamp(500),
+            Value::Timestamp(2_500),
+        ],
+        Some("mysql://operator:secret@localhost/calendar_test"),
+        None,
+        None,
+        denied_host_services,
+    )
+    .expect_err("a grant for another table must not authorize calendar access");
+    assert!(error.message.contains("Database(read: [appointments])"));
+    assert!(denied_host.query.lock().unwrap().is_none());
+
+    let api_error = execute_api_function_with_capabilities_and_policies(
+        &program,
+        "load",
+        vec![
+            Value::Int(7),
+            Value::Int(12),
+            Value::Timestamp(500),
+            Value::Timestamp(2_500),
+        ],
+        Some("mysql://operator:secret@localhost/calendar_test"),
+        None,
+        None,
+        Some(8),
+    )
+    .expect_err("API calendar queries must use the verified session tenant");
+    assert!(api_error.message.contains("verified API session"));
+}
+
+#[test]
 fn decimal_quantize_rejects_invalid_scale_and_rounding_mode() {
     assert!(quantize_decimal(1, 10, "half_up").is_err());
     assert!(quantize_decimal(1, 2, "bankers_maybe").is_err());

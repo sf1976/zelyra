@@ -60,6 +60,19 @@ filters: its caller must supply only the authorized calendar's occupied rows.
 It is a shared availability building block, not yet a complete calendar query
 or booking operation.
 
+Calendar declarations can also load the occupied intervals safely through
+`calendar_occupied_intervals("Appointments", tenant_id, resource_id, start,
+end) -> Tuple<Timestamp, Timestamp>[]`. The calendar name must be a literal
+compiler-checked binding. The query always binds the event table's tenant
+column, resource, occupying states, and half-open time overlap; all values are
+parameters. The caller needs `Database(read)` or a matching table-scoped
+read capability. In an authenticated API, `tenant_id` must equal the verified
+session tenant. MariaDB/MySQL and PostgreSQL are supported; SQLite is rejected.
+The query returns sorted event intervals and rejects results above 100,000.
+Passing these rows to `calendar_free_windows_result` provides the shared
+buffered free-window calculation. Weekly schedules, exceptions, capacity,
+atomic reservations, and browser views remain outside this query operation.
+
 ## Timestamp and Duration
 
 `Timestamp` is a UTC instant expressed in integer Unix milliseconds.

@@ -390,6 +390,68 @@ pub fn decode_native_sql_rows(
     })
 }
 
+pub(crate) fn decode_calendar_timestamp_pairs(
+    result: zelyra_database::QueryResult,
+    span: Span,
+) -> Result<Vec<(i64, i64)>, RuntimeError> {
+    if result.rows.len() > crate::calendar::MAX_CALENDAR_BUSY_INTERVALS {
+        return Err(sql_decode_error(
+            span,
+            "calendar query exceeded the occupied-interval limit; narrow the time range",
+        ));
+    }
+    if result.columns != ["calendar_start", "calendar_end"]
+        || result.column_types != [Kind::Timestamp, Kind::Timestamp]
+        || result.rows.len() != result.nulls.len()
+        || result
+            .rows
+            .iter()
+            .zip(&result.nulls)
+            .any(|(row, nulls)| row.len() != 2 || nulls.len() != 2)
+    {
+        return Err(sql_decode_error(
+            span,
+            "calendar query returned invalid timestamp interval metadata",
+        ));
+    }
+    result
+        .rows
+        .iter()
+        .zip(&result.nulls)
+        .enumerate()
+        .map(|(index, (row, nulls))| {
+            if nulls[0] || nulls[1] {
+                return Err(sql_decode_error(
+                    span,
+                    format!("calendar event {} has a NULL time bound", index + 1),
+                ));
+            }
+            let start = sql_timestamp(&row[0]).ok_or_else(|| {
+                sql_decode_error(
+                    span,
+                    format!("calendar event {} has an invalid start", index + 1),
+                )
+            })?;
+            let end = sql_timestamp(&row[1]).ok_or_else(|| {
+                sql_decode_error(
+                    span,
+                    format!("calendar event {} has an invalid end", index + 1),
+                )
+            })?;
+            if start >= end {
+                return Err(sql_decode_error(
+                    span,
+                    format!(
+                        "calendar event {} has an empty or reversed interval",
+                        index + 1
+                    ),
+                ));
+            }
+            Ok((start, end))
+        })
+        .collect()
+}
+
 fn sql_decode_error(span: Span, message: impl Into<String>) -> RuntimeError {
     RuntimeError {
         message: message.into(),
