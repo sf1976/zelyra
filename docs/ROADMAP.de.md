@@ -209,8 +209,12 @@ verschachtelten `calendar`-Block in mandantengebundenen Termintabellen. Geprüft
 werden Mandantenidentität der Ressource, erforderliche UTC-Zeitstempel und
 belegende Zustände aus der Tabellen-Zustandsmaschine. `zelyra reflect`
 exportiert Bindung und Quellorte; auch der lokale Zeit-/DST-Resolver ist
-umgesetzt. Verfügbarkeit, Kapazität, atomare Buchung, Ansichten, öffentliche
-Tokens, iCalendar-Erzeugung und Provideradapter bleiben offen.
+umgesetzt. Eine typgeprüfte Freifensterberechnung führt bis zu 100.000 vom
+Aufrufer gelieferte UTC-Belegungen mit expliziten nichtnegativen Puffern
+zusammen und begrenzt sie; Datenbankabfrage und Mandanten-/Ressourcenrechte
+bleiben in Verantwortung des Aufrufers. Gemeinsame Kalenderabfragen,
+Kapazität, atomare Buchung, Ansichten, öffentliche Tokens,
+iCalendar-Erzeugung und Provideradapter bleiben offen.
 
 ### Zusätzliche verbindliche 2.0.0-Gate: Projektinitialisierung & Datenbankkonfiguration
 

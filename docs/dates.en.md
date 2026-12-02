@@ -48,6 +48,18 @@ milliseconds. This resolver is a language building block, not a complete
 calendar, recurrence, or booking system, and it is not a stable release promise
 before Zelyra 1.9.7 is published.
 
+The 1.9.7 working branch also adds
+`calendar_free_windows_result(start, end, occupied, buffer_before,
+buffer_after) -> Result<Tuple<Timestamp, Timestamp>[], String>`. It accepts a
+non-empty half-open UTC search interval and up to 100,000 already-selected
+occupied `(start, end)` intervals. Non-negative millisecond buffers expand
+each occupied interval; results are clipped, sorted, and merged. Invalid or
+out-of-range intervals and buffer overflow return `Err`. This calculation
+does not query the database or enforce tenant, resource, permission, or state
+filters: its caller must supply only the authorized calendar's occupied rows.
+It is a shared availability building block, not yet a complete calendar query
+or booking operation.
+
 ## Timestamp and Duration
 
 `Timestamp` is a UTC instant expressed in integer Unix milliseconds.

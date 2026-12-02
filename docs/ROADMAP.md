@@ -197,9 +197,12 @@ integrated before calendar notifications; the extension is not yet delivered.
 `calendar` mapping on tenant-scoped event tables, validating resource tenant
 identity, required UTC timestamps and occupying states from the table state
 machine. `zelyra reflect` exports the binding and source locations. The
-local-time/DST resolver is also implemented. Availability, capacity, atomic
-booking, views, public tokens, iCalendar generation and provider adapters
-remain open.
+local-time/DST resolver is also implemented. A pure checked free-window
+calculation merges and clips up to 100,000 caller-supplied UTC occupied
+intervals with explicit non-negative buffers; database fetching and
+tenant/resource authorization remain the caller's responsibility. Shared
+queries, capacity, atomic booking, views, public tokens, iCalendar generation
+and provider adapters remain open.
 
 ### Additional Binding 2.0.0 Gate: Project Initialization & Database Configuration
 

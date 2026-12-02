@@ -51,6 +51,19 @@ Timestamp in Millisekunden. Der eingebaute Resolver ist ein Sprachbaustein,
 noch kein vollständiges Kalender-, Wiederholungs- oder Buchungssystem und ist
 vor Veröffentlichung der 1.9.7 noch keine stabile Release-Zusage.
 
+Der Arbeitszweig 1.9.7 ergänzt außerdem
+`calendar_free_windows_result(start, ende, belegt, puffer_vor,
+puffer_nach) -> Result<Tuple<Timestamp, Timestamp>[], String>`. Die Funktion
+nimmt ein nichtleeres halboffenes UTC-Suchintervall und höchstens 100.000
+bereits ausgewählte belegte `(start, ende)`-Intervalle an. Nichtnegative
+Puffer in Millisekunden erweitern die Belegungen; Ergebnisse werden begrenzt,
+sortiert und zusammengeführt. Ungültige oder außerhalb des Zeitbereichs
+liegende Intervalle sowie Pufferüberläufe ergeben `Err`. Die Funktion fragt
+keine Datenbank ab und erzwingt keine Mandanten-, Ressourcen-, Rechte- oder
+Statusfilter: Aufrufende müssen ausschließlich autorisierte Kalenderdaten
+übergeben. Das ist ein gemeinsamer Verfügbarkeitsbaustein, noch keine
+vollständige Kalenderabfrage oder Buchungsoperation.
+
 ## Timestamp und Duration
 
 `Timestamp` ist ein UTC-Instant in ganzzahligen Unix-Millisekunden.

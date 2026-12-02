@@ -2247,6 +2247,38 @@ impl Checker<'_> {
             self.expect_type(&Type::String, &time_zone, args[2].span);
             self.expect_type(&Type::String, &policy, args[3].span);
             Type::Result(Box::new(Type::Timestamp), Box::new(Type::String))
+        } else if name == "calendar_free_windows_result" {
+            if !type_args.is_empty() || args.len() != 5 {
+                self.error(
+                    span,
+                    "calendar_free_windows_result expects Timestamp, Timestamp, (Timestamp, Timestamp)[], Duration, Duration, and no type arguments",
+                );
+                return Type::Unknown;
+            }
+            let window_start = self.check_expr(&args[0], scopes);
+            let window_end = self.check_expr(&args[1], scopes);
+            let busy_intervals = self.check_expr(&args[2], scopes);
+            let buffer_before = self.check_expr(&args[3], scopes);
+            let buffer_after = self.check_expr(&args[4], scopes);
+            self.expect_type(&Type::Timestamp, &window_start, args[0].span);
+            self.expect_type(&Type::Timestamp, &window_end, args[1].span);
+            self.expect_type(
+                &Type::Array(Box::new(Type::Tuple(vec![
+                    Type::Timestamp,
+                    Type::Timestamp,
+                ]))),
+                &busy_intervals,
+                args[2].span,
+            );
+            self.expect_type(&Type::Duration, &buffer_before, args[3].span);
+            self.expect_type(&Type::Duration, &buffer_after, args[4].span);
+            Type::Result(
+                Box::new(Type::Array(Box::new(Type::Tuple(vec![
+                    Type::Timestamp,
+                    Type::Timestamp,
+                ])))),
+                Box::new(Type::String),
+            )
         } else if matches!(
             name,
             "date_add_days_result" | "date_add_months_result" | "date_days_between_result"

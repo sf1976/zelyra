@@ -114,6 +114,7 @@ pub fn is_pure_builtin(name: &str) -> bool {
             | "date_add_days"
             | "date_diff_days"
             | "resolve_local_datetime_result"
+            | "calendar_free_windows_result"
             | "date_add_days_result"
             | "date_add_months_result"
             | "date_days_between_result"
@@ -151,6 +152,40 @@ pub fn execute_pure_builtin(
     span: Span,
 ) -> Result<Value, RuntimeError> {
     match name {
+        "calendar_free_windows_result" if arguments.len() == 5 => {
+            let [Value::Timestamp(window_start), Value::Timestamp(window_end), Value::Array(busy), Value::Duration(buffer_before), Value::Duration(buffer_after)] = arguments.as_slice() else {
+                return Err(builtin_error(
+                    span,
+                    "calendar_free_windows_result expects Timestamp, Timestamp, (Timestamp, Timestamp)[], Duration, and Duration",
+                ));
+            };
+            let result = calendar_free_windows(
+                *window_start,
+                *window_end,
+                busy,
+                *buffer_before,
+                *buffer_after,
+            )
+            .map(|windows| {
+                Value::Array(
+                    windows
+                        .into_iter()
+                        .map(|(start, end)| {
+                            Value::Tuple(vec![Value::Timestamp(start), Value::Timestamp(end)])
+                        })
+                        .collect(),
+                )
+            });
+            Ok(Value::Result(
+                result
+                    .map(Box::new)
+                    .map_err(|message| Box::new(Value::String(message))),
+            ))
+        }
+        "calendar_free_windows_result" => Err(builtin_error(
+            span,
+            "calendar_free_windows_result expects five arguments and no type arguments",
+        )),
         "resolve_local_datetime_result" if arguments.len() == 4 => {
             let result = match arguments.as_slice() {
                 [Value::Date(date), Value::Time(time), Value::String(time_zone), Value::String(policy)] => {
@@ -1807,6 +1842,100 @@ pub fn execute_pure_builtin(
             format!("`{name}` received an unsupported argument count"),
         )),
     }
+}
+
+const MAX_CALENDAR_BUSY_INTERVALS: usize = 100_000;
+
+/// Computes half-open UTC free windows after expanding each occupied interval
+/// by the supplied buffers. Results are ordered, clipped to the requested
+/// window, and merge touching or overlapping occupied intervals.
+fn calendar_free_windows(
+    window_start: i64,
+    window_end: i64,
+    busy_intervals: &[Value],
+    buffer_before: i64,
+    buffer_after: i64,
+) -> Result<Vec<(i64, i64)>, String> {
+    let Some((minimum_timestamp, maximum_timestamp)) = timestamp_bounds_millis() else {
+        return Err("supported UTC timestamp bounds are unavailable".into());
+    };
+    let valid_timestamp =
+        |timestamp: i64| (minimum_timestamp..=maximum_timestamp).contains(&timestamp);
+    if !valid_timestamp(window_start) || !valid_timestamp(window_end) || window_start >= window_end
+    {
+        return Err("calendar search window must be a non-empty, valid UTC interval".into());
+    }
+    if buffer_before < 0 || buffer_after < 0 {
+        return Err("calendar buffers must be non-negative durations".into());
+    }
+    if busy_intervals.len() > MAX_CALENDAR_BUSY_INTERVALS {
+        return Err(format!(
+            "calendar query exceeds the limit of {MAX_CALENDAR_BUSY_INTERVALS} occupied intervals"
+        ));
+    }
+
+    let mut occupied = Vec::with_capacity(busy_intervals.len());
+    for (index, interval) in busy_intervals.iter().enumerate() {
+        let Value::Tuple(bounds) = interval else {
+            return Err(format!(
+                "calendar occupied interval {} must be a (Timestamp, Timestamp) pair",
+                index + 1
+            ));
+        };
+        let [Value::Timestamp(start), Value::Timestamp(end)] = bounds.as_slice() else {
+            return Err(format!(
+                "calendar occupied interval {} must be a (Timestamp, Timestamp) pair",
+                index + 1
+            ));
+        };
+        if !valid_timestamp(*start) || !valid_timestamp(*end) || start >= end {
+            return Err(format!(
+                "calendar occupied interval {} must be a non-empty, valid UTC interval",
+                index + 1
+            ));
+        }
+        let buffered_start = start.checked_sub(buffer_before).ok_or_else(|| {
+            "calendar buffer moves an occupied interval outside the supported UTC range".to_owned()
+        })?;
+        let buffered_end = end.checked_add(buffer_after).ok_or_else(|| {
+            "calendar buffer moves an occupied interval outside the supported UTC range".to_owned()
+        })?;
+        if !valid_timestamp(buffered_start) || !valid_timestamp(buffered_end) {
+            return Err(
+                "calendar buffer moves an occupied interval outside the supported UTC range".into(),
+            );
+        }
+        let clipped_start = buffered_start.max(window_start);
+        let clipped_end = buffered_end.min(window_end);
+        if clipped_start < clipped_end {
+            occupied.push((clipped_start, clipped_end));
+        }
+    }
+
+    occupied.sort_unstable();
+    let mut merged = Vec::<(i64, i64)>::with_capacity(occupied.len());
+    for (start, end) in occupied {
+        if let Some((_, previous_end)) = merged.last_mut() {
+            if start <= *previous_end {
+                *previous_end = (*previous_end).max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+
+    let mut free = Vec::with_capacity(merged.len() + 1);
+    let mut cursor = window_start;
+    for (start, end) in merged {
+        if cursor < start {
+            free.push((cursor, start));
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor < window_end {
+        free.push((cursor, window_end));
+    }
+    Ok(free)
 }
 
 fn resolve_local_datetime(

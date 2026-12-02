@@ -1680,6 +1680,129 @@ fn main() {
 }
 
 #[test]
+fn calendar_free_windows_apply_buffers_merge_and_clip_occupied_intervals() {
+    let result = pure_builtins::execute_pure_builtin(
+        "calendar_free_windows_result",
+        vec![
+            Value::Timestamp(0),
+            Value::Timestamp(100),
+            Value::Array(vec![
+                Value::Tuple(vec![Value::Timestamp(30), Value::Timestamp(40)]),
+                Value::Tuple(vec![Value::Timestamp(20), Value::Timestamp(35)]),
+                Value::Tuple(vec![Value::Timestamp(80), Value::Timestamp(90)]),
+            ]),
+            Value::Duration(5),
+            Value::Duration(10),
+        ],
+        Span::default(),
+    )
+    .unwrap();
+    let Value::Result(Ok(windows)) = result else {
+        panic!("expected free windows, got {result:?}");
+    };
+    assert_eq!(
+        *windows,
+        Value::Array(vec![
+            Value::Tuple(vec![Value::Timestamp(0), Value::Timestamp(15)]),
+            Value::Tuple(vec![Value::Timestamp(50), Value::Timestamp(75)]),
+        ])
+    );
+}
+
+#[test]
+fn calendar_free_windows_use_half_open_intervals_and_validate_inputs() {
+    let compute = |busy, buffer_before, buffer_after| {
+        pure_builtins::execute_pure_builtin(
+            "calendar_free_windows_result",
+            vec![
+                Value::Timestamp(0),
+                Value::Timestamp(100),
+                busy,
+                Value::Duration(buffer_before),
+                Value::Duration(buffer_after),
+            ],
+            Span::default(),
+        )
+        .unwrap()
+    };
+
+    let Value::Result(Ok(windows)) = compute(
+        Value::Array(vec![
+            Value::Tuple(vec![Value::Timestamp(20), Value::Timestamp(30)]),
+            Value::Tuple(vec![Value::Timestamp(30), Value::Timestamp(40)]),
+        ]),
+        0,
+        0,
+    ) else {
+        panic!("expected half-open free windows");
+    };
+    assert_eq!(
+        *windows,
+        Value::Array(vec![
+            Value::Tuple(vec![Value::Timestamp(0), Value::Timestamp(20)]),
+            Value::Tuple(vec![Value::Timestamp(40), Value::Timestamp(100)]),
+        ])
+    );
+
+    for (busy, before, after, expected_error) in [
+        (
+            Value::Array(vec![Value::Tuple(vec![
+                Value::Timestamp(30),
+                Value::Timestamp(20),
+            ])]),
+            0,
+            0,
+            "must be a non-empty, valid UTC interval",
+        ),
+        (
+            Value::Array(Vec::new()),
+            -1,
+            0,
+            "buffers must be non-negative",
+        ),
+        (
+            Value::Array(vec![Value::String("invalid".into())]),
+            0,
+            0,
+            "must be a (Timestamp, Timestamp) pair",
+        ),
+    ] {
+        let Value::Result(Err(reason)) = compute(busy, before, after) else {
+            panic!("expected a controlled calendar error");
+        };
+        let Value::String(reason) = *reason else {
+            panic!("calendar error must be returned as a String");
+        };
+        assert!(reason.contains(expected_error));
+    }
+}
+
+#[test]
+fn calendar_free_windows_has_a_checked_timestamp_tuple_signature() {
+    let valid = r#"
+fn free_windows(
+    start: Timestamp,
+    end: Timestamp,
+    busy: List<Tuple<Timestamp, Timestamp>>,
+    before: Duration,
+    after: Duration
+) -> Result<List<Tuple<Timestamp, Timestamp>>, String> {
+    return calendar_free_windows_result(start, end, busy, before, after)
+}
+fn main() {}
+"#;
+    let program = parse(&lex(valid).unwrap()).unwrap();
+    check(&program).unwrap();
+
+    let invalid = valid.replace(
+        "busy: List<Tuple<Timestamp, Timestamp>>",
+        "busy: List<String>",
+    );
+    let program = parse(&lex(&invalid).unwrap()).unwrap();
+    assert!(check(&program).is_err());
+}
+
+#[test]
 fn calendar_declaration_checks_tenant_resource_time_and_state_bindings() {
     let source = r#"
 type TenantId = Id
