@@ -135,12 +135,14 @@ Collection-Blöcke auf 10.000 Datensatzzeilen und das Dokument auf 200 Seiten.
 Zeichen außerhalb der unterstützten WinAnsi-Schrift werden als `?` ausgegeben.
 
 Für einen Versand ohne HTML-Text nimmt `mail_queue` fünf Argumente an:
-Empfänger, Betreff, Text, PDF-Dateiname und `Bytes`. Mit HTML-Alternative sind
-es sechs Argumente; der HTML-Text steht an vierter Stelle. Je Nachricht ist
-höchstens ein PDF mit maximal 2 MiB erlaubt. Dateinamen dürfen keine Pfade
-enthalten. Die Outbox-Payload ist auf 3 MiB begrenzt. Der Versand bleibt eine
-MariaDB-Transaktion und erfolgt über den vorhandenen, ausdrücklich gestarteten
-Worker:
+Empfänger, Betreff, Text und Dateiname plus Inhalt. `Bytes` muss ein durch
+`render_pdf` erzeugtes PDF sein; ein `String` ist nur mit einem literalen
+`.ics`-Dateinamen zulässig und wird als `text/calendar` validiert. Mit
+HTML-Alternative sind es sechs Argumente; der HTML-Text steht an vierter
+Stelle. Je Nachricht ist höchstens ein PDF oder iCalendar-Anhang mit maximal
+2 MiB erlaubt. Dateinamen dürfen keine Pfade enthalten. Die Outbox-Payload ist
+auf 3 MiB begrenzt. Der Versand bleibt eine MariaDB-Transaktion und erfolgt
+über den vorhandenen, ausdrücklich gestarteten Worker:
 
 ```zelyra
 transaction {
@@ -151,6 +153,20 @@ transaction {
         "rechnung-" + invoice.number + ".pdf",
         render_pdf("InvoicePrint", invoice)
     )
+}
+```
+
+Einen iCalendar-Anhang kann die Anwendung mit dem nativen Kalender-Renderer
+erstellen und in derselben fachlichen Transaktion einreihen:
+
+```zelyra
+match calendar_icalendar_result(events, generated_at) {
+    Ok(invitation) => {
+        transaction {
+            mail_queue("kunde@example.test", "Kalendertermine", "Die Kalenderdatei ist beigefügt.", "termine.ics", invitation)
+        }
+    }
+    Err(message) => { print(message) }
 }
 ```
 

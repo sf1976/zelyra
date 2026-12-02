@@ -5979,8 +5979,16 @@ fn enqueue() uses Email, Database(write) {
         sql { UPDATE accounts SET balance = 1 WHERE id = 1 }
     }
 }
+fn enqueue_calendar(calendar: String) uses Email, Database(write) {
+    transaction {
+        mail_queue("customer@example.test", "Meeting invitation", "A meeting is scheduled.", "meeting.ics", calendar)
+    }
+}
 fn invalid_recipient() uses Email, Database(write) {
     transaction { mail_queue("not-an-email", "Invoice ready", "Your invoice is ready.") }
+}
+fn invalid_calendar() uses Email, Database(write) {
+    transaction { mail_queue("customer@example.test", "Calendar", "See file.", "meeting.ics", "not an iCalendar feed") }
 }
 fn enqueue_template() uses Email(templates: ["ReceiptMail"]), Database(write: [_zelyra_outbox]) {
     receipt = Receipt { description: "<receipt>" }
@@ -6030,6 +6038,43 @@ fn main() {}
     ));
     drop(batches);
 
+    let calendar_feed = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Zelyra//Native Calendar//EN\r\nEND:VCALENDAR\r\n";
+    execute_function_with_host_services_and_capabilities_and_policies(
+        &program,
+        "enqueue_calendar",
+        vec![Value::String(calendar_feed.into())],
+        Some(database_url),
+        Some(&grants),
+        None,
+        Arc::clone(&host_services),
+    )
+    .unwrap();
+    assert_eq!(host.calls.load(Ordering::Relaxed), 2);
+    let batches = host.batches.lock().unwrap();
+    let zelyra_database::QueryValue::String(payload) = &batches[1].0[0].params[2].1 else {
+        panic!("expected a JSON mail payload");
+    };
+    let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
+    assert_eq!(payload["attachments"][0]["filename"], "meeting.ics");
+    assert_eq!(
+        payload["attachments"][0]["content_type"],
+        "text/calendar; charset=utf-8"
+    );
+    drop(batches);
+
+    let invalid_calendar = execute_function_with_host_services_and_capabilities_and_policies(
+        &program,
+        "invalid_calendar",
+        Vec::new(),
+        Some(database_url),
+        Some(&grants),
+        None,
+        Arc::clone(&host_services),
+    )
+    .unwrap_err();
+    assert!(invalid_calendar.message.contains("invalid message"));
+    assert_eq!(host.calls.load(Ordering::Relaxed), 2);
+
     let invalid = execute_function_with_host_services_and_capabilities_and_policies(
         &program,
         "invalid_recipient",
@@ -6041,7 +6086,7 @@ fn main() {}
     )
     .unwrap_err();
     assert!(invalid.message.contains("invalid message"));
-    assert_eq!(host.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(host.calls.load(Ordering::Relaxed), 2);
 
     let approved = HashSet::from([
         "Email(templates: [ReceiptMail])".to_owned(),
@@ -6058,9 +6103,9 @@ fn main() {}
     )
     .unwrap();
     let batches = host.batches.lock().unwrap();
-    assert!(batches[1].1);
-    assert_eq!(batches[1].0.len(), 1);
-    let zelyra_database::QueryValue::String(payload) = &batches[1].0[0].params[2].1 else {
+    assert!(batches[2].1);
+    assert_eq!(batches[2].0.len(), 1);
+    let zelyra_database::QueryValue::String(payload) = &batches[2].0[0].params[2].1 else {
         panic!("expected a JSON mail payload");
     };
     let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
@@ -6092,7 +6137,7 @@ fn main() {}
     )
     .unwrap_err();
     assert!(error.message.contains("Email(templates: [ReceiptMail])"));
-    assert_eq!(host.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(host.calls.load(Ordering::Relaxed), 3);
 }
 
 #[test]

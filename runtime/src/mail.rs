@@ -19,7 +19,7 @@ pub fn prepare_mail_queue_query(
 ) -> Result<zelyra_database::Query, RuntimeError> {
     if !matches!(values.len(), 3..=6) {
         return Err(RuntimeError {
-            message: "mail_queue expects recipient, subject, text body, optional HTML body, and optional PDF filename and Bytes".into(),
+            message: "mail_queue expects recipient, subject, text body, optional HTML body, and optional PDF or iCalendar attachment".into(),
             span: call_span,
         });
     }
@@ -50,12 +50,15 @@ pub fn prepare_mail_queue_query(
     };
     let attachment_storage = if let Some(start) = attachment_start {
         let filename = string_argument(start)?;
-        let bytes = match values.get(start + 1) {
-            Some(Value::Bytes(bytes)) => bytes.clone(),
+        let (content_type, bytes) = match values.get(start + 1) {
+            Some(Value::Bytes(bytes)) => ("application/pdf", bytes.clone()),
+            Some(Value::String(calendar)) => {
+                ("text/calendar; charset=utf-8", calendar.as_bytes().to_vec())
+            }
             Some(value) => {
                 return Err(RuntimeError {
                     message: format!(
-                        "mail_queue PDF attachment expects Bytes, found {}",
+                        "mail_queue attachment expects PDF Bytes or iCalendar String, found {}",
                         value.ty()
                     ),
                     span: argument_spans.get(start + 1).copied().unwrap_or(call_span),
@@ -68,16 +71,16 @@ pub fn prepare_mail_queue_query(
                 });
             }
         };
-        Some((filename, bytes))
+        Some((filename, content_type, bytes))
     } else {
         None
     };
     let attachment_refs = attachment_storage
         .as_ref()
-        .map(|(filename, bytes)| {
+        .map(|(filename, content_type, bytes)| {
             vec![MailAttachment {
                 filename,
-                content_type: "application/pdf",
+                content_type,
                 bytes,
             }]
         })
@@ -97,10 +100,10 @@ pub fn prepare_mail_queue_query(
 
     let attachments = attachment_storage
         .as_ref()
-        .map(|(filename, bytes)| {
+        .map(|(filename, content_type, bytes)| {
             vec![serde_json::json!({
                 "filename": filename,
-                "content_type": "application/pdf",
+                "content_type": content_type,
                 "content": super::base64_encode_bytes(bytes),
             })]
         })

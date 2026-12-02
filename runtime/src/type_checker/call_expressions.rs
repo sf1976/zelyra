@@ -2687,13 +2687,15 @@ impl Checker<'_> {
             if !matches!(args.len(), 3..=6) {
                 self.error(
                             span,
-                            "mail_queue expects recipient, subject, text body, optional HTML body, and optional PDF filename and Bytes",
+                    "mail_queue expects recipient, subject, text body, optional HTML body, and optional PDF or iCalendar attachment",
                         );
                 return Type::Unknown;
             }
             for (index, argument) in args.iter().enumerate() {
                 let is_pdf_argument = matches!((args.len(), index), (5, 4) | (6, 5));
+                let actual = self.check_expr(argument, scopes);
                 if is_pdf_argument
+                    && actual == Type::Bytes
                     && !matches!(
                         &argument.kind,
                         ExprKind::Call { name, .. } if name == "render_pdf"
@@ -2704,16 +2706,30 @@ impl Checker<'_> {
                         "mail_queue PDF attachments must be produced directly by render_pdf",
                     );
                 }
+                if is_pdf_argument && actual == Type::String {
+                    let filename_index = index - 1;
+                    if !matches!(
+                        &args[filename_index].kind,
+                        ExprKind::String(filename) if filename.to_ascii_lowercase().ends_with(".ics")
+                    ) {
+                        self.error(
+                            args[filename_index].span,
+                            "mail_queue iCalendar text requires a literal `.ics` filename",
+                        );
+                    }
+                }
                 if !is_pure_mail_expression(argument) {
                     self.error(
                                 argument.span,
                                 "mail_queue arguments must be values or pure expressions; PDF attachments must use render_pdf",
                             );
                 }
-                let actual = self.check_expr(argument, scopes);
-                let expected = match (args.len(), index) {
-                    (5, 4) | (6, 5) => Type::Bytes,
-                    _ => Type::String,
+                let expected = if is_pdf_argument && actual == Type::String {
+                    Type::String
+                } else if is_pdf_argument {
+                    Type::Bytes
+                } else {
+                    Type::String
                 };
                 self.expect_type(&expected, &actual, argument.span);
             }

@@ -241,16 +241,24 @@ pub fn validate_message(message: &MailMessage<'_>) -> Result<(), MailError> {
     }
     let mut attachment_bytes = 0usize;
     for attachment in message.attachments {
+        let valid_pdf = attachment.content_type == "application/pdf"
+            && attachment.bytes.starts_with(b"%PDF-")
+            && attachment.bytes.windows(5).any(|window| window == b"%%EOF");
+        let valid_icalendar = attachment.content_type == "text/calendar; charset=utf-8"
+            && attachment.filename.to_ascii_lowercase().ends_with(".ics")
+            && std::str::from_utf8(attachment.bytes).is_ok_and(|calendar| {
+                calendar.starts_with("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n")
+                    && calendar.ends_with("END:VCALENDAR\r\n")
+                    && !calendar.contains('\0')
+            });
         if attachment.filename.is_empty()
             || attachment.filename.len() > 255
             || attachment.filename.contains(['/', '\\', '\r', '\n', '\0'])
             || attachment.filename == "."
             || attachment.filename == ".."
-            || attachment.content_type != "application/pdf"
             || attachment.bytes.is_empty()
             || attachment.bytes.len() > MAX_MAIL_ATTACHMENT_BYTES
-            || !attachment.bytes.starts_with(b"%PDF-")
-            || !attachment.bytes.windows(5).any(|window| window == b"%%EOF")
+            || !(valid_pdf || valid_icalendar)
         {
             return Err(MailError::Message);
         }
@@ -458,6 +466,41 @@ mod tests {
         assert!(formatted.contains("multipart/alternative"));
         assert!(formatted.contains("filename=\"invoice-501.pdf\""));
         assert!(formatted.contains("application/pdf"));
+    }
+
+    #[test]
+    fn builds_only_well_formed_icalendar_mime_attachments() {
+        let calendar = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Zelyra//Native Calendar//EN\r\nBEGIN:VEVENT\r\nUID:meeting@example.test\r\nDTSTAMP:19700101T000000Z\r\nDTSTART:19700101T000001Z\r\nDTEND:19700101T000002Z\r\nSUMMARY:Planning\\, review\r\nDESCRIPTION:Agenda\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let attachments = [MailAttachment {
+            filename: "meeting.ics",
+            content_type: "text/calendar; charset=utf-8",
+            bytes: calendar,
+        }];
+        let message = MailMessage {
+            to: "user@example.test",
+            subject: "Meeting invitation",
+            text_body: "Please see the attached calendar event.",
+            html_body: None,
+            message_id: Some("meeting@example.test"),
+            attachments: &attachments,
+        };
+        assert_eq!(validate_message(&message), Ok(()));
+        let from = parse_mailbox("sender@example.test").unwrap();
+        let formatted =
+            String::from_utf8(build_message(&from, &message).unwrap().formatted()).unwrap();
+        assert!(formatted.contains("filename=\"meeting.ics\""));
+        assert!(formatted.contains("text/calendar; charset=utf-8"));
+
+        let invalid = [MailAttachment {
+            filename: "meeting.ics",
+            content_type: "text/calendar; charset=utf-8",
+            bytes: b"not an iCalendar feed",
+        }];
+        let invalid_message = MailMessage {
+            attachments: &invalid,
+            ..message
+        };
+        assert_eq!(validate_message(&invalid_message), Err(MailError::Message));
     }
 
     #[test]

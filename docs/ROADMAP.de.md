@@ -202,12 +202,11 @@ ist implementiert und durch positive sowie negative CLI-Tests abgesichert.
 Globale Konto-, Sitzungs-, Mitgliedschafts- und Rollenänderungen sowie der
 letzte globale/Mandantenadmin sind im Web- und Betreiberpfad transaktional
 geschützt. Produktions-Upgrade, Sperr-Lastmessung und breite HTTP-/Browser-
-Abnahme bleiben offen. Zusätzlich
-ist ein [gemeinsames E-Mail-Modul](release-plans/1.9.7-email.de.md) für SMTP,
-Relay-Adapter (u. a. Mailjet/Mailchimp Transactional), mandantengebundene
-Versandkonten, Vorlagen, Anhänge und Versandstatus eingeplant. Es baut auf der
-bestehenden Mail-/Outbox-Funktion auf und wird vor Kalenderbenachrichtigungen
-integriert; die Erweiterung ist noch nicht geliefert.
+Abnahme bleiben offen. Das gemeinsame [E-Mail-Modul](release-plans/1.9.7-email.de.md)
+ist auf SMTP, Relays, mandantengebundene Versandkonten, Vorlagen, Anhänge und
+Versandstatus ausgelegt. Die bestehende Outbox akzeptiert nun auch begrenzte,
+validierte `.ics`-Anhänge neben gerenderten PDFs. Mandantenauswahl,
+Provider-API-Adapter und Versandübersicht bleiben offen.
 
 **1.9.7 Kalenderbindung:** Der Zweig parst und typprüft jetzt einen
 verschachtelten `calendar`-Block in mandantengebundenen Termintabellen. Geprüft

@@ -130,11 +130,13 @@ rows, and output to 200 pages; characters outside its supported WinAnsi font
 are written as `?`.
 
 For mail without an HTML body, `mail_queue` takes five arguments: recipient,
-subject, text, PDF filename, and `Bytes`. With an HTML alternative it takes six
-arguments; the HTML body is fourth. Each message can contain at most one PDF of
-up to 2 MiB. Filenames cannot include paths. The outbox payload limit is 3 MiB.
-Queueing remains part of a MariaDB transaction and delivery uses the existing
-explicitly started worker:
+subject, text, filename, and content. `Bytes` must be a PDF produced by
+`render_pdf`; a `String` is allowed only with a literal `.ics` filename and is
+validated as `text/calendar`. With an HTML alternative it takes six arguments;
+the HTML body is fourth. Each message can contain at most one PDF or iCalendar
+attachment up to 2 MiB. Filenames cannot include paths. The outbox payload
+limit is 3 MiB. Queueing remains part of a MariaDB transaction and delivery
+uses the existing explicitly started worker:
 
 ```zelyra
 transaction {
@@ -145,6 +147,20 @@ transaction {
         "invoice-" + invoice.number + ".pdf",
         render_pdf("InvoicePrint", invoice)
     )
+}
+```
+
+An application can render an iCalendar attachment with the native calendar
+renderer and enqueue it in the same business transaction:
+
+```zelyra
+match calendar_icalendar_result(events, generated_at) {
+    Ok(invitation) => {
+        transaction {
+            mail_queue("customer@example.test", "Calendar events", "The calendar file is attached.", "events.ics", invitation)
+        }
+    }
+    Err(message) => { print(message) }
 }
 ```
 

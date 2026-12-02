@@ -188,10 +188,11 @@ is implemented with positive and negative CLI tests. Global account, session,
 membership and role mutations, including last-global/tenant-admin guards, now
 use transactional checks in the web and operator paths. Production upgrades,
 lock-load measurement and broad HTTP/browser acceptance remain open. A [shared email module](release-plans/1.9.7-email.en.md)
-is also planned for SMTP, relay adapters (including Mailjet/Mailchimp
-Transactional), tenant-bound delivery accounts, templates, attachments and
-delivery status. It builds on existing mail/outbox support and will be
-integrated before calendar notifications; the extension is not yet delivered.
+is planned for SMTP, relay adapters (including Mailjet/Mailchimp Transactional),
+tenant-bound delivery accounts, templates, attachments and delivery status.
+The existing outbox now accepts bounded, validated `.ics` attachments as well
+as rendered PDFs. Multi-account tenant selection, provider API adapters, and
+the native sending overview remain open.
 
 **1.9.7 calendar binding:** The branch now parses and type-checks a nested
 `calendar` mapping on tenant-scoped event tables, validating resource tenant
