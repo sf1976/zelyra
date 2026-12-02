@@ -5,19 +5,21 @@ use super::{
 };
 use futures_util::TryStreamExt;
 use object_store::{
-    aws::{AmazonS3Builder, AwsCredential, AwsCredentialProvider},
+    aws::{AmazonS3, AmazonS3Builder, AwsCredential, AwsCredentialProvider},
     client::{
         Certificate, ClientOptions, DnsError, DnsFuture, DnsResolver, StaticCredentialProvider,
     },
     path::Path as ObjectPath,
+    signer::{Method, SignedUrlOptions, Signer},
     MultipartUpload, ObjectStore, ObjectStoreExt, PutMultipartOptions,
 };
+use quick_xml::{events::Event, Reader as XmlReader};
 use sha2::{Digest, Sha256};
 use std::{
     fmt,
     fs::File,
     io::{self, Read, Write},
-    net::{IpAddr, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     path::PathBuf,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -28,6 +30,16 @@ use zeroize::Zeroize;
 
 const S3_PART_SIZE: usize = 8 * 1024 * 1024;
 const S3_MANIFEST_MAX_BYTES: u64 = 512;
+const S3_VERSIONING_RESPONSE_MAX_BYTES: usize = 16 * 1024;
+
+/// Read-only status returned by S3's GetBucketVersioning operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum S3BucketVersioningStatus {
+    /// Versioning has never been enabled for this bucket.
+    Unversioned,
+    Enabled,
+    Suspended,
+}
 
 /// Server-side S3 credentials and endpoint configuration. HTTP is allowed only
 /// for a loopback endpoint explicitly marked for local development/testing.
@@ -150,6 +162,11 @@ impl DnsResolver for PinnedEndpointResolver {
 
 pub struct S3StorageBackend {
     store: Arc<dyn ObjectStore>,
+    signer: Arc<AmazonS3>,
+    management_client: reqwest::Client,
+    endpoint_host: String,
+    endpoint_port: u16,
+    allow_http: bool,
     runtime: Arc<Runtime>,
     prefix: String,
 }
@@ -234,6 +251,11 @@ impl S3StorageBackend {
             ));
         }
         let proxy_exclusion = host.clone();
+        let endpoint_host = host.clone();
+        let endpoint_addresses = addresses
+            .iter()
+            .map(|address| SocketAddr::new(*address, port))
+            .collect::<Vec<_>>();
         let resolver = Arc::new(PinnedEndpointResolver { host, addresses });
         let mut client_options = ClientOptions::new()
             .with_allow_http(allow_http)
@@ -253,27 +275,105 @@ impl S3StorageBackend {
         if !allow_http {
             ensure_ring_crypto_provider();
         }
+        let management_client = build_s3_management_client(
+            &endpoint_host,
+            &endpoint_addresses,
+            config.root_certificate_pem.as_deref(),
+        )?;
         let credential: AwsCredentialProvider =
             Arc::new(StaticCredentialProvider::new(AwsCredential {
                 key_id: std::mem::take(&mut config.access_key_id),
                 secret_key: std::mem::take(&mut config.secret_access_key),
                 token: None,
             }));
-        let store = AmazonS3Builder::new()
-            .with_region(config.region.clone())
-            .with_bucket_name(config.bucket.clone())
-            .with_credentials(credential)
-            .with_endpoint(config.endpoint.clone())
-            .with_virtual_hosted_style_request(false)
-            .with_allow_http(allow_http)
-            .with_client_options(client_options)
-            .build()
-            .map_err(|_| FileStorageError("S3 backend configuration could not be built".into()))?;
+        let signer = Arc::new(
+            AmazonS3Builder::new()
+                .with_region(config.region.clone())
+                .with_bucket_name(config.bucket.clone())
+                .with_credentials(credential)
+                .with_endpoint(config.endpoint.clone())
+                .with_virtual_hosted_style_request(false)
+                .with_allow_http(allow_http)
+                .with_client_options(client_options)
+                .build()
+                .map_err(|_| {
+                    FileStorageError("S3 backend configuration could not be built".into())
+                })?,
+        );
         let runtime = shared_runtime()?;
+        let store: Arc<dyn ObjectStore> = signer.clone();
         Ok(Self {
-            store: Arc::new(store),
+            store,
+            signer,
+            management_client,
+            endpoint_host,
+            endpoint_port: port,
+            allow_http,
             runtime,
             prefix,
+        })
+    }
+
+    /// Reads the bucket's versioning state. This makes one signed, read-only
+    /// S3 management request and never changes bucket configuration.
+    pub fn bucket_versioning_status(&self) -> Result<S3BucketVersioningStatus, FileStorageError> {
+        let options = SignedUrlOptions::default().with_query([("versioning", "")]);
+        let signed_url = self
+            .runtime
+            .block_on(self.signer.signed_url_opts(
+                Method::GET,
+                &ObjectPath::from(""),
+                Duration::from_secs(60),
+                &options,
+            ))
+            .map_err(|_| FileStorageError("S3 bucket versioning status is unavailable".into()))?;
+        let expected_scheme = if self.allow_http { "http" } else { "https" };
+        let signed_port = signed_url.port_or_known_default();
+        if signed_url.scheme() != expected_scheme
+            || !signed_url
+                .host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case(&self.endpoint_host))
+            || signed_port != Some(self.endpoint_port)
+            || !signed_url.query_pairs().any(|(key, _)| key == "versioning")
+        {
+            return Err(FileStorageError(
+                "S3 bucket versioning status is unavailable".into(),
+            ));
+        }
+        self.runtime.block_on(async {
+            let response = self
+                .management_client
+                .get(signed_url)
+                .send()
+                .await
+                .map_err(|_| {
+                    FileStorageError("S3 bucket versioning status is unavailable".into())
+                })?;
+            if !response.status().is_success()
+                || response
+                    .content_length()
+                    .is_some_and(|size| size > S3_VERSIONING_RESPONSE_MAX_BYTES as u64)
+            {
+                return Err(FileStorageError(
+                    "S3 bucket versioning status is unavailable".into(),
+                ));
+            }
+            let mut body = Vec::new();
+            let mut stream = response.bytes_stream();
+            while let Some(chunk) = stream.try_next().await.map_err(|_| {
+                FileStorageError("S3 bucket versioning status is unavailable".into())
+            })? {
+                let new_len = body
+                    .len()
+                    .checked_add(chunk.len())
+                    .filter(|length| *length <= S3_VERSIONING_RESPONSE_MAX_BYTES)
+                    .ok_or_else(|| {
+                        FileStorageError("S3 bucket versioning response is too large".into())
+                    })?;
+                body.reserve(new_len - body.len());
+                body.extend_from_slice(&chunk);
+            }
+            parse_s3_bucket_versioning_status(&body)
         })
     }
 
@@ -298,6 +398,205 @@ impl S3StorageBackend {
         };
         ObjectPath::parse(&key)
             .map_err(|_| FileStorageError("S3 object reference is invalid".into()))
+    }
+}
+
+fn build_s3_management_client(
+    endpoint_host: &str,
+    endpoint_addresses: &[SocketAddr],
+    root_certificate_pem: Option<&str>,
+) -> Result<reqwest::Client, FileStorageError> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30));
+    if endpoint_host.parse::<IpAddr>().is_err() {
+        builder = builder.resolve_to_addrs(endpoint_host, endpoint_addresses);
+    }
+    if let Some(pem) = root_certificate_pem {
+        let certificate = reqwest::Certificate::from_pem(pem.as_bytes())
+            .map_err(|_| FileStorageError("S3 root certificate is invalid".into()))?;
+        builder = builder.add_root_certificate(certificate);
+    }
+    builder
+        .build()
+        .map_err(|_| FileStorageError("S3 management client could not be built".into()))
+}
+
+fn parse_s3_bucket_versioning_status(
+    body: &[u8],
+) -> Result<S3BucketVersioningStatus, FileStorageError> {
+    let mut reader = XmlReader::from_reader(io::Cursor::new(body));
+    reader.config_mut().trim_text(true);
+    let mut buffer = Vec::new();
+    let mut root_seen = false;
+    let mut root_complete = false;
+    let mut depth = 0_usize;
+    let mut status_seen = false;
+    let mut status_depth = None;
+    let mut mfa_delete_seen = false;
+    let mut mfa_delete_depth = None;
+    let mut status_text = String::new();
+
+    loop {
+        match reader.read_event_into(&mut buffer) {
+            Ok(Event::Start(event)) => {
+                let name = event.local_name();
+                if !root_seen {
+                    if name.as_ref() != b"VersioningConfiguration" {
+                        return Err(FileStorageError(
+                            "S3 bucket versioning response is invalid".into(),
+                        ));
+                    }
+                    root_seen = true;
+                    depth = 1;
+                } else if root_complete
+                    || depth == 0
+                    || status_depth.is_some()
+                    || mfa_delete_depth.is_some()
+                {
+                    return Err(FileStorageError(
+                        "S3 bucket versioning response is invalid".into(),
+                    ));
+                } else {
+                    if depth == 1 && name.as_ref() != b"Status" && name.as_ref() != b"MfaDelete" {
+                        return Err(FileStorageError(
+                            "S3 bucket versioning response is invalid".into(),
+                        ));
+                    }
+                    if depth == 1 && name.as_ref() == b"Status" {
+                        if status_seen {
+                            return Err(FileStorageError(
+                                "S3 bucket versioning response is invalid".into(),
+                            ));
+                        }
+                        status_seen = true;
+                        status_depth = Some(depth + 1);
+                    }
+                    if depth == 1 && name.as_ref() == b"MfaDelete" {
+                        if mfa_delete_seen {
+                            return Err(FileStorageError(
+                                "S3 bucket versioning response is invalid".into(),
+                            ));
+                        }
+                        mfa_delete_seen = true;
+                        mfa_delete_depth = Some(depth + 1);
+                    }
+                    depth += 1;
+                }
+            }
+            Ok(Event::Empty(event)) => {
+                let name = event.local_name();
+                if !root_seen {
+                    if name.as_ref() != b"VersioningConfiguration" {
+                        return Err(FileStorageError(
+                            "S3 bucket versioning response is invalid".into(),
+                        ));
+                    }
+                    root_seen = true;
+                    root_complete = true;
+                } else if root_complete
+                    || depth == 0
+                    || status_depth.is_some()
+                    || mfa_delete_depth.is_some()
+                {
+                    return Err(FileStorageError(
+                        "S3 bucket versioning response is invalid".into(),
+                    ));
+                } else if depth == 1 {
+                    if name.as_ref() != b"Status" && name.as_ref() != b"MfaDelete" {
+                        return Err(FileStorageError(
+                            "S3 bucket versioning response is invalid".into(),
+                        ));
+                    }
+                    if name.as_ref() == b"Status" {
+                        if status_seen {
+                            return Err(FileStorageError(
+                                "S3 bucket versioning response is invalid".into(),
+                            ));
+                        }
+                        status_seen = true;
+                        status_text.clear();
+                    }
+                    if name.as_ref() == b"MfaDelete" {
+                        if mfa_delete_seen {
+                            return Err(FileStorageError(
+                                "S3 bucket versioning response is invalid".into(),
+                            ));
+                        }
+                        mfa_delete_seen = true;
+                    }
+                }
+            }
+            Ok(Event::Text(event)) => {
+                let text = event.decode().map_err(|_| {
+                    FileStorageError("S3 bucket versioning response is invalid".into())
+                })?;
+                if status_depth.is_some() {
+                    status_text.push_str(&text);
+                } else if mfa_delete_depth.is_none() && !text.trim().is_empty() {
+                    return Err(FileStorageError(
+                        "S3 bucket versioning response is invalid".into(),
+                    ));
+                }
+            }
+            Ok(Event::End(event)) => {
+                let name = event.local_name();
+                if depth == 0 {
+                    return Err(FileStorageError(
+                        "S3 bucket versioning response is invalid".into(),
+                    ));
+                }
+                if status_depth == Some(depth) && name.as_ref() == b"Status" {
+                    status_depth = None;
+                }
+                if mfa_delete_depth == Some(depth) && name.as_ref() == b"MfaDelete" {
+                    mfa_delete_depth = None;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    root_complete = true;
+                }
+            }
+            Ok(Event::DocType(_)) => {
+                return Err(FileStorageError(
+                    "S3 bucket versioning response is invalid".into(),
+                ));
+            }
+            Ok(Event::CData(_) | Event::GeneralRef(_)) => {
+                return Err(FileStorageError(
+                    "S3 bucket versioning response is invalid".into(),
+                ));
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(_) => {
+                return Err(FileStorageError(
+                    "S3 bucket versioning response is invalid".into(),
+                ));
+            }
+        }
+        buffer.clear();
+    }
+
+    if !root_seen
+        || !root_complete
+        || depth != 0
+        || status_depth.is_some()
+        || mfa_delete_depth.is_some()
+    {
+        return Err(FileStorageError(
+            "S3 bucket versioning response is invalid".into(),
+        ));
+    }
+    match (status_seen, status_text.trim()) {
+        (false, "") => Ok(S3BucketVersioningStatus::Unversioned),
+        (true, "Enabled") => Ok(S3BucketVersioningStatus::Enabled),
+        (true, "Suspended") => Ok(S3BucketVersioningStatus::Suspended),
+        _ => Err(FileStorageError(
+            "S3 bucket versioning response is invalid".into(),
+        )),
     }
 }
 
@@ -794,6 +1093,8 @@ mod tests {
     use object_store::memory::InMemory;
     use std::collections::HashSet;
     use std::io::Cursor;
+    use std::net::TcpListener;
+    use std::thread;
 
     #[test]
     fn configured_endpoint_dns_is_pinned_and_host_bound() {
@@ -808,6 +1109,92 @@ mod tests {
         assert!(runtime
             .block_on(resolver.resolve("attacker.example.test"))
             .is_err());
+    }
+
+    #[test]
+    fn bucket_versioning_status_parser_accepts_only_known_states() {
+        assert_eq!(
+            parse_s3_bucket_versioning_status(
+                br#"<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>"#
+            )
+            .unwrap(),
+            S3BucketVersioningStatus::Enabled
+        );
+        assert_eq!(
+            parse_s3_bucket_versioning_status(
+                br#"<VersioningConfiguration><Status>Suspended</Status><MfaDelete>Disabled</MfaDelete></VersioningConfiguration>"#
+            )
+            .unwrap(),
+            S3BucketVersioningStatus::Suspended
+        );
+        assert_eq!(
+            parse_s3_bucket_versioning_status(b"<VersioningConfiguration/>").unwrap(),
+            S3BucketVersioningStatus::Unversioned
+        );
+        assert_eq!(
+            parse_s3_bucket_versioning_status(
+                b"<VersioningConfiguration></VersioningConfiguration>"
+            )
+            .unwrap(),
+            S3BucketVersioningStatus::Unversioned
+        );
+        for invalid in [
+            b"<Other><Status>Enabled</Status></Other>".as_slice(),
+            b"<VersioningConfiguration><Status>unknown</Status></VersioningConfiguration>",
+            b"<VersioningConfiguration><Status/></VersioningConfiguration>",
+            b"<VersioningConfiguration><Status>Enabled</Status><Status>Suspended</Status></VersioningConfiguration>",
+            b"<VersioningConfiguration/>trailing text",
+            b"<!DOCTYPE x [<!ENTITY x SYSTEM 'file:///etc/passwd'>]><VersioningConfiguration><Status>&x;</Status></VersioningConfiguration>",
+        ] {
+            assert!(parse_s3_bucket_versioning_status(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn bucket_versioning_status_uses_a_signed_read_only_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local S3 test endpoint");
+        let endpoint_port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut connection, _) = listener.accept().expect("accept versioning request");
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = connection.read(&mut chunk).expect("read HTTP request");
+                assert_ne!(count, 0, "request ended before HTTP headers");
+                request.extend_from_slice(&chunk[..count]);
+                assert!(request.len() < 16 * 1024, "request headers exceeded limit");
+            }
+            let request = String::from_utf8(request).expect("HTTP request is ASCII/UTF-8");
+            connection
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: 75\r\nConnection: close\r\n\r\n<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
+                )
+                .expect("send S3 versioning response");
+            request
+        });
+        let endpoint = format!("http://127.0.0.1:{endpoint_port}");
+        let backend = S3StorageBackend::new(
+            S3StorageConfig::new(
+                endpoint,
+                "us-east-1",
+                "test-bucket",
+                "test-access-key",
+                "test-secret-key",
+            )
+            .with_private_endpoint_access(true)
+            .with_local_http(true),
+        )
+        .expect("configure isolated local S3 client");
+
+        assert_eq!(
+            backend.bucket_versioning_status().unwrap(),
+            S3BucketVersioningStatus::Enabled
+        );
+        let request = server.join().expect("local S3 server completed");
+        let request_line = request.lines().next().expect("HTTP request line");
+        assert!(request_line.starts_with("GET /test-bucket/?"));
+        assert!(request_line.contains("versioning="));
+        assert!(request_line.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
     }
 
     #[test]
@@ -852,6 +1239,26 @@ mod tests {
     fn object_storage_file_ref_contract_stages_verifies_and_deletes() {
         let backend = S3StorageBackend {
             store: Arc::new(InMemory::new()),
+            signer: Arc::new(
+                AmazonS3Builder::new()
+                    .with_region("us-east-1")
+                    .with_bucket_name("test-bucket")
+                    .with_access_key_id("test-access-key")
+                    .with_secret_access_key("test-secret-key")
+                    .with_endpoint("http://127.0.0.1:19090")
+                    .with_allow_http(true)
+                    .build()
+                    .expect("configure test S3 signer"),
+            ),
+            management_client: build_s3_management_client(
+                "127.0.0.1",
+                &["127.0.0.1:19090".parse().unwrap()],
+                None,
+            )
+            .expect("configure test S3 management client"),
+            endpoint_host: "127.0.0.1".into(),
+            endpoint_port: 19090,
+            allow_http: true,
             runtime: shared_runtime().expect("storage runtime"),
             prefix: "zelyra".into(),
         };
@@ -945,6 +1352,12 @@ mod tests {
             .stage_upload(29, &mut reader, 1024, &["application/pdf".into()])
             .expect("stage PDF in local S3 service");
         let expected = staged.metadata().clone();
+        assert!(matches!(
+            backend.bucket_versioning_status(),
+            Ok(S3BucketVersioningStatus::Unversioned
+                | S3BucketVersioningStatus::Enabled
+                | S3BucketVersioningStatus::Suspended)
+        ));
         let published = staged.publish().expect("publish S3 FileRef");
         assert_eq!(published, expected);
         let mut verified = backend

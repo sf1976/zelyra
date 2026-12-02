@@ -130,9 +130,11 @@ business applications at each stage:
 
 **1.9.7 storage:** The [shared storage module](release-plans/1.9.7-storage.en.md)
 has a backend-neutral FileRef contract, a streaming local backend, server-owned
-tenant mapping and a basic S3-compatible backend for private FileRefs. S3
-versioning/Object Lock, additional S3 acceptance services, SFTP, HTTPS WebDAV,
-FTPS, explicit legacy FTP and optional `rclone` remain open. `zelyra serve` can
+tenant mapping and a basic S3-compatible backend for private FileRefs. The S3
+bucket's versioning status can be read without changing it; actual object
+versioning and Object Lock remain open. Additional S3 acceptance services,
+SFTP, HTTPS WebDAV, FTPS, explicit legacy FTP and optional `rclone` remain open.
+`zelyra serve` can
 select one server-owned S3 account from environment settings; separate accounts
 by tenant remain open. Acceptance also covers transfer states, backup/restore
 and privacy requirements; see the linked plan for verified capabilities and limits.

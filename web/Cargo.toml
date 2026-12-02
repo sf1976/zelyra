@@ -25,7 +25,9 @@ url.workspace = true
 mime.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
+quick-xml.workspace = true
 object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
+reqwest.workspace = true
 rustls.workspace = true
 tokio.workspace = true
 
