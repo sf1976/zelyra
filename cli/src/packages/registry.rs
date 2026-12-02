@@ -771,6 +771,7 @@ fn search_command(args: &mut impl Iterator<Item = String>) -> Result<String, Str
         return Err("usage: zelyra package search <registry-index-url> [name-filter]".into());
     }
     let registry_url = parse_registry_url(&registry_text)?;
+    zelyra_runtime::initialize_tls_crypto_provider();
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
         .max_redirects(0)
@@ -1180,6 +1181,7 @@ fn add_command(args: &mut impl Iterator<Item = String>, updating: bool) -> Resul
     let alias = alias.ok_or_else(|| format!("package {action} requires `--as <alias>`"))?;
     validate_dependency_alias(&alias)?;
     let registry_url = parse_registry_url(&registry_text)?;
+    zelyra_runtime::initialize_tls_crypto_provider();
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
         .max_redirects(0)
@@ -2422,6 +2424,7 @@ fn fetch_limited_before(
     if remaining.is_zero() {
         return Err("package update plan exceeded its five-minute download limit".into());
     }
+    zelyra_runtime::initialize_tls_crypto_provider();
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(remaining))
         .max_redirects(0)

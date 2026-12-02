@@ -117,6 +117,7 @@ pub(super) fn suggest(
         .unwrap_or("");
     validate_input(instruction, selection)?;
     let payload = chat_payload(&config.model, instruction, selection);
+    zelyra_runtime::initialize_tls_crypto_provider();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
         .max_redirects(0)

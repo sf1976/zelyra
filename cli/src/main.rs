@@ -14652,5 +14652,6 @@ fn form_command(mut args: impl Iterator<Item = String>) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    zelyra_runtime::initialize_tls_crypto_provider();
     command_dispatch::run()
 }

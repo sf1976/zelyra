@@ -9,6 +9,7 @@ use lettre::{
     transport::smtp::client::{Certificate, Tls, TlsParameters},
     Message, SmtpTransport, Transport,
 };
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const MAX_MAIL_BODY_BYTES: usize = 64 * 1024;
@@ -118,6 +119,9 @@ impl SmtpClient {
         if ca_certificate_pem.is_some() && security == SmtpSecurity::LocalPlaintext {
             return Err(MailError::Configuration);
         }
+        if security != SmtpSecurity::LocalPlaintext {
+            ensure_ring_crypto_provider();
+        }
         let mut builder = if let Some(ca_certificate_pem) = ca_certificate_pem {
             let certificate = parse_ca_certificate(ca_certificate_pem)?;
             let tls = TlsParameters::builder(host.to_owned())
@@ -159,6 +163,13 @@ impl SmtpClient {
             .map(|_| ())
             .map_err(|_| MailError::Delivery)
     }
+}
+
+fn ensure_ring_crypto_provider() {
+    static INSTALLATION: OnceLock<()> = OnceLock::new();
+    INSTALLATION.get_or_init(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
 }
 
 fn build_message(from: &Mailbox, message: &MailMessage<'_>) -> Result<Message, MailError> {

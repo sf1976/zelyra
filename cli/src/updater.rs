@@ -88,6 +88,7 @@ fn update(check_only: bool) -> Result<(), String> {
     let (binary_url, checksum_url) = release_asset_urls(&release, target)?;
 
     println!("Updating Zelyra {current} to {}…", release.version);
+    zelyra_runtime::initialize_tls_crypto_provider();
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
         .max_redirects(5)
@@ -115,6 +116,7 @@ fn update(check_only: bool) -> Result<(), String> {
 }
 
 fn fetch_latest_release() -> Result<LatestRelease, String> {
+    zelyra_runtime::initialize_tls_crypto_provider();
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
         .max_redirects(5)

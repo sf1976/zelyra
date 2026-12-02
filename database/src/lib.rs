@@ -5639,6 +5639,7 @@ fn build_postgres_pool(
         let manager = PostgresConnectionManager::new(config, NoTls);
         return build_postgres_pool_inner(manager, settings).map(PostgresPool::Plain);
     }
+    ensure_ring_crypto_provider();
     config.ssl_mode(SslMode::Require);
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -5711,6 +5712,9 @@ fn build_mariadb_pool(
         message: "MariaDB URL has an invalid TCP port".into(),
     })?;
     let ssl_opts = tls.ssl_opts_for_host(&connection.host);
+    if ssl_opts.is_some() {
+        ensure_ring_crypto_provider();
+    }
     let options = OptsBuilder::new()
         .ip_or_hostname(Some(connection.host))
         .tcp_port(port)
@@ -5745,6 +5749,16 @@ fn build_mariadb_pool(
         .map_err(|_| DatabaseError {
             message: "could not initialize the MariaDB connection pool".into(),
         })
+}
+
+fn ensure_ring_crypto_provider() {
+    static INSTALLATION: OnceLock<()> = OnceLock::new();
+    INSTALLATION.get_or_init(|| {
+        // Storage's AWS client enables aws-lc-rs; Zelyra's database TLS and
+        // existing HTTPS clients use ring. Install one process default before
+        // starting a TLS connection so Rustls never has to guess between them.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
 }
 
 fn mysql_timeout_statement(mysql: bool, seconds: f64) -> Result<String, DatabaseError> {

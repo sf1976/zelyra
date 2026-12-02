@@ -248,6 +248,9 @@ impl S3StorageBackend {
                 .map_err(|_| FileStorageError("S3 root certificate is invalid".into()))?;
             client_options = client_options.with_root_certificate(certificate);
         }
+        if !allow_http {
+            ensure_ring_crypto_provider();
+        }
         let credential: AwsCredentialProvider =
             Arc::new(StaticCredentialProvider::new(AwsCredential {
                 key_id: std::mem::take(&mut config.access_key_id),
@@ -636,6 +639,15 @@ fn shared_runtime() -> Result<Arc<Runtime>, FileStorageError> {
         .map_err(|_| FileStorageError("S3 async runtime could not be initialized".into()))
 }
 
+fn ensure_ring_crypto_provider() {
+    static INSTALLATION: OnceLock<()> = OnceLock::new();
+    INSTALLATION.get_or_init(|| {
+        // The AWS S3 client enables aws-lc-rs while the rest of Zelyra uses
+        // ring. Select Zelyra's established provider before a TLS client is built.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 fn resolve_endpoint(host: &str, port: u16) -> Result<Vec<IpAddr>, FileStorageError> {
     if let Ok(address) = host.parse::<IpAddr>() {
         return Ok(vec![address]);
@@ -707,6 +719,23 @@ mod tests {
         assert!(runtime
             .block_on(resolver.resolve("attacker.example.test"))
             .is_err());
+    }
+
+    #[test]
+    fn https_backend_setup_installs_the_shared_rustls_provider() {
+        let backend = S3StorageBackend::new(
+            S3StorageConfig::new(
+                "https://127.0.0.1:19090",
+                "us-east-1",
+                "business-files",
+                "test-access-key",
+                "test-secret-key",
+            )
+            .with_private_endpoint_access(true),
+        )
+        .expect("configure HTTPS S3 client without starting a network request");
+        assert!(backend.capabilities().streaming_writes);
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
     }
 
     #[test]

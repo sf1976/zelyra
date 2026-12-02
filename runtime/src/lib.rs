@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use zelyra_ast::temporal::{
     date_epoch_days, epoch_days_date, format_timestamp_utc, timestamp_bounds_millis, valid_date,
     valid_time,
@@ -15,6 +15,16 @@ pub use host::{
     DatabaseTransactionQueryFn, HostFileMetadata, HostHttpResponse, HostProcessResult,
     HostServices, SystemHostServices, HOST_SERVICES_API_VERSION,
 };
+
+/// Select Zelyra's established Rustls crypto provider before a process builds
+/// any TLS client. S3-compatible storage also enables aws-lc-rs, so leaving the
+/// provider unset would make Rustls panic when multiple providers are present.
+pub fn initialize_tls_crypto_provider() {
+    static INSTALLATION: OnceLock<()> = OnceLock::new();
+    INSTALLATION.get_or_init(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
 
 const BASE64_CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
@@ -629,6 +639,7 @@ pub fn execute_http_request_with_host(
     network_policy: Option<&NetworkPolicy>,
     host_services: &dyn HostServices,
 ) -> Result<HostHttpResponse, String> {
+    initialize_tls_crypto_provider();
     if !matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD") {
         return Err(format!("http_request does not support method `{method}`"));
     }
