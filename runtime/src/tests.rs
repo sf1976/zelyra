@@ -1906,6 +1906,93 @@ fn main() {}
 }
 
 #[test]
+fn calendar_icalendar_feed_escapes_text_folds_utf8_and_rejects_duplicate_uids() {
+    let source = r#"
+fn render(events: List<Tuple<String, Timestamp, Timestamp, String, String>>, generated_at: Timestamp) -> Result<String, String> {
+    return calendar_icalendar_result(events, generated_at)
+}
+fn main() {}
+"#;
+    let program = parse(&lex(source).unwrap()).unwrap();
+    check(&program).expect("iCalendar feed input has a checked tuple signature");
+    let event = |uid: &str, summary: &str, description: &str| {
+        Value::Tuple(vec![
+            Value::String(uid.into()),
+            Value::Timestamp(1_000),
+            Value::Timestamp(2_000),
+            Value::String(summary.into()),
+            Value::String(description.into()),
+        ])
+    };
+    let feed = execute_function(
+        &program,
+        "render",
+        vec![
+            Value::Array(vec![event(
+                "appointment-1@example.test",
+                "Review, v1; \\slot\nNext",
+                "line one\r\nline two",
+            )]),
+            Value::Timestamp(0),
+        ],
+        None,
+    )
+    .unwrap();
+    let Value::Result(Ok(feed)) = feed else {
+        panic!("expected a generated iCalendar feed, got {feed:?}");
+    };
+    let Value::String(feed) = *feed else {
+        panic!("iCalendar feed result must contain a String");
+    };
+    assert!(feed.starts_with(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Zelyra//Native Calendar//EN\r\n"
+    ));
+    assert!(feed.contains("DTSTAMP:19700101T000000Z\r\n"));
+    assert!(feed.contains("DTSTART:19700101T000001Z\r\n"));
+    assert!(feed.contains("DTEND:19700101T000002Z\r\n"));
+    assert!(feed.contains("SUMMARY:Review\\, v1\\; \\\\slot\\nNext\r\n"));
+    assert!(feed.contains("DESCRIPTION:line one\\nline two\r\n"));
+    assert!(feed.ends_with("END:VCALENDAR\r\n"));
+    assert!(!feed.contains("\r\nNext"));
+
+    let long_feed = execute_function(
+        &program,
+        "render",
+        vec![
+            Value::Array(vec![event("long@example.test", &"ü".repeat(80), "")]),
+            Value::Timestamp(0),
+        ],
+        None,
+    )
+    .unwrap();
+    let Value::Result(Ok(long_feed)) = long_feed else {
+        panic!("expected a folded iCalendar feed");
+    };
+    let Value::String(long_feed) = *long_feed else {
+        panic!("iCalendar feed result must contain a String");
+    };
+    assert!(long_feed.contains("\r\n "));
+    assert!(long_feed
+        .split("\r\n")
+        .filter(|line| !line.is_empty())
+        .all(|line| line.len() <= 75));
+
+    let duplicate = pure_builtins::execute_pure_builtin(
+        "calendar_icalendar_result",
+        vec![
+            Value::Array(vec![
+                event("duplicate", "one", ""),
+                event("duplicate", "two", ""),
+            ]),
+            Value::Timestamp(0),
+        ],
+        Span::default(),
+    )
+    .unwrap();
+    assert!(matches!(duplicate, Value::Result(Err(_))));
+}
+
+#[test]
 fn calendar_declaration_checks_tenant_resource_time_and_state_bindings() {
     let source = r#"
 type TenantId = Id

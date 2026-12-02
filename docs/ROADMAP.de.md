@@ -233,7 +233,10 @@ Transaktionssnapshots abgewiesen. `calendar_capacity_available_result` prüft
 übergebene Intervalle gegen eine Kapazität, wobei jedes Ereignis eine Einheit
 zählt; persistierte und gewichtete Kapazitätsdaten fehlen noch. Persistente
 Wochenpläne/Ausnahmen, vollständige atomare Buchung mit Idempotenz, Ansichten,
-öffentliche Tokens, iCalendar-Erzeugung und Provideradapter bleiben offen.
+öffentliche Tokens und Provideradapter bleiben offen. `calendar_icalendar_result`
+rendert autorisierte UTC-Ereignistupel als begrenzten RFC-5545-Text mit
+escaped TEXT-Werten und UTF-8-sicherer 75-Oktett-Faltung; API-Autorisierung und
+Feed-Token-Lebenszyklus fehlen weiterhin.
 
 ### Zusätzliche verbindliche 2.0.0-Gate: Projektinitialisierung & Datenbankkonfiguration
 

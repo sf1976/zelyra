@@ -8,6 +8,9 @@ use chrono::{
 const MAX_CALENDAR_AVAILABILITY_DAYS: i64 = 366;
 const MAX_CALENDAR_AVAILABILITY_RULES: usize = 1_000;
 const MAX_CALENDAR_DATE_EXCEPTIONS: usize = 366;
+const MAX_ICALENDAR_EVENTS: usize = 10_000;
+const MAX_ICALENDAR_TEXT_BYTES: usize = 16 * 1024;
+const MAX_ICALENDAR_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
 fn builtin_error(span: Span, message: impl Into<String>) -> RuntimeError {
     RuntimeError {
@@ -122,6 +125,7 @@ pub fn is_pure_builtin(name: &str) -> bool {
             | "resolve_local_datetime_result"
             | "calendar_free_windows_result"
             | "calendar_capacity_available_result"
+            | "calendar_icalendar_result"
             | "calendar_weekly_windows_result"
             | "date_add_days_result"
             | "date_add_months_result"
@@ -222,6 +226,24 @@ pub fn execute_pure_builtin(
                     .map_err(|message| Box::new(Value::String(message))),
             ))
         }
+        "calendar_icalendar_result" if arguments.len() == 2 => {
+            let result = match arguments.as_slice() {
+                [Value::Array(events), Value::Timestamp(generated_at)] => {
+                    calendar_icalendar(events, *generated_at).map(Value::String)
+                }
+                [events, generated_at] => Err(format!(
+                    "calendar_icalendar_result expects (String, Timestamp, Timestamp, String, String)[] and a generated-at Timestamp; found {} and {}",
+                    events.ty(),
+                    generated_at.ty()
+                )),
+                _ => unreachable!("the arity guard ensures two arguments"),
+            };
+            Ok(Value::Result(
+                result
+                    .map(Box::new)
+                    .map_err(|message| Box::new(Value::String(message))),
+            ))
+        }
         "calendar_weekly_windows_result" if arguments.len() == 6 => {
             let result = match arguments.as_slice() {
                 [
@@ -277,6 +299,10 @@ pub fn execute_pure_builtin(
         "calendar_capacity_available_result" => Err(builtin_error(
             span,
             "calendar_capacity_available_result expects five arguments and no type arguments",
+        )),
+        "calendar_icalendar_result" => Err(builtin_error(
+            span,
+            "calendar_icalendar_result expects two arguments and no type arguments",
         )),
         "resolve_local_datetime_result" if arguments.len() == 4 => {
             let result = match arguments.as_slice() {
@@ -2111,6 +2137,155 @@ fn calendar_capacity_available(
         }
     }
     Ok(true)
+}
+
+/// Builds a bounded read-only iCalendar feed. Input events use UTC timestamps
+/// and caller-supplied stable UIDs; text fields are escaped and UTF-8 lines are
+/// folded to the RFC 5545 recommended octet length.
+fn calendar_icalendar(events: &[Value], generated_at: i64) -> Result<String, String> {
+    let Some((minimum_timestamp, maximum_timestamp)) = timestamp_bounds_millis() else {
+        return Err("supported UTC timestamp bounds are unavailable".into());
+    };
+    if !(minimum_timestamp..=maximum_timestamp).contains(&generated_at) {
+        return Err("calendar feed timestamp must be a valid UTC instant".into());
+    }
+    if events.len() > MAX_ICALENDAR_EVENTS {
+        return Err(format!(
+            "calendar feed exceeds the limit of {MAX_ICALENDAR_EVENTS} events"
+        ));
+    }
+    let generated_at = format_ical_utc_timestamp(generated_at)?;
+    let mut parsed_events = Vec::with_capacity(events.len());
+    let mut seen_uids = std::collections::HashSet::with_capacity(events.len());
+    for (index, event) in events.iter().enumerate() {
+        let Value::Tuple(fields) = event else {
+            return Err(format!(
+                "calendar feed event {} must be a (String, Timestamp, Timestamp, String, String) tuple",
+                index + 1
+            ));
+        };
+        let [Value::String(uid), Value::Timestamp(start), Value::Timestamp(end), Value::String(summary), Value::String(description)] =
+            fields.as_slice()
+        else {
+            return Err(format!(
+                "calendar feed event {} must be a (String, Timestamp, Timestamp, String, String) tuple",
+                index + 1
+            ));
+        };
+        if uid.trim().is_empty() || uid.len() > 1_024 {
+            return Err(format!(
+                "calendar feed event {} must have a non-empty UID up to 1024 bytes",
+                index + 1
+            ));
+        }
+        if !seen_uids.insert(uid.as_str()) {
+            return Err("calendar feed event UIDs must be unique".into());
+        }
+        if !(minimum_timestamp..=maximum_timestamp).contains(start)
+            || !(minimum_timestamp..=maximum_timestamp).contains(end)
+            || start >= end
+        {
+            return Err(format!(
+                "calendar feed event {} must have a non-empty, valid UTC interval",
+                index + 1
+            ));
+        }
+        if summary.len() > MAX_ICALENDAR_TEXT_BYTES || description.len() > MAX_ICALENDAR_TEXT_BYTES
+        {
+            return Err(format!(
+                "calendar feed event {} text exceeds the 16 KiB limit",
+                index + 1
+            ));
+        }
+        parsed_events.push((
+            uid.clone(),
+            *start,
+            *end,
+            escape_ical_text(summary)?,
+            escape_ical_text(description)?,
+        ));
+    }
+    parsed_events.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+
+    let mut output = String::new();
+    for line in [
+        "BEGIN:VCALENDAR".to_owned(),
+        "VERSION:2.0".to_owned(),
+        "PRODID:-//Zelyra//Native Calendar//EN".to_owned(),
+        "CALSCALE:GREGORIAN".to_owned(),
+    ] {
+        append_ical_line(&mut output, &line)?;
+    }
+    for (uid, start, end, summary, description) in parsed_events {
+        for line in [
+            "BEGIN:VEVENT".to_owned(),
+            format!("UID:{}", escape_ical_text(&uid)?),
+            format!("DTSTAMP:{generated_at}"),
+            format!("DTSTART:{}", format_ical_utc_timestamp(start)?),
+            format!("DTEND:{}", format_ical_utc_timestamp(end)?),
+            format!("SUMMARY:{summary}"),
+            format!("DESCRIPTION:{description}"),
+            "END:VEVENT".to_owned(),
+        ] {
+            append_ical_line(&mut output, &line)?;
+        }
+    }
+    append_ical_line(&mut output, "END:VCALENDAR")?;
+    Ok(output)
+}
+
+fn escape_ical_text(value: &str) -> Result<String, String> {
+    let mut escaped = String::with_capacity(value.len());
+    let mut characters = value.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            ';' => escaped.push_str("\\;"),
+            ',' => escaped.push_str("\\,"),
+            '\r' => {
+                if characters.peek() == Some(&'\n') {
+                    characters.next();
+                }
+                escaped.push_str("\\n");
+            }
+            '\n' => escaped.push_str("\\n"),
+            control if control.is_control() => {
+                return Err("calendar feed text contains an unsupported control character".into());
+            }
+            other => escaped.push(other),
+        }
+    }
+    Ok(escaped)
+}
+
+fn format_ical_utc_timestamp(timestamp: i64) -> Result<String, String> {
+    chrono::DateTime::<Utc>::from_timestamp_millis(timestamp)
+        .map(|value| value.format("%Y%m%dT%H%M%SZ").to_string())
+        .ok_or_else(|| "calendar feed timestamp is outside the supported UTC range".into())
+}
+
+fn append_ical_line(output: &mut String, line: &str) -> Result<(), String> {
+    let mut folded = String::with_capacity(line.len().saturating_add(16));
+    let mut current_octets = 0usize;
+    for character in line.chars() {
+        let width = character.len_utf8();
+        if current_octets + width > 75 {
+            folded.push_str("\r\n ");
+            current_octets = 1;
+        }
+        folded.push(character);
+        current_octets += width;
+    }
+    folded.push_str("\r\n");
+    if output
+        .len()
+        .checked_add(folded.len())
+        .is_none_or(|length| length > MAX_ICALENDAR_OUTPUT_BYTES)
+    {
+        return Err("calendar feed exceeds the 8 MiB output limit".into());
+    }
+    output.push_str(&folded);
+    Ok(())
 }
 
 /// Expands tenant-provided weekly local-time rules and date overrides into

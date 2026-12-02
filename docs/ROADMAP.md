@@ -212,8 +212,10 @@ isolation levels are rejected to prevent a stale snapshot. A pure
 `calendar_capacity_available_result` checks caller-supplied intervals against
 capacity, with each event counting as one unit; persistent and weighted
 capacity data still need implementation. Persistent schedules, complete atomic
-booking with idempotency, views, public tokens, iCalendar generation, and
-provider adapters remain open.
+booking with idempotency, views, public tokens, and provider adapters remain
+open. `calendar_icalendar_result` renders caller-authorized UTC event tuples
+into bounded RFC 5545 text with escaped TEXT values and 75-octet UTF-8-safe
+folding; endpoint authorization and feed-token lifecycle remain open.
 
 ### Additional Binding 2.0.0 Gate: Project Initialization & Database Configuration
 

@@ -2404,6 +2404,29 @@ impl Checker<'_> {
             self.expect_type(&Type::Int, &capacity, args[3].span);
             self.expect_type(&Type::Int, &requested_units, args[4].span);
             Type::Result(Box::new(Type::Bool), Box::new(Type::String))
+        } else if name == "calendar_icalendar_result" {
+            if !type_args.is_empty() || args.len() != 2 {
+                self.error(
+                    span,
+                    "calendar_icalendar_result expects (String, Timestamp, Timestamp, String, String)[], generated-at Timestamp, and no type arguments",
+                );
+                return Type::Unknown;
+            }
+            let events = self.check_expr(&args[0], scopes);
+            let generated_at = self.check_expr(&args[1], scopes);
+            self.expect_type(
+                &Type::Array(Box::new(Type::Tuple(vec![
+                    Type::String,
+                    Type::Timestamp,
+                    Type::Timestamp,
+                    Type::String,
+                    Type::String,
+                ]))),
+                &events,
+                args[0].span,
+            );
+            self.expect_type(&Type::Timestamp, &generated_at, args[1].span);
+            Type::Result(Box::new(Type::String), Box::new(Type::String))
         } else if name == "calendar_weekly_windows_result" {
             if !type_args.is_empty() || args.len() != 6 {
                 self.error(

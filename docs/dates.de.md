@@ -107,6 +107,15 @@ belegen nicht gleichzeitig Kapazität. Das pure Builtin akzeptiert höchstens
 Rechte. Kapazität und Termine müssen zuvor aus dem autorisierten Mandanten- und
 Ressourcenkontext geladen worden sein.
 
+`calendar_icalendar_result(ereignisse, generiert_am) -> Result<String, String>`
+erstellt einen reinen Lese-Feed mit UTC-Zeiten aus vorgeprüften Tupeln
+`(uid, start, ende, titel, beschreibung)`. UIDs müssen eindeutig sein;
+TEXT-Werte werden escaped und UTF-8-sicher auf höchstens 75 Oktette pro
+physischer Zeile gefaltet. Limits: 10.000 Ereignisse, je 16 KiB Titel und
+Beschreibung sowie 8 MiB Gesamtausgabe. Das Builtin lädt oder autorisiert
+keine Datensätze und verwaltet keine Feed-Token. Es implementiert die
+UTC-Ereignisdarstellung aus [RFC 5545](https://www.rfc-editor.org/rfc/rfc5545.html).
+
 ## Timestamp und Duration
 
 `Timestamp` ist ein UTC-Instant in ganzzahligen Unix-Millisekunden.

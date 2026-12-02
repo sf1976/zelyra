@@ -98,6 +98,14 @@ pure builtin accepts at most 100,000 valid UTC intervals, does not query the
 database, and does not enforce permissions. Load capacity and events first
 from an authorized tenant and resource context.
 
+`calendar_icalendar_result(events, generated_at) -> Result<String, String>`
+builds a read-only UTC feed from prechecked `(uid, start, end, summary,
+description)` tuples. UIDs must be unique; TEXT values are escaped and UTF-8
+lines are folded to at most 75 octets per physical line. Limits are 10,000
+events, 16 KiB per summary and description, and 8 MiB total output. The builtin
+does not load or authorize records and does not manage feed tokens. It emits
+UTC event data in the format defined by [RFC 5545](https://www.rfc-editor.org/rfc/rfc5545.html).
+
 ## Timestamp and Duration
 
 `Timestamp` is a UTC instant expressed in integer Unix milliseconds.
