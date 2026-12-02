@@ -3400,6 +3400,7 @@ dependencies = [
  "argon2",
  "blake2",
  "bytes",
+ "futures-util",
  "lettre",
  "libc",
  "mime",

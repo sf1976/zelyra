@@ -1,9 +1,9 @@
 use super::{
-    detect_media_type, is_canonical_uuid, is_sha256_hex, random_uuid, sha256_hex,
-    FileStorageBackend, FileStorageCapabilities, FileStorageError, StagedFileUpload, StoredFile,
-    VerifiedFileStream, MAX_UPLOAD_BYTES,
+    create_private_file, detect_media_type, is_canonical_uuid, is_sha256_hex, open_private_file,
+    random_uuid, FileStorageBackend, FileStorageCapabilities, FileStorageError, StagedFileUpload,
+    StoredFile, VerifiedFileStream, MAX_UPLOAD_BYTES,
 };
-use bytes::Bytes;
+use futures_util::TryStreamExt;
 use object_store::{
     aws::{AmazonS3Builder, AwsCredential, AwsCredentialProvider},
     client::{
@@ -15,8 +15,10 @@ use object_store::{
 use sha2::{Digest, Sha256};
 use std::{
     fmt,
-    io::{self, Cursor, Read},
+    fs::File,
+    io::{self, Read, Write},
     net::{IpAddr, ToSocketAddrs},
+    path::PathBuf,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -302,7 +304,7 @@ impl S3StorageBackend {
 impl FileStorageBackend for S3StorageBackend {
     fn capabilities(&self) -> FileStorageCapabilities {
         FileStorageCapabilities {
-            streaming_reads: false,
+            streaming_reads: true,
             streaming_writes: true,
             listing: false,
             deletion: true,
@@ -481,23 +483,81 @@ impl FileStorageBackend for S3StorageBackend {
         let object_path = self.object_path(tenant_id, file_ref, false, false)?;
         let object = self
             .runtime
-            .block_on(self.store.head(&object_path))
+            .block_on(self.store.get(&object_path))
             .map_err(|_| FileStorageError("stored file is unavailable".into()))?;
-        if object.size != size_bytes {
+        if object.meta.size != size_bytes {
             return Err(FileStorageError("stored file size is invalid".into()));
         }
-        let bytes = self
-            .runtime
-            .block_on(self.store.get_range(&object_path, 0..size_bytes))
-            .map_err(|_| FileStorageError("stored file is unavailable".into()))?;
-        if bytes.len() as u64 != size_bytes
-            || !super::constant_time_hex_eq(&sha256_hex(&bytes), sha256)
-            || detect_media_type(&bytes) != Some(media_type)
+        let temp_path = std::env::temp_dir().join(format!(
+            ".zelyra-s3-verified-{}-{}.tmp",
+            std::process::id(),
+            random_uuid()?
+        ));
+        let mut spool = create_private_file(&temp_path).map_err(|_| {
+            FileStorageError("verified S3 download could not be staged locally".into())
+        })?;
+        let streamed = self.runtime.block_on(async {
+            let mut size = 0_u64;
+            let mut digest = Sha256::new();
+            let mut prefix = Vec::with_capacity(8);
+            let mut stream = object.into_stream();
+            while let Some(chunk) = stream
+                .try_next()
+                .await
+                .map_err(|_| FileStorageError("stored file is unavailable".into()))?
+            {
+                size = size
+                    .checked_add(chunk.len() as u64)
+                    .ok_or_else(|| FileStorageError("stored file size is invalid".into()))?;
+                if size > size_bytes {
+                    return Err(FileStorageError("stored file size is invalid".into()));
+                }
+                let prefix_len = 8_usize.saturating_sub(prefix.len()).min(chunk.len());
+                prefix.extend_from_slice(&chunk[..prefix_len]);
+                digest.update(&chunk);
+                spool.write_all(&chunk).map_err(|_| {
+                    FileStorageError("verified S3 download could not be staged locally".into())
+                })?;
+            }
+            if size != size_bytes {
+                return Err(FileStorageError("stored file size is invalid".into()));
+            }
+            Ok::<_, FileStorageError>((format!("{:x}", digest.finalize()), prefix))
+        });
+        let (actual_sha256, prefix) = match streamed {
+            Ok(result) => result,
+            Err(error) => {
+                drop(spool);
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(error);
+            }
+        };
+        if !super::constant_time_hex_eq(&actual_sha256, sha256)
+            || detect_media_type(&prefix) != Some(media_type)
         {
+            drop(spool);
+            let _ = std::fs::remove_file(&temp_path);
             return Err(FileStorageError(
                 "stored file content does not match its manifest".into(),
             ));
         }
+        if spool.sync_all().is_err() {
+            drop(spool);
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(FileStorageError(
+                "verified S3 download could not be staged locally".into(),
+            ));
+        }
+        drop(spool);
+        let file = match open_private_file(&temp_path) {
+            Ok(file) => file,
+            Err(_) => {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(FileStorageError(
+                    "verified S3 download could not be opened".into(),
+                ));
+            }
+        };
         Ok(Box::new(VerifiedS3File {
             metadata: StoredFile {
                 file_ref: file_ref.to_owned(),
@@ -506,7 +566,8 @@ impl FileStorageBackend for S3StorageBackend {
                 size_bytes,
                 sha256: sha256.to_owned(),
             },
-            bytes: Cursor::new(bytes),
+            file: Some(file),
+            temp_path: Some(temp_path),
         }))
     }
 
@@ -605,15 +666,41 @@ impl Drop for S3StagedUpload {
     }
 }
 
-#[derive(Debug)]
 struct VerifiedS3File {
     metadata: StoredFile,
-    bytes: Cursor<Bytes>,
+    file: Option<File>,
+    temp_path: Option<PathBuf>,
+}
+
+impl fmt::Debug for VerifiedS3File {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VerifiedS3File")
+            .field("tenant_id", &self.metadata.tenant_id)
+            .field("size_bytes", &self.metadata.size_bytes)
+            .finish()
+    }
 }
 
 impl Read for VerifiedS3File {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        self.bytes.read(output)
+        self.file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("verified S3 download is closed"))?
+            .read(output)
+    }
+}
+
+impl Drop for VerifiedS3File {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        if let Some(path) = self.temp_path.take() {
+            if let Err(error) = std::fs::remove_file(path) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    eprintln!("zelyra web: verified S3 download cleanup failed");
+                }
+            }
+        }
     }
 }
 
@@ -705,6 +792,8 @@ fn validate_prefix(prefix: &str) -> Result<String, FileStorageError> {
 mod tests {
     use super::*;
     use object_store::memory::InMemory;
+    use std::collections::HashSet;
+    use std::io::Cursor;
 
     #[test]
     fn configured_endpoint_dns_is_pinned_and_host_bound() {
@@ -766,6 +855,7 @@ mod tests {
             runtime: shared_runtime().expect("storage runtime"),
             prefix: "zelyra".into(),
         };
+        assert!(backend.capabilities().streaming_reads);
         let bytes = b"%PDF-1.7\nobject storage contract";
         let mut reader = Cursor::new(bytes);
         let staged = backend
@@ -775,13 +865,52 @@ mod tests {
         let published = staged.publish().expect("publish object and manifest");
         assert_eq!(published, expected);
 
+        let spool_prefix = format!(".zelyra-s3-verified-{}-", std::process::id());
+        let spool_files = || -> HashSet<PathBuf> {
+            std::fs::read_dir(std::env::temp_dir())
+                .expect("read temporary directory")
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with(&spool_prefix))
+                })
+                .collect()
+        };
+        let spool_files_before = spool_files();
         let mut verified = backend
             .open_verified_upload(17, &expected.file_ref, 1024)
             .expect("verify object before returning the stream");
         assert_eq!(verified.metadata(), &expected);
+        let spool_files_during_read = spool_files();
+        let created_spools = spool_files_during_read
+            .difference(&spool_files_before)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(created_spools.len(), 1);
         let mut actual = Vec::new();
         verified.read_to_end(&mut actual).unwrap();
         assert_eq!(actual, bytes);
+        drop(verified);
+        assert!(!created_spools[0].exists());
+
+        let object_path = backend
+            .object_path(17, &expected.file_ref, false, false)
+            .unwrap();
+        backend
+            .runtime
+            .block_on(backend.store.put(
+                &object_path,
+                b"%PDF-1.7\ntamper storage contract".to_vec().into(),
+            ))
+            .expect("replace the object with tampered content");
+        let spool_files_before_rejected_read = spool_files();
+        assert!(backend
+            .open_verified_upload(17, &expected.file_ref, 1024)
+            .is_err());
+        assert_eq!(spool_files(), spool_files_before_rejected_read);
+
         assert!(backend
             .open_verified_upload(18, &expected.file_ref, 1024)
             .is_err());

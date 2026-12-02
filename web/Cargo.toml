@@ -24,6 +24,7 @@ zeroize.workspace = true
 url.workspace = true
 mime.workspace = true
 bytes.workspace = true
+futures-util.workspace = true
 object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
 rustls.workspace = true
 tokio.workspace = true
