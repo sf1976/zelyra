@@ -129,13 +129,52 @@ pub trait FileStorageBackend: std::fmt::Debug + Send + Sync {
     fn remove_upload(&self, tenant_id: i64, file_ref: &str) -> Result<(), FileStorageError>;
 }
 
+/// Server-owned assignment of a storage backend to authenticated tenant IDs.
+/// Requests never provide or override these mappings.
+#[derive(Debug, Default)]
+pub struct TenantStorageRegistry {
+    backends: HashMap<i64, Arc<dyn FileStorageBackend>>,
+}
+
+impl TenantStorageRegistry {
+    pub fn register(
+        &mut self,
+        tenant_id: i64,
+        backend: Arc<dyn FileStorageBackend>,
+    ) -> Result<(), FileStorageError> {
+        if tenant_id < 0 {
+            return Err(FileStorageError(
+                "tenant id must be a non-negative integer".into(),
+            ));
+        }
+        if self.backends.contains_key(&tenant_id) {
+            return Err(FileStorageError(
+                "tenant already has a configured storage backend".into(),
+            ));
+        }
+        self.backends.insert(tenant_id, backend);
+        Ok(())
+    }
+
+    fn backend(&self, tenant_id: i64) -> Result<Arc<dyn FileStorageBackend>, FileStorageError> {
+        self.backends
+            .get(&tenant_id)
+            .cloned()
+            .ok_or_else(|| FileStorageError("tenant has no configured storage backend".into()))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum UploadStorageConfig {
     LocalRoot(PathBuf),
     Backend(Arc<dyn FileStorageBackend>),
+    TenantAccounts(Arc<TenantStorageRegistry>),
 }
 
 impl UploadStorageConfig {
+    /// Opens a shared backend. Tenant-account configurations must use
+    /// `open_for_tenant`, so a missing authenticated tenant cannot fall back to
+    /// a global storage account.
     pub fn open(&self) -> Result<Arc<dyn FileStorageBackend>, FileStorageError> {
         match self {
             Self::LocalRoot(root) => {
@@ -143,13 +182,46 @@ impl UploadStorageConfig {
                 Ok(Arc::new(local))
             }
             Self::Backend(backend) => Ok(Arc::clone(backend)),
+            Self::TenantAccounts(_) => Err(FileStorageError(
+                "tenant-specific storage requires an authenticated tenant".into(),
+            )),
         }
     }
 
-    pub fn acquire_server_guard(
+    pub fn open_for_tenant(
         &self,
-    ) -> Result<Option<Box<dyn StorageActivityGuard>>, FileStorageError> {
-        self.open()?.acquire_server_guard()
+        tenant_id: i64,
+    ) -> Result<Arc<dyn FileStorageBackend>, FileStorageError> {
+        match self {
+            Self::LocalRoot(_) | Self::Backend(_) => self.open(),
+            Self::TenantAccounts(registry) => registry.backend(tenant_id),
+        }
+    }
+
+    pub fn acquire_server_guards(
+        &self,
+    ) -> Result<Vec<Box<dyn StorageActivityGuard>>, FileStorageError> {
+        let backends = match self {
+            Self::LocalRoot(_) => vec![self.open()?],
+            Self::Backend(backend) => vec![Arc::clone(backend)],
+            Self::TenantAccounts(registry) => registry.backends.values().cloned().collect(),
+        };
+        if backends.is_empty() {
+            return Err(FileStorageError(
+                "tenant storage registry has no configured backends".into(),
+            ));
+        }
+        let mut seen = HashSet::new();
+        let mut guards = Vec::new();
+        for backend in backends {
+            let identity = Arc::as_ptr(&backend) as *const () as usize;
+            if seen.insert(identity) {
+                if let Some(guard) = backend.acquire_server_guard()? {
+                    guards.push(guard);
+                }
+            }
+        }
+        Ok(guards)
     }
 }
 
@@ -1180,6 +1252,42 @@ mod tests {
             .open_verified_upload(42, &expected.file_ref, 1024)
             .is_err());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tenant_storage_registry_requires_an_explicit_server_owned_assignment() {
+        let first_root = temporary_root();
+        let second_root = first_root.with_extension("second");
+        let first: Arc<dyn FileStorageBackend> =
+            Arc::new(FileStorage::new(&first_root).expect("create first store"));
+        let second: Arc<dyn FileStorageBackend> =
+            Arc::new(FileStorage::new(&second_root).expect("create second store"));
+        let mut registry = TenantStorageRegistry::default();
+        registry
+            .register(7, Arc::clone(&first))
+            .expect("assign first tenant backend");
+        registry
+            .register(8, Arc::clone(&second))
+            .expect("assign second tenant backend");
+        assert!(registry.register(7, Arc::clone(&second)).is_err());
+        assert!(registry.register(-1, Arc::clone(&second)).is_err());
+
+        let config = UploadStorageConfig::TenantAccounts(Arc::new(registry));
+        assert!(config.open().is_err(), "there is no unscoped fallback");
+        assert!(Arc::ptr_eq(
+            &config.open_for_tenant(7).expect("tenant 7 backend"),
+            &first
+        ));
+        assert!(Arc::ptr_eq(
+            &config.open_for_tenant(8).expect("tenant 8 backend"),
+            &second
+        ));
+        assert!(config.open_for_tenant(9).is_err());
+        assert_eq!(config.acquire_server_guards().unwrap().len(), 2);
+
+        let _ = fs::remove_dir_all(first_root);
+        let _ = fs::remove_dir_all(second_root);
     }
 
     #[cfg(unix)]

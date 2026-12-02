@@ -1753,6 +1753,16 @@ impl WebApp {
         self
     }
 
+    /// Assigns server-configured private upload backends to authenticated
+    /// tenant IDs. Tenants absent from the registry cannot use file uploads.
+    pub fn with_tenant_upload_storage_registry(
+        mut self,
+        registry: Arc<file_storage::TenantStorageRegistry>,
+    ) -> Self {
+        self.upload_storage = Some(file_storage::UploadStorageConfig::TenantAccounts(registry));
+        self
+    }
+
     /// Selects a project-local replacement for the bundled Zelyra UI sheet.
     /// `None` keeps the built-in stylesheet; replacements are served only from
     /// the reserved same-origin asset route.
@@ -8096,7 +8106,7 @@ fn dispatch_form_with_language(
         if form.tenant_column.is_some() && tenant_context.is_none() {
             return Response::html(403, "<h1>403 Forbidden</h1>");
         }
-        let storage = match storage_config.open() {
+        let storage = match storage_config.open_for_tenant(upload_tenant_id) {
             Ok(storage) => storage,
             Err(error) => {
                 eprintln!("zelyra web: private upload storage unavailable: {error}");
@@ -11378,7 +11388,7 @@ fn dispatch_crud_file_download(
     };
     // Unscoped applications use the private project-local storage namespace 0.
     let tenant_id = tenant_context.map_or(0, |context| context.tenant_id);
-    let storage = match storage_config.open() {
+    let storage = match storage_config.open_for_tenant(tenant_id) {
         Ok(storage) => storage,
         Err(error) => {
             eprintln!("zelyra web: private upload storage unavailable: {error}");
@@ -12243,9 +12253,9 @@ fn dispatch_crud_delete(
     }
     if crud.soft_delete.is_none() && !file_refs_before_delete.is_empty() {
         if let (Some(program), Some(storage_config)) = (validation_program, upload_storage) {
-            match storage_config.open() {
+            let upload_tenant_id = tenant_context.map_or(0, |tenant| tenant.tenant_id);
+            match storage_config.open_for_tenant(upload_tenant_id) {
                 Ok(storage) => {
-                    let upload_tenant_id = tenant_context.map_or(0, |tenant| tenant.tenant_id);
                     for file_ref in file_refs_before_delete {
                         match file_ref_is_still_referenced(
                             program,
