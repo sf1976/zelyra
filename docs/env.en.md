@@ -306,8 +306,11 @@ to the version returned by `HEAD`; the role needs `s3:GetObjectVersion` in addit
 object read access. Removing a FileRef sends a regular `DeleteObject` without
 a version ID. In versioned buckets, S3 hides older versions behind a delete
 marker but does not physically erase them. Full version-history erasure is not
-implemented. These settings do not enable versioning; Object Lock, retention,
-separate storage accounts, audit and GDPR workflows are not implemented either. See
+implemented. These settings do not enable bucket versioning or Object Lock.
+Signed backend operations can apply and verify retention/Legal Hold on an exact
+object version, but there is not yet a FileRef-wide confirmation screen or an
+authorized, audited application workflow. Separate storage accounts and GDPR
+workflows are also open. See
 [storage scope and limits](release-plans/1.9.7-storage.en.md).
 
 ## Password recovery

@@ -327,9 +327,11 @@ normalen Objekt-Leserechten. Beim Entfernen eines FileRefs wird ein reguläres
 `DeleteObject` ohne Versions-ID gesendet. S3 blendet damit in versionierten
 Buckets ältere Versionen per Delete-Marker aus, löscht sie aber nicht
 physisch. Vollständige Löschung der Versionshistorie ist nicht umgesetzt.
-Versionierung wird durch diese Einstellungen nicht aktiviert; Object Lock,
-Retention, getrennte Speicherkonten, Audit und DSGVO-Prozesse sind ebenfalls
-nicht umgesetzt. Siehe
+Diese Einstellungen aktivieren weder Bucket-Versionierung noch Object Lock.
+Signierte Backendoperationen können Retention/Legal Hold auf einer exakten
+Objektversion setzen und prüfen; eine FileRef-weite Bestätigung sowie ein
+autorisierter, auditierter Anwendungsablauf fehlen noch. Getrennte
+Speicherkonten und DSGVO-Prozesse sind ebenfalls offen. Siehe
 [Speicherumfang und Grenzen](release-plans/1.9.7-storage.de.md).
 
 ## Passwortwiederherstellung

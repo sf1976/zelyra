@@ -3400,11 +3400,14 @@ name = "zelyra-web"
 version = "1.9.6"
 dependencies = [
  "argon2",
+ "base64 0.22.1",
  "blake2",
  "bytes",
+ "chrono",
  "futures-util",
  "lettre",
  "libc",
+ "md-5",
  "mime",
  "object_store",
  "quick-xml",

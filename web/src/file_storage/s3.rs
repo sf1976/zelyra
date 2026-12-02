@@ -3,14 +3,17 @@ use super::{
     random_uuid, FileStorageBackend, FileStorageCapabilities, FileStorageError, StagedFileUpload,
     StoredFile, VerifiedFileStream, MAX_UPLOAD_BYTES,
 };
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use chrono::{DateTime, SecondsFormat, Utc};
 use futures_util::TryStreamExt;
+use md5::{Digest as _, Md5};
 use object_store::{
     aws::{AmazonS3, AmazonS3Builder, AwsCredential, AwsCredentialProvider},
     client::{
         Certificate, ClientOptions, DnsError, DnsFuture, DnsResolver, StaticCredentialProvider,
     },
     path::Path as ObjectPath,
-    signer::{Method, SignedUrlOptions, Signer},
+    signer::{HeaderName, HeaderValue, Method, SignedUrlOptions, Signer},
     GetOptions, MultipartUpload, ObjectStore, ObjectStoreExt, PutMultipartOptions,
 };
 use quick_xml::{events::Event, Reader as XmlReader};
@@ -77,6 +80,28 @@ pub enum S3RetentionPeriod {
     Days(u32),
     /// Retain for a number of years.
     Years(u32),
+}
+
+/// The two opaque objects that make up a private S3 FileRef.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum S3FileObjectKind {
+    Content,
+    Manifest,
+}
+
+/// Retention confirmed by the S3 provider for one exact object version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct S3ObjectRetention {
+    pub mode: S3RetentionMode,
+    pub retain_until: DateTime<Utc>,
+}
+
+/// Object Lock state read back from one exact S3 object version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct S3ObjectVersionLockStatus {
+    pub version_id: String,
+    pub retention: Option<S3ObjectRetention>,
+    pub legal_hold: bool,
 }
 
 /// Server-side S3 credentials and endpoint configuration. HTTP is allowed only
@@ -370,6 +395,297 @@ impl S3StorageBackend {
         parse_s3_object_lock_response(status, &body)
     }
 
+    /// Returns the provider-issued version ID for one object in a private
+    /// FileRef. A null/unversioned object cannot receive a confirmed WORM lock.
+    pub fn current_file_object_version(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        object: S3FileObjectKind,
+    ) -> Result<String, FileStorageError> {
+        let path = self.file_object_path(tenant_id, file_ref, object)?;
+        let metadata = self
+            .runtime
+            .block_on(self.store.head(&path))
+            .map_err(|_| FileStorageError("S3 file object version is unavailable".into()))?;
+        let version = metadata
+            .version
+            .ok_or_else(|| FileStorageError("S3 object versioning is not active".into()))?;
+        validate_object_version_id(&version)?;
+        Ok(version)
+    }
+
+    /// Reads retention and Legal Hold for a single, explicit version belonging
+    /// to the tenant-scoped content or manifest object of a FileRef.
+    pub fn file_object_lock_status(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        object: S3FileObjectKind,
+        version_id: &str,
+    ) -> Result<S3ObjectVersionLockStatus, FileStorageError> {
+        self.require_object_lock_ready()?;
+        validate_object_version_id(version_id)?;
+        let path = self.file_object_path(tenant_id, file_ref, object)?;
+        let retention = self.read_object_retention(&path, version_id)?;
+        let legal_hold = self.read_object_legal_hold(&path, version_id)?;
+        Ok(S3ObjectVersionLockStatus {
+            version_id: version_id.to_owned(),
+            retention,
+            legal_hold,
+        })
+    }
+
+    /// Applies a fixed retention period to one exact object version. Governance
+    /// bypass is never sent. The requested state is read back before success is
+    /// reported, and existing retention may only be extended or strengthened.
+    pub fn set_file_object_retention(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        object: S3FileObjectKind,
+        version_id: &str,
+        retention: S3ObjectRetention,
+    ) -> Result<S3ObjectRetention, FileStorageError> {
+        self.require_object_lock_ready()?;
+        validate_object_version_id(version_id)?;
+        if retention.retain_until <= Utc::now()
+            || retention.retain_until.timestamp_subsec_nanos() != 0
+        {
+            return Err(FileStorageError(
+                "S3 retention must be a future UTC date with whole-second precision".into(),
+            ));
+        }
+        let path = self.file_object_path(tenant_id, file_ref, object)?;
+        let current = self.read_object_retention(&path, version_id)?;
+        validate_retention_transition(current.as_ref(), &retention)?;
+        let mode = match retention.mode {
+            S3RetentionMode::Governance => "GOVERNANCE",
+            S3RetentionMode::Compliance => "COMPLIANCE",
+        };
+        let retain_until = retention
+            .retain_until
+            .to_rfc3339_opts(SecondsFormat::Secs, true);
+        let body = format!(
+            "<Retention xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Mode>{mode}</Mode><RetainUntilDate>{retain_until}</RetainUntilDate></Retention>"
+        );
+        self.object_lock_request(
+            Method::PUT,
+            &path,
+            "retention",
+            version_id,
+            Some(body.as_bytes()),
+        )
+        .and_then(|(status, _)| {
+            if status == 200 {
+                Ok(())
+            } else {
+                Err(FileStorageError(
+                    "S3 object retention could not be applied".into(),
+                ))
+            }
+        })?;
+        let confirmed = self.read_object_retention(&path, version_id).map_err(|_| {
+            FileStorageError(
+                "S3 retention may have been applied, but its provider state could not be confirmed"
+                    .into(),
+            )
+        })?;
+        if confirmed.as_ref() != Some(&retention) {
+            return Err(FileStorageError(
+                "S3 object retention could not be confirmed".into(),
+            ));
+        }
+        Ok(retention)
+    }
+
+    /// Sets or releases Legal Hold on one exact object version and verifies the
+    /// resulting provider state. Authorization and audit belong to the caller.
+    pub fn set_file_object_legal_hold(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        object: S3FileObjectKind,
+        version_id: &str,
+        enabled: bool,
+    ) -> Result<bool, FileStorageError> {
+        self.require_object_lock_ready()?;
+        validate_object_version_id(version_id)?;
+        let path = self.file_object_path(tenant_id, file_ref, object)?;
+        let status = if enabled { "ON" } else { "OFF" };
+        let body = format!(
+            "<LegalHold xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>{status}</Status></LegalHold>"
+        );
+        let (status, _) = self.object_lock_request(
+            Method::PUT,
+            &path,
+            "legal-hold",
+            version_id,
+            Some(body.as_bytes()),
+        )?;
+        if status != 200 {
+            return Err(FileStorageError(
+                "S3 Legal Hold could not be updated".into(),
+            ));
+        }
+        let legal_hold = self
+            .read_object_legal_hold(&path, version_id)
+            .map_err(|_| {
+                FileStorageError(
+                    "S3 Legal Hold may have changed, but its provider state could not be confirmed"
+                        .into(),
+                )
+            })?;
+        if legal_hold != enabled {
+            return Err(FileStorageError(
+                "S3 Legal Hold could not be confirmed".into(),
+            ));
+        }
+        Ok(legal_hold)
+    }
+
+    fn file_object_path(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        object: S3FileObjectKind,
+    ) -> Result<ObjectPath, FileStorageError> {
+        self.object_path(
+            tenant_id,
+            file_ref,
+            false,
+            object == S3FileObjectKind::Manifest,
+        )
+    }
+
+    fn require_object_lock_ready(&self) -> Result<(), FileStorageError> {
+        if self.bucket_versioning_status()? != S3BucketVersioningStatus::Enabled {
+            return Err(FileStorageError(
+                "S3 Object Lock requires active bucket versioning".into(),
+            ));
+        }
+        if !matches!(
+            self.bucket_object_lock_status()?,
+            S3ObjectLockStatus::Enabled { .. }
+        ) {
+            return Err(FileStorageError(
+                "S3 Object Lock is not confirmed as enabled".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_object_retention(
+        &self,
+        path: &ObjectPath,
+        version_id: &str,
+    ) -> Result<Option<S3ObjectRetention>, FileStorageError> {
+        let (status, body) =
+            self.object_lock_request(Method::GET, path, "retention", version_id, None)?;
+        if status == 200 {
+            return parse_s3_object_retention(&body).map(Some);
+        }
+        if status == 404
+            && parse_s3_error_code(&body).as_deref() == Some("NoSuchObjectLockConfiguration")
+        {
+            return Ok(None);
+        }
+        Err(FileStorageError(
+            "S3 object retention status is unavailable".into(),
+        ))
+    }
+
+    fn read_object_legal_hold(
+        &self,
+        path: &ObjectPath,
+        version_id: &str,
+    ) -> Result<bool, FileStorageError> {
+        let (status, body) =
+            self.object_lock_request(Method::GET, path, "legal-hold", version_id, None)?;
+        if status != 200 {
+            return Err(FileStorageError(
+                "S3 Legal Hold status is unavailable".into(),
+            ));
+        }
+        parse_s3_object_legal_hold(&body)
+    }
+
+    fn object_lock_request(
+        &self,
+        method: Method,
+        path: &ObjectPath,
+        subresource: &str,
+        version_id: &str,
+        body: Option<&[u8]>,
+    ) -> Result<(u16, Vec<u8>), FileStorageError> {
+        if !matches!(subresource, "retention" | "legal-hold") {
+            return Err(FileStorageError(
+                "S3 object lock operation is invalid".into(),
+            ));
+        }
+        validate_object_version_id(version_id)?;
+        let mut options =
+            SignedUrlOptions::default().with_query([(subresource, ""), ("versionId", version_id)]);
+        let content_md5 = body.map(|body| BASE64.encode(Md5::digest(body)));
+        if let Some(content_md5) = &content_md5 {
+            let header = HeaderValue::from_str(content_md5)
+                .map_err(|_| FileStorageError("S3 object lock checksum is invalid".into()))?;
+            options = options.with_signed_header(HeaderName::from_static("content-md5"), header);
+        }
+        let signed_url = self
+            .runtime
+            .block_on(self.signer.signed_url_opts(
+                method.clone(),
+                path,
+                Duration::from_secs(60),
+                &options,
+            ))
+            .map_err(|_| FileStorageError("S3 object lock request could not be signed".into()))?;
+        self.validate_management_url(&signed_url, &[(subresource, ""), ("versionId", version_id)])?;
+        let mut request = self.management_client.request(method, signed_url);
+        if let (Some(body), Some(content_md5)) = (body, content_md5) {
+            request = request
+                .header("content-md5", content_md5)
+                .body(body.to_vec());
+        }
+        self.runtime.block_on(async {
+            let response = request
+                .send()
+                .await
+                .map_err(|_| FileStorageError("S3 object lock request is unavailable".into()))?;
+            read_bounded_s3_response(response).await
+        })
+    }
+
+    fn validate_management_url(
+        &self,
+        signed_url: &Url,
+        expected_query: &[(&str, &str)],
+    ) -> Result<(), FileStorageError> {
+        let expected_scheme = if self.allow_http { "http" } else { "https" };
+        if signed_url.scheme() != expected_scheme
+            || !signed_url
+                .host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case(&self.endpoint_host))
+            || signed_url.port_or_known_default() != Some(self.endpoint_port)
+            || expected_query.iter().any(|(key, value)| {
+                signed_url
+                    .query_pairs()
+                    .filter(|(candidate, _)| candidate == key)
+                    .count()
+                    != 1
+                    || !signed_url
+                        .query_pairs()
+                        .any(|(candidate, actual)| candidate == *key && actual == *value)
+            })
+        {
+            return Err(FileStorageError(
+                "S3 object lock request target is invalid".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn get_bucket_configuration(
         &self,
         subresource: &str,
@@ -462,6 +778,65 @@ impl S3StorageBackend {
     }
 }
 
+fn validate_retention_transition(
+    current: Option<&S3ObjectRetention>,
+    requested: &S3ObjectRetention,
+) -> Result<(), FileStorageError> {
+    if current.is_some_and(|existing| {
+        requested.retain_until < existing.retain_until
+            || (existing.mode == S3RetentionMode::Compliance
+                && requested.mode != S3RetentionMode::Compliance)
+    }) {
+        return Err(FileStorageError(
+            "S3 retention cannot be shortened or weaken Compliance mode".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_object_version_id(version_id: &str) -> Result<(), FileStorageError> {
+    if version_id.is_empty()
+        || version_id.len() > 1024
+        || version_id == "null"
+        || version_id.chars().any(char::is_control)
+    {
+        return Err(FileStorageError(
+            "S3 object version ID is invalid or not versioned".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn read_bounded_s3_response(
+    response: reqwest::Response,
+) -> Result<(u16, Vec<u8>), FileStorageError> {
+    if response
+        .content_length()
+        .is_some_and(|size| size > S3_BUCKET_CONFIG_RESPONSE_MAX_BYTES as u64)
+    {
+        return Err(FileStorageError(
+            "S3 object lock response is too large".into(),
+        ));
+    }
+    let status = response.status().as_u16();
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream
+        .try_next()
+        .await
+        .map_err(|_| FileStorageError("S3 object lock response is unavailable".into()))?
+    {
+        let new_len = body
+            .len()
+            .checked_add(chunk.len())
+            .filter(|length| *length <= S3_BUCKET_CONFIG_RESPONSE_MAX_BYTES)
+            .ok_or_else(|| FileStorageError("S3 object lock response is too large".into()))?;
+        body.reserve(new_len - body.len());
+        body.extend_from_slice(&chunk);
+    }
+    Ok((status, body))
+}
+
 fn parse_s3_object_lock_response(
     status: u16,
     body: &[u8],
@@ -477,6 +852,155 @@ fn parse_s3_object_lock_response(
         _ => Err(FileStorageError(
             "S3 bucket Object Lock status is unavailable".into(),
         )),
+    }
+}
+
+fn parse_s3_object_retention(body: &[u8]) -> Result<S3ObjectRetention, FileStorageError> {
+    let invalid = || FileStorageError("S3 object retention response is invalid".into());
+    let mut reader = XmlReader::from_reader(io::Cursor::new(body));
+    reader.config_mut().trim_text(true);
+    let mut buffer = Vec::new();
+    let mut stack = Vec::<Vec<u8>>::new();
+    let mut root_seen = false;
+    let mut root_complete = false;
+    let mut mode = None::<String>;
+    let mut retain_until = None::<String>;
+
+    loop {
+        match reader.read_event_into(&mut buffer) {
+            Ok(Event::Start(event)) => {
+                let name = event.local_name().as_ref().to_vec();
+                if stack.is_empty() {
+                    if root_seen || name != b"Retention" {
+                        return Err(invalid());
+                    }
+                    root_seen = true;
+                } else if root_complete
+                    || stack.as_slice() != [b"Retention".as_slice()]
+                    || match name.as_slice() {
+                        b"Mode" => mode.replace(String::new()).is_some(),
+                        b"RetainUntilDate" => retain_until.replace(String::new()).is_some(),
+                        _ => true,
+                    }
+                {
+                    return Err(invalid());
+                }
+                stack.push(name);
+            }
+            Ok(Event::Empty(_)) => return Err(invalid()),
+            Ok(Event::Text(event)) => {
+                let text = event.decode().map_err(|_| invalid())?;
+                match stack.as_slice() {
+                    [root, field]
+                        if root.as_slice() == b"Retention" && field.as_slice() == b"Mode" =>
+                    {
+                        mode.as_mut().ok_or_else(invalid)?.push_str(&text)
+                    }
+                    [root, field]
+                        if root.as_slice() == b"Retention"
+                            && field.as_slice() == b"RetainUntilDate" =>
+                    {
+                        retain_until.as_mut().ok_or_else(invalid)?.push_str(&text)
+                    }
+                    [root] if root.as_slice() == b"Retention" && text.trim().is_empty() => {}
+                    [] if text.trim().is_empty() => {}
+                    _ => return Err(invalid()),
+                }
+            }
+            Ok(Event::End(_)) => {
+                stack.pop().ok_or_else(invalid)?;
+                if stack.is_empty() {
+                    root_complete = true;
+                }
+            }
+            Ok(Event::DocType(_) | Event::CData(_) | Event::GeneralRef(_)) => {
+                return Err(invalid());
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(_) => return Err(invalid()),
+        }
+        buffer.clear();
+    }
+    if !root_seen || !root_complete || !stack.is_empty() {
+        return Err(invalid());
+    }
+    let mode = match mode.as_deref().map(str::trim) {
+        Some("GOVERNANCE") => S3RetentionMode::Governance,
+        Some("COMPLIANCE") => S3RetentionMode::Compliance,
+        _ => return Err(invalid()),
+    };
+    let retain_until =
+        DateTime::parse_from_rfc3339(retain_until.as_deref().map(str::trim).ok_or_else(invalid)?)
+            .map_err(|_| invalid())?
+            .with_timezone(&Utc);
+    Ok(S3ObjectRetention { mode, retain_until })
+}
+
+fn parse_s3_object_legal_hold(body: &[u8]) -> Result<bool, FileStorageError> {
+    let invalid = || FileStorageError("S3 Legal Hold response is invalid".into());
+    let mut reader = XmlReader::from_reader(io::Cursor::new(body));
+    reader.config_mut().trim_text(true);
+    let mut buffer = Vec::new();
+    let mut stack = Vec::<Vec<u8>>::new();
+    let mut root_seen = false;
+    let mut root_complete = false;
+    let mut status = None::<String>;
+
+    loop {
+        match reader.read_event_into(&mut buffer) {
+            Ok(Event::Start(event)) => {
+                let name = event.local_name().as_ref().to_vec();
+                if stack.is_empty() {
+                    if root_seen || name != b"LegalHold" {
+                        return Err(invalid());
+                    }
+                    root_seen = true;
+                } else if root_complete
+                    || stack.as_slice() != [b"LegalHold".as_slice()]
+                    || name != b"Status"
+                    || status.replace(String::new()).is_some()
+                {
+                    return Err(invalid());
+                }
+                stack.push(name);
+            }
+            Ok(Event::Empty(_)) => return Err(invalid()),
+            Ok(Event::Text(event)) => {
+                let text = event.decode().map_err(|_| invalid())?;
+                match stack.as_slice() {
+                    [root, field]
+                        if root.as_slice() == b"LegalHold" && field.as_slice() == b"Status" =>
+                    {
+                        status.as_mut().ok_or_else(invalid)?.push_str(&text)
+                    }
+                    [root] if root.as_slice() == b"LegalHold" && text.trim().is_empty() => {}
+                    [] if text.trim().is_empty() => {}
+                    _ => return Err(invalid()),
+                }
+            }
+            Ok(Event::End(_)) => {
+                stack.pop().ok_or_else(invalid)?;
+                if stack.is_empty() {
+                    root_complete = true;
+                }
+            }
+            Ok(Event::DocType(_) | Event::CData(_) | Event::GeneralRef(_)) => {
+                return Err(invalid());
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(_) => return Err(invalid()),
+        }
+        buffer.clear();
+    }
+    if !root_seen || !root_complete || !stack.is_empty() {
+        return Err(invalid());
+    }
+    match status.as_deref().map(str::trim) {
+        Some("ON") => Ok(true),
+        Some("OFF") => Ok(false),
+        _ => Err(invalid()),
     }
 }
 
@@ -1503,6 +2027,210 @@ mod tests {
     use std::io::Cursor;
     use std::net::TcpListener;
     use std::thread;
+
+    #[test]
+    fn object_lock_decoders_and_retention_changes_are_strict() {
+        let retention = parse_s3_object_retention(
+            b"<Retention><Mode>COMPLIANCE</Mode><RetainUntilDate>2099-01-02T03:04:05Z</RetainUntilDate></Retention>",
+        )
+        .unwrap();
+        assert_eq!(retention.mode, S3RetentionMode::Compliance);
+        assert_eq!(
+            retention.retain_until,
+            DateTime::parse_from_rfc3339("2099-01-02T03:04:05Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+        assert!(parse_s3_object_retention(
+            b"<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>bad</RetainUntilDate></Retention>"
+        )
+        .is_err());
+        assert!(parse_s3_object_retention(
+            b"<Retention><Mode>GOVERNANCE</Mode><Mode>COMPLIANCE</Mode><RetainUntilDate>2099-01-02T03:04:05Z</RetainUntilDate></Retention>"
+        )
+        .is_err());
+        assert!(parse_s3_object_legal_hold(b"<LegalHold><Status>ON</Status></LegalHold>").unwrap());
+        assert!(
+            !parse_s3_object_legal_hold(b"<LegalHold><Status>OFF</Status></LegalHold>").unwrap()
+        );
+        assert!(
+            parse_s3_object_legal_hold(b"<LegalHold><Status>MAYBE</Status></LegalHold>").is_err()
+        );
+        assert!(validate_object_version_id("null").is_err());
+        assert!(validate_object_version_id("version\r\nforged").is_err());
+        assert!(validate_object_version_id("opaque+version/1").is_ok());
+
+        let later = S3ObjectRetention {
+            mode: S3RetentionMode::Governance,
+            retain_until: retention.retain_until + chrono::Duration::days(1),
+        };
+        assert!(validate_retention_transition(Some(&retention), &later).is_err());
+        let stronger = S3ObjectRetention {
+            mode: S3RetentionMode::Compliance,
+            retain_until: retention.retain_until + chrono::Duration::days(1),
+        };
+        assert!(validate_retention_transition(Some(&retention), &stronger).is_ok());
+        let compliance = S3ObjectRetention {
+            mode: S3RetentionMode::Compliance,
+            retain_until: retention.retain_until,
+        };
+        let weaker = S3ObjectRetention {
+            mode: S3RetentionMode::Governance,
+            retain_until: retention.retain_until + chrono::Duration::days(1),
+        };
+        assert!(validate_retention_transition(Some(&compliance), &weaker).is_err());
+    }
+
+    #[test]
+    fn object_retention_update_is_version_pinned_signed_and_read_back() {
+        fn read_request(stream: &mut std::net::TcpStream) -> String {
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 2048];
+            let header_end = loop {
+                if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    break position + 4;
+                }
+                let count = stream.read(&mut chunk).expect("read HTTP request headers");
+                assert_ne!(count, 0, "request ended before HTTP headers");
+                request.extend_from_slice(&chunk[..count]);
+                assert!(request.len() < 16 * 1024, "request headers exceeded limit");
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while request.len() < header_end + content_length {
+                let count = stream.read(&mut chunk).expect("read HTTP request body");
+                assert_ne!(count, 0, "request ended before its declared body");
+                request.extend_from_slice(&chunk[..count]);
+                assert!(request.len() < 16 * 1024, "request exceeded test limit");
+            }
+            String::from_utf8(request).expect("HTTP request is UTF-8")
+        }
+
+        fn header_value<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+            request.lines().find_map(|line| {
+                let (header, value) = line.split_once(':')?;
+                header.eq_ignore_ascii_case(name).then(|| value.trim())
+            })
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local S3 test endpoint");
+        let endpoint_port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let responses: [(&str, &[u8]); 9] = [
+                ("200 OK", b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"),
+                ("200 OK", b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>"),
+                ("404 Not Found", b"<Error><Code>NoSuchObjectLockConfiguration</Code></Error>"),
+                ("200 OK", b""),
+                ("200 OK", b"<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>2099-01-02T03:04:05Z</RetainUntilDate></Retention>"),
+                ("200 OK", b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"),
+                ("200 OK", b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>"),
+                ("200 OK", b""),
+                ("200 OK", b"<LegalHold><Status>ON</Status></LegalHold>"),
+            ];
+            let mut requests = Vec::new();
+            for (status, body) in responses {
+                let (mut connection, _) = listener.accept().expect("accept S3 request");
+                let request = read_request(&mut connection);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                connection
+                    .write_all(response.as_bytes())
+                    .and_then(|()| connection.write_all(body))
+                    .expect("send S3 management response");
+                requests.push(request);
+            }
+            requests
+        });
+        let file_ref = "4fa2c876-44de-4f20-9d8f-a41ad86442af";
+        let endpoint = format!("http://127.0.0.1:{endpoint_port}");
+        let backend = S3StorageBackend::new(
+            S3StorageConfig::new(
+                endpoint,
+                "us-east-1",
+                "test-bucket",
+                "test-access-key",
+                "test-secret-key",
+            )
+            .with_private_endpoint_access(true)
+            .with_local_http(true),
+        )
+        .expect("configure isolated local S3 client");
+        let requested = S3ObjectRetention {
+            mode: S3RetentionMode::Governance,
+            retain_until: DateTime::parse_from_rfc3339("2099-01-02T03:04:05Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        };
+        assert_eq!(
+            backend
+                .set_file_object_retention(
+                    7,
+                    file_ref,
+                    S3FileObjectKind::Content,
+                    "opaque+version/1",
+                    requested.clone(),
+                )
+                .unwrap(),
+            requested
+        );
+        assert!(backend
+            .set_file_object_legal_hold(
+                7,
+                file_ref,
+                S3FileObjectKind::Content,
+                "opaque+version/1",
+                true,
+            )
+            .unwrap());
+
+        let requests = server.join().expect("local S3 server completed");
+        assert_eq!(requests.len(), 9);
+        assert!(requests[0].starts_with("GET /test-bucket/?"));
+        assert!(requests[1].starts_with("GET /test-bucket/?"));
+        assert!(requests[2].starts_with("GET /test-bucket/zelyra/tenants/7/"));
+        assert!(requests[3].starts_with("PUT /test-bucket/zelyra/tenants/7/"));
+        assert!(requests[4].starts_with("GET /test-bucket/zelyra/tenants/7/"));
+        for request in requests[2..5].iter().chain(&requests[7..9]) {
+            assert!(request.contains("versionId=opaque%2Bversion%2F1"));
+            assert!(request.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+        }
+        for request in &requests[2..5] {
+            assert!(request.contains("retention"));
+        }
+        for request in &requests[7..9] {
+            assert!(request.contains("legal-hold"));
+        }
+        let put_request = &requests[3];
+        let expected_body = "<Retention xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Mode>GOVERNANCE</Mode><RetainUntilDate>2099-01-02T03:04:05Z</RetainUntilDate></Retention>";
+        let expected_retention_md5 = BASE64.encode(Md5::digest(expected_body));
+        assert_eq!(
+            header_value(put_request, "content-md5"),
+            Some(expected_retention_md5.as_str())
+        );
+        assert!(!put_request
+            .to_ascii_lowercase()
+            .contains("x-amz-bypass-governance-retention"));
+        assert!(put_request.ends_with(expected_body));
+        let hold_request = &requests[7];
+        let expected_hold_body = "<LegalHold xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>ON</Status></LegalHold>";
+        let expected_hold_md5 = BASE64.encode(Md5::digest(expected_hold_body));
+        assert_eq!(
+            header_value(hold_request, "content-md5"),
+            Some(expected_hold_md5.as_str())
+        );
+        assert!(hold_request.ends_with(expected_hold_body));
+    }
 
     #[test]
     fn configured_endpoint_dns_is_pinned_and_host_bound() {
