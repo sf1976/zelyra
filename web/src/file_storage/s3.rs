@@ -11,7 +11,7 @@ use object_store::{
     },
     path::Path as ObjectPath,
     signer::{Method, SignedUrlOptions, Signer},
-    MultipartUpload, ObjectStore, ObjectStoreExt, PutMultipartOptions,
+    GetOptions, MultipartUpload, ObjectStore, ObjectStoreExt, PutMultipartOptions,
 };
 use quick_xml::{events::Event, Reader as XmlReader};
 use sha2::{Digest, Sha256};
@@ -1127,9 +1127,25 @@ impl FileStorageBackend for S3StorageBackend {
         if manifest_meta.size == 0 || manifest_meta.size > S3_MANIFEST_MAX_BYTES {
             return Err(FileStorageError("stored file manifest is invalid".into()));
         }
+        let manifest_result = self
+            .runtime
+            .block_on(self.store.get_opts(
+                &manifest_path,
+                GetOptions {
+                    range: Some((0..manifest_meta.size).into()),
+                    version: manifest_meta.version.clone(),
+                    ..GetOptions::default()
+                },
+            ))
+            .map_err(|_| FileStorageError("stored file manifest is invalid".into()))?;
+        if manifest_result.meta.size != manifest_meta.size
+            || manifest_result.meta.version != manifest_meta.version
+        {
+            return Err(FileStorageError("stored file manifest is invalid".into()));
+        }
         let manifest = self
             .runtime
-            .block_on(self.store.get_range(&manifest_path, 0..manifest_meta.size))
+            .block_on(manifest_result.bytes())
             .map_err(|_| FileStorageError("stored file manifest is invalid".into()))?;
         if manifest.len() as u64 != manifest_meta.size {
             return Err(FileStorageError("stored file manifest is invalid".into()));
@@ -1159,11 +1175,24 @@ impl FileStorageBackend for S3StorageBackend {
             return Err(FileStorageError("stored file manifest is invalid".into()));
         }
         let object_path = self.object_path(tenant_id, file_ref, false, false)?;
+        let object_meta = self
+            .runtime
+            .block_on(self.store.head(&object_path))
+            .map_err(|_| FileStorageError("stored file is unavailable".into()))?;
+        if object_meta.size != size_bytes {
+            return Err(FileStorageError("stored file size is invalid".into()));
+        }
         let object = self
             .runtime
-            .block_on(self.store.get(&object_path))
+            .block_on(self.store.get_opts(
+                &object_path,
+                GetOptions {
+                    version: object_meta.version.clone(),
+                    ..GetOptions::default()
+                },
+            ))
             .map_err(|_| FileStorageError("stored file is unavailable".into()))?;
-        if object.meta.size != size_bytes {
+        if object.meta.size != size_bytes || object.meta.version != object_meta.version {
             return Err(FileStorageError("stored file size is invalid".into()));
         }
         let temp_path = std::env::temp_dir().join(format!(

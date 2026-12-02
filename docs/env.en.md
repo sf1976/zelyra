@@ -301,9 +301,14 @@ The process environment overrides project `.env`. Generated Compose passes
 the variables to the server; `.env` and PEM/key files are excluded from the
 build context. DNS is checked at setup and pinned. Proxy environment variables
 are not used. S3 downloads are currently capped at 100 MiB, hash-verified and
-buffered in memory. These settings do not enable or implement versioning,
-Object Lock, retention, separate storage accounts, audit or GDPR workflows;
-see [storage scope and limits](release-plans/1.9.7-storage.en.md).
+buffered in memory. For versioned buckets, Zelyra pins each manifest and file
+to the version returned by `HEAD`; the role needs `s3:GetObjectVersion` in addition to ordinary
+object read access. Removing a FileRef sends a regular `DeleteObject` without
+a version ID. In versioned buckets, S3 hides older versions behind a delete
+marker but does not physically erase them. Full version-history erasure is not
+implemented. These settings do not enable versioning; Object Lock, retention,
+separate storage accounts, audit and GDPR workflows are not implemented either. See
+[storage scope and limits](release-plans/1.9.7-storage.en.md).
 
 ## Password recovery
 
