@@ -461,6 +461,127 @@ fn project_mail_policy_reads_local_smtp_settings_and_redacts_secrets() {
     fs::remove_dir_all(directory).unwrap();
 }
 
+#[test]
+fn project_storage_configuration_selects_local_or_server_owned_s3() {
+    let _environment = TEST_ENVIRONMENT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let keys = [
+        "ZELYRA_STORAGE_BACKEND",
+        "ZELYRA_STORAGE_S3_ENDPOINT",
+        "ZELYRA_STORAGE_S3_REGION",
+        "ZELYRA_STORAGE_S3_BUCKET",
+        "ZELYRA_STORAGE_S3_ACCESS_KEY_ID",
+        "ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY",
+        "ZELYRA_STORAGE_S3_PREFIX",
+        "ZELYRA_STORAGE_S3_ALLOW_PRIVATE_ENDPOINT",
+        "ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP",
+        "ZELYRA_STORAGE_S3_CA_CERT",
+    ];
+    let previous = keys
+        .iter()
+        .map(|key| (*key, env::var_os(key)))
+        .collect::<Vec<_>>();
+    for key in keys {
+        env::remove_var(key);
+    }
+
+    let directory = std::env::temp_dir().join(format!(
+        "zelyra-storage-config-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&directory).unwrap();
+    let entry = directory.join("main.zyl");
+    fs::write(&entry, "fn main() {}\n").unwrap();
+    fs::write(
+        directory.join("s3-ca.pem"),
+        include_bytes!("../../tests/fixtures/smtp-test-ca.pem"),
+    )
+    .unwrap();
+
+    let local = project_upload_storage_config(entry.to_str().unwrap(), &directory).unwrap();
+    assert!(matches!(
+        local,
+        zelyra_web::file_storage::UploadStorageConfig::LocalRoot(root)
+            if root == directory.join("storage/zelyra")
+    ));
+
+    fs::write(directory.join(".env"), "ZELYRA_STORAGE_BACKEND=s3\n").unwrap();
+    let incomplete =
+        project_upload_storage_config(entry.to_str().unwrap(), &directory).unwrap_err();
+    assert!(incomplete.contains("ZELYRA_STORAGE_S3_ENDPOINT is required"));
+
+    fs::write(
+        directory.join(".env"),
+        concat!(
+            "ZELYRA_STORAGE_BACKEND=s3\n",
+            "ZELYRA_STORAGE_S3_ENDPOINT=http://127.0.0.1:19090\n",
+            "ZELYRA_STORAGE_S3_REGION=us-east-1\n",
+            "ZELYRA_STORAGE_S3_BUCKET=business-files\n",
+            "ZELYRA_STORAGE_S3_ACCESS_KEY_ID=local-test-user\n",
+            "ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY=local-test-secret\n",
+            "ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP=true\n",
+            "ZELYRA_STORAGE_S3_PREFIX=business/private-files\n",
+            "ZELYRA_STORAGE_S3_CA_CERT=s3-ca.pem\n",
+        ),
+    )
+    .unwrap();
+    let s3 = project_upload_storage_config(entry.to_str().unwrap(), &directory).unwrap();
+    let backend = s3.open().unwrap();
+    assert!(backend.capabilities().streaming_writes);
+    assert!(!backend.capabilities().immutable_retention);
+
+    fs::write(
+        directory.join(".env"),
+        "ZELYRA_STORAGE_BACKEND=s3\nZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP=yes\n",
+    )
+    .unwrap();
+    let invalid_flag =
+        project_upload_storage_config(entry.to_str().unwrap(), &directory).unwrap_err();
+    assert!(invalid_flag.contains("ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP must be `true` or `false`"));
+
+    fs::remove_dir_all(directory).unwrap();
+    for (key, value) in previous {
+        if let Some(value) = value {
+            env::set_var(key, value);
+        } else {
+            env::remove_var(key);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn s3_ca_configuration_rejects_symlink_files() {
+    use std::os::unix::fs::symlink;
+
+    let directory = std::env::temp_dir().join(format!(
+        "zelyra-s3-ca-symlink-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&directory).unwrap();
+    let entry = directory.join("main.zyl");
+    fs::write(&entry, "fn main() {}\n").unwrap();
+    fs::write(
+        directory.join("ca.pem"),
+        include_bytes!("../../tests/fixtures/smtp-test-ca.pem"),
+    )
+    .unwrap();
+    symlink("ca.pem", directory.join("ca-link.pem")).unwrap();
+
+    let error = project_storage_ca_certificate(entry.to_str().unwrap(), "ca-link.pem").unwrap_err();
+    assert!(error.contains("regular PEM file"));
+    fs::remove_dir_all(directory).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn smtp_ca_configuration_rejects_symlink_files() {
@@ -5654,6 +5775,12 @@ fn generated_mariadb_template_uses_selected_web_port() {
     assert!(env_example.contains("ZELYRA_SMTP_HOST=127.0.0.1"));
     assert!(env_example.contains("ZELYRA_SMTP_SECURITY=local_plaintext"));
     assert!(env_example.contains("never point local tests at real recipients"));
+    assert!(env_example.contains("ZELYRA_STORAGE_BACKEND=s3"));
+    assert!(
+        env_example.contains("ZELYRA_STORAGE_S3_ENDPOINT=https://s3.eu-central-1.amazonaws.com")
+    );
+    assert!(env_example.contains("ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY="));
+    assert!(env_example.contains("ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP=false"));
     assert!(
         compose.contains("ZELYRA_DB_CONNECT_TIMEOUT_SECS: ${ZELYRA_DB_CONNECT_TIMEOUT_SECS:-10}")
     );
@@ -5664,6 +5791,10 @@ fn generated_mariadb_template_uses_selected_web_port() {
     assert!(compose.contains("ZELYRA_DB_TLS_MODE: ${ZELYRA_DB_TLS_MODE:-disabled}"));
     assert!(compose.contains("ZELYRA_DB_TLS_CA_CERT_FILE: ${ZELYRA_DB_TLS_CA_CERT_FILE:-}"));
     assert!(compose.contains("ZELYRA_SMTP_SECURITY: ${ZELYRA_SMTP_SECURITY:-}"));
+    assert!(compose.contains("ZELYRA_STORAGE_BACKEND: ${ZELYRA_STORAGE_BACKEND:-local}"));
+    assert!(compose
+        .contains("ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY: ${ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY:-}"));
+    assert!(compose.contains("ZELYRA_STORAGE_S3_CA_CERT: ${ZELYRA_STORAGE_S3_CA_CERT:-}"));
     assert!(compose.contains("0.0.0.0:${ZELYRA_WEB_PORT:-8080}"));
     assert!(compose.contains(&format!(
         "127.0.0.1:${{ZELYRA_HOST_PORT:-{host_port}}}:${{ZELYRA_WEB_PORT:-8080}}"

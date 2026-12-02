@@ -1743,6 +1743,12 @@ impl WebApp {
         self
     }
 
+    /// Installs an explicit server-owned private upload storage configuration.
+    pub fn with_upload_storage_config(mut self, config: file_storage::UploadStorageConfig) -> Self {
+        self.upload_storage = Some(config);
+        self
+    }
+
     /// Installs a server-configured storage backend for private FileRef uploads.
     /// The backend receives tenant IDs only from authenticated request context.
     pub fn with_upload_storage_backend(

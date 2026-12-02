@@ -262,6 +262,49 @@ The worker later sends it over SMTP. Delivery is at least once and may produce
 duplicates. Configuration and a complete example are in
 [`mail.en.md`](mail.en.md).
 
+## Private FileRef storage in 1.9.7
+
+`zelyra serve` uses private local storage under `storage/zelyra` by default.
+Optionally, configure one S3-compatible storage account shared by all tenants.
+The server separates objects with fixed tenant and FileRef namespaces.
+Application requests cannot select an account, endpoint or bucket. Separate
+accounts per tenant are not yet available through project CLI configuration.
+
+```dotenv
+ZELYRA_STORAGE_BACKEND=s3
+ZELYRA_STORAGE_S3_ENDPOINT=https://s3.eu-central-1.amazonaws.com
+ZELYRA_STORAGE_S3_REGION=eu-central-1
+ZELYRA_STORAGE_S3_BUCKET=company-private-files
+ZELYRA_STORAGE_S3_ACCESS_KEY_ID=replace-with-server-secret
+ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY=replace-with-server-secret
+# Optional: defaults are shown.
+ZELYRA_STORAGE_S3_PREFIX=zelyra
+ZELYRA_STORAGE_S3_ALLOW_PRIVATE_ENDPOINT=false
+ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP=false
+# ZELYRA_STORAGE_S3_CA_CERT=/run/secrets/s3-ca.pem
+```
+
+| Variable | Default and allowed values | Classification and effect |
+|---|---|---|
+| `ZELYRA_STORAGE_BACKEND` | `local` (default) or `s3` | Operator setting for `zelyra serve` and the managed service. Unknown values fail startup. |
+| `ZELYRA_STORAGE_S3_ENDPOINT` | Required for `s3`; HTTPS URL | No path, URL credentials, query or fragment. Private IP addresses require the explicit opt-in below. |
+| `ZELYRA_STORAGE_S3_REGION` | Required for `s3`; ASCII letters, digits and `-` | Not a secret. Region expected by the S3 service. |
+| `ZELYRA_STORAGE_S3_BUCKET` | Required for `s3`; 3–63 lowercase letters, digits, `.` and `-` | Not a secret. Cannot start/end with `.` or `-` or contain `..`. |
+| `ZELYRA_STORAGE_S3_ACCESS_KEY_ID` | Required for `s3` | Operator secret. Keep it in ignored `.env`, the process environment or a secret store. |
+| `ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY` | Required for `s3` | High-sensitivity operator secret; never commit or print it. Debug output redacts credentials. |
+| `ZELYRA_STORAGE_S3_PREFIX` | Defaults to `zelyra`; non-empty path segments of ASCII letters, digits, `-`, `_` | Not a secret. `.` and `..` segments are rejected. |
+| `ZELYRA_STORAGE_S3_ALLOW_PRIVATE_ENDPOINT` | Boolean `true`/`false`; defaults to `false` | Enable only for an approved private, ULA or loopback endpoint. Link-local, unspecified and multicast addresses remain blocked. |
+| `ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP` | Boolean `true`/`false`; defaults to `false` | Plain HTTP only for test endpoints whose DNS answers are all loopback addresses. |
+| `ZELYRA_STORAGE_S3_CA_CERT` | Optional PEM file path; at most 64 KiB | Trust material, not a secret. Relative paths start at the project directory. For Compose, mount it read-only into the container. TLS certificate and hostname checks remain enabled. |
+
+The process environment overrides project `.env`. Generated Compose passes
+the variables to the server; `.env` and PEM/key files are excluded from the
+build context. DNS is checked at setup and pinned. Proxy environment variables
+are not used. S3 downloads are currently capped at 100 MiB, hash-verified and
+buffered in memory. These settings do not enable or implement versioning,
+Object Lock, retention, separate storage accounts, audit or GDPR workflows;
+see [storage scope and limits](release-plans/1.9.7-storage.en.md).
+
 ## Password recovery
 
 An auth declaration with `reset_tokens: password_resets` must also set

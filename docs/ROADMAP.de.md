@@ -137,11 +137,12 @@ Anwendungen mit jedem Schritt konkret verbessert:
 **1.9.7 Speicher:** Das [gemeinsame Speichermodul](release-plans/1.9.7-storage.de.md)
 hat einen backend-neutralen FileRef-Vertrag, ein streamendes lokales Backend,
 serverseitige Mandantenzuordnung und einen S3-Grundadapter für private
-FileRefs. S3-Versionierung/Object Lock, weitere S3-Abnahmedienste, SFTP,
-HTTPS-WebDAV, FTPS, explizites Legacy-FTP und optionales `rclone` sind noch
-offen. Zur Abnahme gehören außerdem mandantengebundene Speicherkonten,
-Transferstatus, Backup/Restore und Datenschutzanforderungen; der verlinkte
-Plan dokumentiert geprüfte Fähigkeiten und Grenzen.
+FileRefs. `zelyra serve` kann ein serverseitiges gemeinsames S3-Konto über
+Umgebungsvariablen auswählen; getrennte Konten je Mandant bleiben offen.
+S3-Versionierung/Object Lock, weitere S3-Abnahmedienste, SFTP, HTTPS-WebDAV,
+FTPS, explizites Legacy-FTP und optionales `rclone` sind ebenfalls offen. Zur
+Abnahme gehören Transferstatus, Backup/Restore und Datenschutzanforderungen;
+der verlinkte Plan dokumentiert geprüfte Fähigkeiten und Grenzen.
 
 Das Speicherziel umfasst außerdem Datenschutz durch Voreinstellungen,
 Verschlüsselung/Schlüsselverwaltung, Aufbewahrung/Löschung einschließlich

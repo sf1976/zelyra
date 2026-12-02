@@ -484,6 +484,22 @@ ZELYRA_DB_TLS_MODE=disabled
 # ZELYRA_SMTP_PASSWORD=
 # Queue with mail_queue and deliver only through an explicit outbox worker.
 # See https://github.com/sf1976/zelyra/blob/main/docs/mail.en.md
+# Optional shared private S3-compatible FileRef storage. Local storage remains
+# the default. Keep access secrets in this ignored .env file or a secret store;
+# never put them in zelyra.toml, source code, or a request.
+# ZELYRA_STORAGE_BACKEND=s3
+# ZELYRA_STORAGE_S3_ENDPOINT=https://s3.eu-central-1.amazonaws.com
+# ZELYRA_STORAGE_S3_REGION=eu-central-1
+# ZELYRA_STORAGE_S3_BUCKET=company-private-files
+# ZELYRA_STORAGE_S3_ACCESS_KEY_ID=
+# ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY=
+# ZELYRA_STORAGE_S3_PREFIX=zelyra
+# Private/ULA self-hosted endpoints require explicit opt-in; link-local remains blocked.
+# ZELYRA_STORAGE_S3_ALLOW_PRIVATE_ENDPOINT=false
+# Plain HTTP is permitted only for an explicitly enabled loopback test service.
+# ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP=false
+# Optional private CA path; for Compose, mount it read-only into the container.
+# ZELYRA_STORAGE_S3_CA_CERT=/run/secrets/s3-ca.pem
 # Optional password recovery mail delivery. Configure these values only when
 # auth declares a reset_tokens table; credentials remain local secrets.
 # ZELYRA_PUBLIC_BASE_URL=https://app.example.test
@@ -1195,6 +1211,16 @@ console = false
       ZELYRA_SMTP_FROM: ${ZELYRA_SMTP_FROM:-}
       ZELYRA_SMTP_USERNAME: ${ZELYRA_SMTP_USERNAME:-}
       ZELYRA_SMTP_PASSWORD: ${ZELYRA_SMTP_PASSWORD:-}
+      ZELYRA_STORAGE_BACKEND: ${ZELYRA_STORAGE_BACKEND:-local}
+      ZELYRA_STORAGE_S3_ENDPOINT: ${ZELYRA_STORAGE_S3_ENDPOINT:-}
+      ZELYRA_STORAGE_S3_REGION: ${ZELYRA_STORAGE_S3_REGION:-}
+      ZELYRA_STORAGE_S3_BUCKET: ${ZELYRA_STORAGE_S3_BUCKET:-}
+      ZELYRA_STORAGE_S3_ACCESS_KEY_ID: ${ZELYRA_STORAGE_S3_ACCESS_KEY_ID:-}
+      ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY: ${ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY:-}
+      ZELYRA_STORAGE_S3_PREFIX: ${ZELYRA_STORAGE_S3_PREFIX:-}
+      ZELYRA_STORAGE_S3_ALLOW_PRIVATE_ENDPOINT: ${ZELYRA_STORAGE_S3_ALLOW_PRIVATE_ENDPOINT:-}
+      ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP: ${ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP:-}
+      ZELYRA_STORAGE_S3_CA_CERT: ${ZELYRA_STORAGE_S3_CA_CERT:-}
       ZELYRA_RESET_DELIVERY_KEY: ${ZELYRA_RESET_DELIVERY_KEY:-}
     depends_on:
       mariadb:
@@ -10280,6 +10306,116 @@ fn project_optional_setting(path: &str, key: &str) -> Result<Option<String>, Str
     Ok(read_env_value(&env_path_string, key)?.filter(|value| !value.trim().is_empty()))
 }
 
+fn project_upload_storage_config(
+    path: &str,
+    project_root: &Path,
+) -> Result<zelyra_web::file_storage::UploadStorageConfig, String> {
+    use zelyra_web::file_storage::{S3StorageBackend, S3StorageConfig, UploadStorageConfig};
+
+    let backend =
+        project_optional_setting(path, "ZELYRA_STORAGE_BACKEND")?.unwrap_or_else(|| "local".into());
+    match backend.as_str() {
+        "local" => {
+            for key in [
+                "ZELYRA_STORAGE_S3_ENDPOINT",
+                "ZELYRA_STORAGE_S3_REGION",
+                "ZELYRA_STORAGE_S3_BUCKET",
+                "ZELYRA_STORAGE_S3_ACCESS_KEY_ID",
+                "ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY",
+                "ZELYRA_STORAGE_S3_PREFIX",
+                "ZELYRA_STORAGE_S3_ALLOW_PRIVATE_ENDPOINT",
+                "ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP",
+                "ZELYRA_STORAGE_S3_CA_CERT",
+            ] {
+                if project_optional_setting(path, key)?.is_some() {
+                    return Err(format!(
+                        "{key} is configured; set ZELYRA_STORAGE_BACKEND=s3 to enable S3 storage"
+                    ));
+                }
+            }
+            Ok(UploadStorageConfig::LocalRoot(
+                project_root.join("storage/zelyra"),
+            ))
+        }
+        "s3" => {
+            let required = |key: &str| {
+                project_optional_setting(path, key)?
+                    .ok_or_else(|| format!("{key} is required when S3 storage is enabled"))
+            };
+            let allow_private_endpoint =
+                project_bool_setting(path, "ZELYRA_STORAGE_S3_ALLOW_PRIVATE_ENDPOINT", false)?;
+            let allow_local_http =
+                project_bool_setting(path, "ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP", false)?;
+            let mut config = S3StorageConfig::new(
+                required("ZELYRA_STORAGE_S3_ENDPOINT")?,
+                required("ZELYRA_STORAGE_S3_REGION")?,
+                required("ZELYRA_STORAGE_S3_BUCKET")?,
+                required("ZELYRA_STORAGE_S3_ACCESS_KEY_ID")?,
+                required("ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY")?,
+            );
+            if let Some(prefix) = project_optional_setting(path, "ZELYRA_STORAGE_S3_PREFIX")? {
+                config = config.with_prefix(prefix);
+            }
+            if allow_private_endpoint {
+                config = config.with_private_endpoint_access(true);
+            }
+            if allow_local_http {
+                config = config.with_local_http(true);
+            }
+            if let Some(certificate_path) =
+                project_optional_setting(path, "ZELYRA_STORAGE_S3_CA_CERT")?
+            {
+                let pem = project_storage_ca_certificate(path, &certificate_path)?;
+                config = config.with_root_certificate_pem(pem);
+            }
+            let backend = S3StorageBackend::new(config)
+                .map_err(|error| format!("invalid S3 storage configuration: {error}"))?;
+            Ok(UploadStorageConfig::Backend(Arc::new(backend)))
+        }
+        _ => Err("ZELYRA_STORAGE_BACKEND must be `local` or `s3`".into()),
+    }
+}
+
+fn project_bool_setting(path: &str, key: &str, default: bool) -> Result<bool, String> {
+    match project_optional_setting(path, key)?.as_deref() {
+        None => Ok(default),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(_) => Err(format!("{key} must be `true` or `false`")),
+    }
+}
+
+fn project_storage_ca_certificate(
+    entry_path: &str,
+    configured_path: &str,
+) -> Result<String, String> {
+    const MAX_STORAGE_CA_CERTIFICATE_BYTES: u64 = 64 * 1024;
+    let configured_path = PathBuf::from(configured_path);
+    let project_directory = Path::new(entry_path)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let certificate_path = if configured_path.is_absolute() {
+        configured_path
+    } else {
+        project_directory.join(configured_path)
+    };
+    let metadata = fs::symlink_metadata(&certificate_path)
+        .map_err(|error| format!("cannot inspect ZELYRA_STORAGE_S3_CA_CERT file: {error}"))?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_STORAGE_CA_CERTIFICATE_BYTES {
+        return Err(
+            "ZELYRA_STORAGE_S3_CA_CERT must name a regular PEM file no larger than 64 KiB".into(),
+        );
+    }
+    let pem = fs::read(&certificate_path)
+        .map_err(|error| format!("cannot read ZELYRA_STORAGE_S3_CA_CERT file: {error}"))?;
+    if pem.len() as u64 > MAX_STORAGE_CA_CERTIFICATE_BYTES {
+        return Err("ZELYRA_STORAGE_S3_CA_CERT exceeds 64 KiB".into());
+    }
+    String::from_utf8(pem)
+        .map_err(|_| "ZELYRA_STORAGE_S3_CA_CERT must contain UTF-8 PEM text".into())
+}
+
 fn password_reset_mailer_from_environment(
     path: &str,
     database_url: &str,
@@ -11410,6 +11546,13 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let upload_storage = match project_upload_storage_config(&path, project_root) {
+        Ok(storage) => storage,
+        Err(error) => {
+            diagnostic(&path, "E-STORAGE-001", &error, 1, 1);
+            return ExitCode::from(1);
+        }
+    };
     let database_url = match database_url_for_project(
         project_root,
         program
@@ -12201,7 +12344,7 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
     }))
-    .with_upload_storage(project_root.join("storage/zelyra"))
+    .with_upload_storage_config(upload_storage)
     .with_apis(api_routes)
     .with_auth(
         env::var("ZELYRA_AUTH_TOKEN").ok(),

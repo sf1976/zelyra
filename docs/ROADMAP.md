@@ -132,9 +132,10 @@ business applications at each stage:
 has a backend-neutral FileRef contract, a streaming local backend, server-owned
 tenant mapping and a basic S3-compatible backend for private FileRefs. S3
 versioning/Object Lock, additional S3 acceptance services, SFTP, HTTPS WebDAV,
-FTPS, explicit legacy FTP and optional `rclone` remain open. Acceptance also
-covers tenant-bound storage accounts, transfer states, backup/restore and
-privacy requirements; see the linked plan for verified capabilities and limits.
+FTPS, explicit legacy FTP and optional `rclone` remain open. `zelyra serve` can
+select one server-owned S3 account from environment settings; separate accounts
+by tenant remain open. Acceptance also covers transfer states, backup/restore
+and privacy requirements; see the linked plan for verified capabilities and limits.
 
 Storage scope also includes privacy defaults, encryption/key management,
 retention/deletion across versions and restore, subject exports and documented
