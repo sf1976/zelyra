@@ -233,6 +233,7 @@ fn inspect_program(
         .iter()
         .map(|definition| (definition.name.clone(), definition.target.clone()))
         .collect();
+    validate_calendar_definitions(program, &aliases, &mut errors);
     for definition in &program.types {
         if let Err(message) = expand_type_aliases(&Type::Named(definition.name.clone()), &aliases) {
             errors.push(TypeError {
@@ -754,6 +755,245 @@ fn inspect_program(
         .inferred_expression_types
         .dedup_by(|current, previous| current.span == previous.span && current.ty == previous.ty);
     (checker.inferred_expression_types, checker.errors)
+}
+
+fn validate_calendar_definitions(
+    program: &Program,
+    aliases: &HashMap<String, Type>,
+    errors: &mut Vec<TypeError>,
+) {
+    let mut names = HashSet::new();
+    for table in &program.tables {
+        for calendar in &table.calendars {
+            if !names.insert(calendar.name.as_str()) {
+                errors.push(TypeError {
+                    code: "E-CALENDAR-001",
+                    message: format!("duplicate calendar `{}`", calendar.name),
+                    span: calendar.span,
+                });
+            }
+            let Some(scope) = &table.tenant_scope else {
+                errors.push(TypeError {
+                    code: "E-CALENDAR-002",
+                    message: format!(
+                        "calendar `{}` requires a tenant-scoped event table",
+                        calendar.name
+                    ),
+                    span: calendar.span,
+                });
+                continue;
+            };
+            if !table
+                .columns
+                .iter()
+                .any(|column| column.name == "id" && column.primary_key)
+            {
+                errors.push(TypeError {
+                    code: "E-CALENDAR-002",
+                    message: format!(
+                        "calendar event table `{}` must declare `id` as its primary key",
+                        table.name
+                    ),
+                    span: calendar.span,
+                });
+            }
+
+            let Some(resource) = table
+                .columns
+                .iter()
+                .find(|column| column.name == calendar.resource_field)
+            else {
+                errors.push(TypeError {
+                    code: "E-CALENDAR-002",
+                    message: format!(
+                        "calendar `{}` references missing resource field `{}.{}`",
+                        calendar.name, table.name, calendar.resource_field
+                    ),
+                    span: calendar.resource_span,
+                });
+                continue;
+            };
+            if !resource.required {
+                errors.push(TypeError {
+                    code: "E-CALENDAR-002",
+                    message: format!(
+                        "calendar resource field `{}.{}` must be required",
+                        table.name, resource.name
+                    ),
+                    span: calendar.resource_span,
+                });
+            }
+            let resource_type = expand_type_aliases(&resource.ty, aliases).ok();
+            let resource_table_name = match resource_type {
+                Some(Type::Named(name)) => Some(name),
+                _ => None,
+            };
+            let resource_table = resource_table_name.as_deref().and_then(|resource_name| {
+                program.tables.iter().find(|candidate| {
+                    candidate.name == resource_name
+                        || singular_table_type(&candidate.name).as_deref() == Some(resource_name)
+                })
+            });
+            let Some(resource_table) = resource_table else {
+                errors.push(TypeError {
+                    code: "E-CALENDAR-002",
+                    message: format!(
+                        "calendar resource field `{}.{}` must reference a declared resource table",
+                        table.name, resource.name
+                    ),
+                    span: calendar.resource_span,
+                });
+                continue;
+            };
+            if !resource_table
+                .columns
+                .iter()
+                .any(|column| column.name == "id" && column.primary_key)
+            {
+                errors.push(TypeError {
+                    code: "E-CALENDAR-002",
+                    message: format!(
+                        "calendar resource table `{}` must declare `id` as its primary key",
+                        resource_table.name
+                    ),
+                    span: calendar.resource_span,
+                });
+            }
+            let matching_tenant_scope =
+                resource_table.tenant_scope.as_ref().is_some_and(|target| {
+                    expand_type_aliases(&scope.tenant_type, aliases).ok()
+                        == expand_type_aliases(&target.tenant_type, aliases).ok()
+                });
+            if !matching_tenant_scope {
+                errors.push(TypeError {
+                    code: "E-CALENDAR-002",
+                    message: format!(
+                        "calendar resource table `{}` must use the same tenant ID type as `{}`",
+                        resource_table.name, table.name
+                    ),
+                    span: calendar.resource_span,
+                });
+            }
+
+            for (field_name, field_span, role) in [
+                (
+                    calendar.starts_at_field.as_str(),
+                    calendar.starts_at_span,
+                    "start",
+                ),
+                (
+                    calendar.ends_at_field.as_str(),
+                    calendar.ends_at_span,
+                    "end",
+                ),
+            ] {
+                let Some(column) = table
+                    .columns
+                    .iter()
+                    .find(|column| column.name == field_name)
+                else {
+                    errors.push(TypeError {
+                        code: "E-CALENDAR-003",
+                        message: format!(
+                            "calendar `{}` references missing {role} field `{}.{field_name}`",
+                            calendar.name, table.name
+                        ),
+                        span: field_span,
+                    });
+                    continue;
+                };
+                if !column.required
+                    || expand_type_aliases(&column.ty, aliases).ok() != Some(Type::Timestamp)
+                {
+                    errors.push(TypeError {
+                        code: "E-CALENDAR-003",
+                        message: format!(
+                            "calendar {role} field `{}.{}` must be a required Timestamp",
+                            table.name, column.name
+                        ),
+                        span: field_span,
+                    });
+                }
+            }
+
+            let Some(state_column) = table
+                .columns
+                .iter()
+                .find(|column| column.name == calendar.state_field)
+            else {
+                errors.push(TypeError {
+                    code: "E-CALENDAR-004",
+                    message: format!(
+                        "calendar `{}` references missing state field `{}.{}`",
+                        calendar.name, table.name, calendar.state_field
+                    ),
+                    span: calendar.state_span,
+                });
+                continue;
+            };
+            let state_machine = table
+                .state_machines
+                .iter()
+                .find(|machine| machine.column == calendar.state_field);
+            if !state_column.required
+                || expand_type_aliases(&state_column.ty, aliases).ok() != Some(Type::String)
+            {
+                errors.push(TypeError {
+                    code: "E-CALENDAR-004",
+                    message: format!(
+                        "calendar state field `{}.{}` must be a required String",
+                        table.name, state_column.name
+                    ),
+                    span: calendar.state_span,
+                });
+                continue;
+            }
+            let Some(state_machine) = state_machine else {
+                errors.push(TypeError {
+                    code: "E-CALENDAR-004",
+                    message: format!(
+                        "calendar state field `{}.{}` must have a states machine",
+                        table.name, state_column.name
+                    ),
+                    span: calendar.state_span,
+                });
+                continue;
+            };
+            if calendar.occupying_states.is_empty() {
+                errors.push(TypeError {
+                    code: "E-CALENDAR-004",
+                    message: format!(
+                        "calendar `{}` must declare at least one occupying state",
+                        calendar.name
+                    ),
+                    span: calendar.occupying_states_span,
+                });
+                continue;
+            }
+            let mut occupying_states = HashSet::new();
+            for (state, span) in &calendar.occupying_states {
+                if !occupying_states.insert(state.as_str()) {
+                    errors.push(TypeError {
+                        code: "E-CALENDAR-004",
+                        message: format!(
+                            "calendar `{}` repeats occupying state `{state}`",
+                            calendar.name
+                        ),
+                        span: *span,
+                    });
+                } else if !state_machine.is_valid_state(state) {
+                    errors.push(TypeError {
+                        code: "E-CALENDAR-004",
+                        message: format!(
+                            "calendar `{}` uses unknown state `{state}` for state field `{}.{}`",
+                            calendar.name, table.name, state_column.name
+                        ),
+                        span: *span,
+                    });
+                }
+            }
+        }
+    }
 }
 
 fn valid_five_field_cron(expression: &str) -> bool {

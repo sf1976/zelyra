@@ -9,7 +9,8 @@ The current export contains:
 
 - `source_files` and `modules`, including project-local imports and exports,
 - `symbols` for functions, records, enums, aliases, views, and components,
-- `tables` with column types and structural properties,
+- `tables` with column types and structural properties, including native
+  calendar bindings and source locations for each mapped field,
 - `routes`, including generated form, CRUD, and authentication routes,
 - `apis` with input/output types, error statuses, and permission metadata,
 - `forms` with field types, validation rules, and action metadata,

@@ -9,7 +9,8 @@ Der Export enthält aktuell:
 
 - `source_files` und `modules` mit projektbezogenen Importen und Exporten,
 - `symbols` für Funktionen, Records, Enums, Aliase, Views und Komponenten,
-- `tables` samt Spaltentypen und strukturellen Eigenschaften,
+- `tables` samt Spaltentypen und strukturellen Eigenschaften, einschließlich
+  nativer Kalenderzuordnungen und Quellpositionen der gebundenen Felder,
 - `routes` einschließlich generierter Formular-, CRUD- und Auth-Routen,
 - `apis` mit Ein-/Ausgabetypen, Fehlerstatus und Berechtigungsmetadaten,
 - `forms` mit Feldtypen, Validierungsregeln und Aktionsmetadaten,

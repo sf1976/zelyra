@@ -1950,6 +1950,7 @@ pub struct DatabaseDef {
 pub struct TableDef {
     pub name: String,
     pub columns: Vec<ColumnDef>,
+    pub calendars: Vec<CalendarDef>,
     pub validations: Vec<TableValidationDef>,
     pub state_machines: Vec<TableStateMachineDef>,
     pub indexes: Vec<IndexDef>,
@@ -1960,6 +1961,22 @@ pub struct TableDef {
     pub tenant_scope: Option<TenantScopeDef>,
     pub is_ledger: bool,
     pub is_auditable: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct CalendarDef {
+    pub name: String,
+    pub resource_field: String,
+    pub resource_span: Span,
+    pub starts_at_field: String,
+    pub starts_at_span: Span,
+    pub ends_at_field: String,
+    pub ends_at_span: Span,
+    pub state_field: String,
+    pub state_span: Span,
+    pub occupying_states: Vec<(String, Span)>,
+    pub occupying_states_span: Span,
     pub span: Span,
 }
 

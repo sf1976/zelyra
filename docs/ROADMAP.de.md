@@ -204,6 +204,14 @@ Versandkonten, Vorlagen, Anhänge und Versandstatus eingeplant. Es baut auf der
 bestehenden Mail-/Outbox-Funktion auf und wird vor Kalenderbenachrichtigungen
 integriert; die Erweiterung ist noch nicht geliefert.
 
+**1.9.7 Kalenderbindung:** Der Zweig parst und typprüft jetzt einen
+verschachtelten `calendar`-Block in mandantengebundenen Termintabellen. Geprüft
+werden Mandantenidentität der Ressource, erforderliche UTC-Zeitstempel und
+belegende Zustände aus der Tabellen-Zustandsmaschine. `zelyra reflect`
+exportiert Bindung und Quellorte; auch der lokale Zeit-/DST-Resolver ist
+umgesetzt. Verfügbarkeit, Kapazität, atomare Buchung, Ansichten, öffentliche
+Tokens, iCalendar-Erzeugung und Provideradapter bleiben offen.
+
 ### Zusätzliche verbindliche 2.0.0-Gate: Projektinitialisierung & Datenbankkonfiguration
 
 Diese Anforderungen ergänzen alle übrigen `2.0.0`-Exit-Kriterien; sie ersetzen

@@ -67,6 +67,7 @@ fn number_series_allocator_is_atomic_and_scoped_per_tenant() {
     }];
     route.table = Some(zelyra_ast::TableDef {
         name: table.clone(),
+        calendars: Vec::new(),
         columns: vec![zelyra_ast::ColumnDef {
             name: "number".into(),
             ty: Type::String,
@@ -1440,6 +1441,7 @@ fn child_collection_form_route() -> FormRoute {
         },
         table: zelyra_ast::TableDef {
             name: "invoice_items".into(),
+            calendars: Vec::new(),
             columns: Vec::new(),
             validations: Vec::new(),
             state_machines: Vec::new(),
@@ -1557,6 +1559,7 @@ fn legacy_invoice_number_generation_remains_for_fields_without_a_sequence() {
 
     route.table = Some(zelyra_ast::TableDef {
         name: "invoices".into(),
+        calendars: Vec::new(),
         columns: vec![zelyra_ast::ColumnDef {
             name: "invoice_number".into(),
             ty: Type::String,
@@ -2637,6 +2640,7 @@ fn relation_form_route() -> FormRoute {
     });
     route.table = Some(zelyra_ast::TableDef {
         name: "customers".into(),
+        calendars: Vec::new(),
         validations: Vec::new(),
         state_machines: Vec::new(),
         tenant_scope: None,
@@ -2708,6 +2712,7 @@ fn formats_crud_audit_changes_without_exposing_sensitive_values() {
     let mut route = form_route();
     route.table = Some(zelyra_ast::TableDef {
         name: "customers".into(),
+        calendars: Vec::new(),
         validations: Vec::new(),
         state_machines: Vec::new(),
         tenant_scope: None,

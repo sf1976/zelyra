@@ -1701,6 +1701,7 @@ mod tests {
             databases: Vec::new(),
             tables: vec![TableDef {
                 name: "documents".into(),
+                calendars: Vec::new(),
                 validations: Vec::new(),
                 state_machines: Vec::new(),
                 indexes: Vec::new(),
@@ -2358,6 +2359,7 @@ mod tests {
         };
         let table = TableDef {
             name: "customers".into(),
+            calendars: Vec::new(),
             validations: Vec::new(),
             state_machines: Vec::new(),
             tenant_scope: None,

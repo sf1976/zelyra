@@ -3332,6 +3332,7 @@ impl<'a> Parser<'a> {
         };
         self.expect(TokenKind::LBrace, "`{` after table name")?;
         let mut columns = Vec::new();
+        let mut calendars = Vec::new();
         let mut validations = Vec::new();
         let mut state_machines = Vec::new();
         let mut indexes = Vec::new();
@@ -3350,6 +3351,8 @@ impl<'a> Parser<'a> {
                 access = self.table_access_definition()?;
             } else if self.at_word_followed_by("validate", &TokenKind::LBrace) {
                 validations.extend(self.table_validation_block()?);
+            } else if self.at_calendar_block() {
+                calendars.push(self.calendar_definition()?);
             } else if self.at_table_states_block() {
                 state_machines.push(self.table_state_machine_block()?);
             } else {
@@ -3361,6 +3364,7 @@ impl<'a> Parser<'a> {
         Ok(TableDef {
             name,
             columns,
+            calendars,
             validations,
             state_machines,
             indexes,
@@ -3369,6 +3373,150 @@ impl<'a> Parser<'a> {
             tenant_scope,
             is_ledger,
             is_auditable,
+            span: start.join(end),
+        })
+    }
+
+    fn at_calendar_block(&self) -> bool {
+        self.at_word("calendar")
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|token| matches!(token.kind, TokenKind::Ident(_)))
+            && self
+                .tokens
+                .get(self.pos + 2)
+                .is_some_and(|token| token.kind == TokenKind::LBrace)
+    }
+
+    fn calendar_definition(&mut self) -> Result<zelyra_ast::CalendarDef, ParseError> {
+        let (_, start) = self.ident("`calendar`")?;
+        let (name, _) = self.ident("calendar name")?;
+        self.expect(TokenKind::LBrace, "`{` after calendar name")?;
+        let mut resource = None;
+        let mut starts_at = None;
+        let mut ends_at = None;
+        let mut state = None;
+        let mut occupying_states = None;
+        let mut occupying_states_span = None;
+        self.skip_newlines();
+        while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+            let (field, field_span) = self.field_ident("calendar field")?;
+            self.expect(TokenKind::Colon, "`:` after calendar field")?;
+            match field.as_str() {
+                "resource" => {
+                    if resource.is_some() {
+                        return Err(ParseError {
+                            message: "calendar `resource` may only be declared once".into(),
+                            span: field_span,
+                        });
+                    }
+                    resource = Some(self.field_ident("resource column")?);
+                }
+                "starts_at" => {
+                    if starts_at.is_some() {
+                        return Err(ParseError {
+                            message: "calendar `starts_at` may only be declared once".into(),
+                            span: field_span,
+                        });
+                    }
+                    starts_at = Some(self.field_ident("start timestamp column")?);
+                }
+                "ends_at" => {
+                    if ends_at.is_some() {
+                        return Err(ParseError {
+                            message: "calendar `ends_at` may only be declared once".into(),
+                            span: field_span,
+                        });
+                    }
+                    ends_at = Some(self.field_ident("end timestamp column")?);
+                }
+                "state" => {
+                    if state.is_some() {
+                        return Err(ParseError {
+                            message: "calendar `state` may only be declared once".into(),
+                            span: field_span,
+                        });
+                    }
+                    state = Some(self.field_ident("state column")?);
+                }
+                "occupying_states" => {
+                    if occupying_states.is_some() {
+                        return Err(ParseError {
+                            message: "calendar `occupying_states` may only be declared once".into(),
+                            span: field_span,
+                        });
+                    }
+                    self.expect(TokenKind::LBracket, "`[` before occupying states")?;
+                    let mut values = Vec::new();
+                    self.skip_newlines();
+                    while !self.at(&TokenKind::RBracket) && !self.at(&TokenKind::Eof) {
+                        let (value, value_span) = self.state_label("state label")?;
+                        values.push((value, value_span));
+                        self.skip_newlines();
+                        if self.at(&TokenKind::Comma) {
+                            self.advance();
+                            self.skip_newlines();
+                        } else if !self.at(&TokenKind::RBracket) {
+                            return self.error("expected `,` or `]` after occupying state");
+                        }
+                    }
+                    let end = self.expect(TokenKind::RBracket, "`]` after occupying states")?;
+                    occupying_states_span = Some(field_span.join(end));
+                    occupying_states = Some(values);
+                }
+                _ => {
+                    return Err(ParseError {
+                        message: format!("unknown calendar field `{field}`"),
+                        span: field_span,
+                    });
+                }
+            }
+            self.skip_newlines();
+        }
+        let end = self.expect(TokenKind::RBrace, "`}` after calendar definition")?;
+        let Some((resource_field, resource_span)) = resource else {
+            return Err(ParseError {
+                message: "calendar requires a `resource` column".into(),
+                span: start.join(end),
+            });
+        };
+        let Some((starts_at_field, starts_at_span)) = starts_at else {
+            return Err(ParseError {
+                message: "calendar requires a `starts_at` column".into(),
+                span: start.join(end),
+            });
+        };
+        let Some((ends_at_field, ends_at_span)) = ends_at else {
+            return Err(ParseError {
+                message: "calendar requires an `ends_at` column".into(),
+                span: start.join(end),
+            });
+        };
+        let Some((state_field, state_span)) = state else {
+            return Err(ParseError {
+                message: "calendar requires a `state` column".into(),
+                span: start.join(end),
+            });
+        };
+        let Some(occupying_states) = occupying_states else {
+            return Err(ParseError {
+                message: "calendar requires `occupying_states`".into(),
+                span: start.join(end),
+            });
+        };
+        Ok(zelyra_ast::CalendarDef {
+            name,
+            resource_field,
+            resource_span,
+            starts_at_field,
+            starts_at_span,
+            ends_at_field,
+            ends_at_span,
+            state_field,
+            state_span,
+            occupying_states,
+            occupying_states_span: occupying_states_span.unwrap_or(start),
             span: start.join(end),
         })
     }
@@ -8455,6 +8603,44 @@ fn run_recurring_invoices() { }
             parse(&lex("schedule nightly { command: sync timezone: \"UTC\" }").unwrap())
                 .unwrap_err();
         assert!(missing_cron.message.contains("requires `cron`"));
+    }
+
+    #[test]
+    fn parses_nested_calendar_binding_and_occupying_states() {
+        let source = r#"
+            table appointments {
+                calendar Appointments {
+                    resource: room
+                    starts_at: begins_at
+                    ends_at: finishes_at
+                    state: status
+                    occupying_states: [Requested, Confirmed]
+                }
+            }
+        "#;
+        let program = parse(&lex(source).unwrap()).unwrap();
+        let calendar = &program.tables[0].calendars[0];
+        assert_eq!(calendar.name, "Appointments");
+        assert_eq!(calendar.resource_field, "room");
+        assert_eq!(calendar.starts_at_field, "begins_at");
+        assert_eq!(calendar.ends_at_field, "finishes_at");
+        assert_eq!(calendar.state_field, "status");
+        assert_eq!(
+            calendar
+                .occupying_states
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["Requested", "Confirmed"]
+        );
+
+        let duplicate = parse(
+            &lex(r#"table appointments { calendar A { resource: room resource: other starts_at: begins ends_at: finishes state: status occupying_states: [Busy] } }"#).unwrap(),
+        )
+        .unwrap_err();
+        assert!(duplicate
+            .message
+            .contains("resource` may only be declared once"));
     }
 
     #[test]

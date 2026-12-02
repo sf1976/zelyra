@@ -131,6 +131,15 @@ fn build(program: &zelyra_ast::Program, sources: &[project::ProjectSource]) -> V
         "tenant_scope": table.tenant_scope.as_ref().map(|scope| json!({ "column": scope.column, "type": scope.tenant_type.to_string() })),
         "is_ledger": table.is_ledger,
         "is_auditable": table.is_auditable,
+        "calendars": table.calendars.iter().map(|calendar| json!({
+            "name": calendar.name,
+            "resource": { "field": calendar.resource_field, "source": source_location(calendar.resource_span, sources) },
+            "starts_at": { "field": calendar.starts_at_field, "source": source_location(calendar.starts_at_span, sources) },
+            "ends_at": { "field": calendar.ends_at_field, "source": source_location(calendar.ends_at_span, sources) },
+            "state": { "field": calendar.state_field, "source": source_location(calendar.state_span, sources) },
+            "occupying_states": calendar.occupying_states.iter().map(|(state, span)| json!({ "name": state, "source": source_location(*span, sources) })).collect::<Vec<_>>(),
+            "source": source_location(calendar.span, sources),
+        })).collect::<Vec<_>>(),
         "state_machines": table.state_machines.iter().map(|machine| json!({
             "column": machine.column,
             "initial": machine.initial_state(table),

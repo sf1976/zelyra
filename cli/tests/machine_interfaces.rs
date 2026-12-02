@@ -181,6 +181,69 @@ fn main() {}
 }
 
 #[test]
+fn reflect_exports_calendar_bindings_and_their_source_locations() {
+    let source = r#"
+type TenantId = Id
+table rooms scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+}
+table appointments scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    room: Room required
+    begins_at: Timestamp required
+    finishes_at: Timestamp required
+    status: String(24) required default "Requested"
+    states status {
+        Requested -> Confirmed, Cancelled
+        Confirmed -> Cancelled
+        Cancelled -> final
+    }
+    calendar Appointments {
+        resource: room
+        starts_at: begins_at
+        ends_at: finishes_at
+        state: status
+        occupying_states: [Requested, Confirmed]
+    }
+}
+fn main() {}
+"#;
+    let (directory, path) = temporary_project_source("reflect-calendar", source);
+    let output = Command::new(binary())
+        .args(["reflect", path.to_str().unwrap(), "--format=json"])
+        .output()
+        .expect("reflect command should run");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let appointment_table = json["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|table| table["name"] == "appointments")
+        .unwrap();
+    assert_eq!(appointment_table["calendars"][0]["name"], "Appointments");
+    assert_eq!(
+        appointment_table["calendars"][0]["resource"]["field"],
+        "room"
+    );
+    assert_eq!(
+        appointment_table["calendars"][0]["occupying_states"][1]["name"],
+        "Confirmed"
+    );
+    assert_eq!(
+        appointment_table["calendars"][0]["starts_at"]["source"]["line"],
+        21
+    );
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn reflect_rejects_unchecked_projects_without_emitting_a_success_document() {
     let (directory, path) = temporary_project_source("reflect-invalid", "fn main( {");
     let output = Command::new(binary())

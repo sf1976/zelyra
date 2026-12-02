@@ -193,6 +193,14 @@ Transactional), tenant-bound delivery accounts, templates, attachments and
 delivery status. It builds on existing mail/outbox support and will be
 integrated before calendar notifications; the extension is not yet delivered.
 
+**1.9.7 calendar binding:** The branch now parses and type-checks a nested
+`calendar` mapping on tenant-scoped event tables, validating resource tenant
+identity, required UTC timestamps and occupying states from the table state
+machine. `zelyra reflect` exports the binding and source locations. The
+local-time/DST resolver is also implemented. Availability, capacity, atomic
+booking, views, public tokens, iCalendar generation and provider adapters
+remain open.
+
 ### Additional Binding 2.0.0 Gate: Project Initialization & Database Configuration
 
 These requirements add to every other `2.0.0` exit criterion; they do not

@@ -1680,6 +1680,82 @@ fn main() {
 }
 
 #[test]
+fn calendar_declaration_checks_tenant_resource_time_and_state_bindings() {
+    let source = r#"
+type TenantId = Id
+table rooms scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+}
+table appointments scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    room: Room required
+    begins_at: Timestamp required
+    finishes_at: Timestamp required
+    status: String(24) required default "Requested"
+    states status {
+        Requested -> Confirmed, Cancelled
+        Confirmed -> Cancelled
+        Cancelled -> final
+    }
+    calendar Appointments {
+        resource: room
+        starts_at: begins_at
+        ends_at: finishes_at
+        state: status
+        occupying_states: [Requested, Confirmed]
+    }
+}
+fn main() {}
+"#;
+    check(&parse(&lex(source).unwrap()).unwrap()).expect("valid tenant calendar declaration");
+
+    let missing_start = source.replace("starts_at: begins_at", "starts_at: starts_missing");
+    let errors = check(&parse(&lex(&missing_start).unwrap()).unwrap())
+        .expect_err("calendar fields must exist in the event table");
+    let error = errors
+        .iter()
+        .find(|error| error.code == "E-CALENDAR-003")
+        .expect("calendar field diagnostic");
+    assert_eq!(
+        error.span.start,
+        missing_start.find("starts_missing").unwrap()
+    );
+
+    let wrong_start_type =
+        source.replace("begins_at: Timestamp required", "begins_at: Date required");
+    let errors = check(&parse(&lex(&wrong_start_type).unwrap()).unwrap())
+        .expect_err("calendar boundaries must use UTC Timestamps");
+    assert!(errors.iter().any(|error| error.code == "E-CALENDAR-003"));
+
+    let unknown_state = source.replace("[Requested, Confirmed]", "[Requested, Unknown]");
+    let errors = check(&parse(&lex(&unknown_state).unwrap()).unwrap())
+        .expect_err("occupying states must belong to the declared state machine");
+    assert!(errors.iter().any(|error| error.code == "E-CALENDAR-004"));
+
+    let no_occupying_states = source.replace("[Requested, Confirmed]", "[]");
+    let errors = check(&parse(&lex(&no_occupying_states).unwrap()).unwrap())
+        .expect_err("a calendar must declare at least one occupying state");
+    let error = errors
+        .iter()
+        .find(|error| error.code == "E-CALENDAR-004")
+        .expect("occupying-state diagnostic");
+    assert_eq!(
+        error.span.start,
+        no_occupying_states.find("occupying_states").unwrap()
+    );
+
+    let unscoped_resource = source.replace(
+        "table rooms scoped by tenant_id: TenantId {",
+        "table rooms {",
+    );
+    let errors = check(&parse(&lex(&unscoped_resource).unwrap()).unwrap())
+        .expect_err("calendar resources must use the event tenant identity");
+    assert!(errors.iter().any(|error| error.code == "E-CALENDAR-002"));
+}
+
+#[test]
 fn decimal_quantize_rejects_invalid_scale_and_rounding_mode() {
     assert!(quantize_decimal(1, 10, "half_up").is_err());
     assert!(quantize_decimal(1, 2, "bankers_maybe").is_err());
