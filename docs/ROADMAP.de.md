@@ -219,8 +219,11 @@ die statisch geprüfte Bindung für Mandant, Ressource, Status und UTC-Zeitraum,
 verlangt eine exakte Tabellen-Leseberechtigung, erzwingt den verifizierten
 API-Mandanten und unterstützt MariaDB/PostgreSQL. Eine reine
 Freifensterberechnung führt die gelieferten Intervalle mit expliziten
-nichtnegativen Puffern zusammen und begrenzt sie. Wochenpläne, Ausnahmen,
-Kapazität, atomare Buchung, Ansichten, öffentliche Tokens,
+nichtnegativen Puffern zusammen und begrenzt sie. `calendar_weekly_windows_result`
+expandiert übergebene Wochenpläne und Datums-Ausnahmen mit expliziter
+Zeitzone/DST-Strategie zu UTC-Fenstern, lädt oder autorisiert aber keine
+gespeicherten Pläne. Persistente Wochenpläne/Ausnahmen, Kapazität, atomare
+Buchung, Ansichten, öffentliche Tokens,
 iCalendar-Erzeugung und Provideradapter bleiben offen.
 
 ### Zusätzliche verbindliche 2.0.0-Gate: Projektinitialisierung & Datenbankkonfiguration

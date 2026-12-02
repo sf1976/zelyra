@@ -7902,3 +7902,160 @@ fn test_rich_assertion_builtins_pass_and_fail_cleanly() {
     .unwrap();
     assert!(check(&non_result_ok).is_err());
 }
+
+#[test]
+fn calendar_weekly_windows_apply_rules_date_overrides_and_utc_clipping() {
+    let source = r#"
+fn availability(
+    start: Timestamp,
+    end: Timestamp,
+    zone: String,
+    rules: List<Tuple<Int, Time, Time>>,
+    exceptions: List<Tuple<Date, List<Tuple<Time, Time>>>>,
+    policy: String
+) -> Result<List<Tuple<Timestamp, Timestamp>>, String> {
+    return calendar_weekly_windows_result(start, end, zone, rules, exceptions, policy)
+}
+fn main() {}
+"#;
+    let program = parse(&lex(source).unwrap()).unwrap();
+    check(&program).unwrap();
+    let utc_ms = |date: &str, time: &str| {
+        chrono::NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%Y-%m-%d %H:%M:%S")
+            .unwrap()
+            .and_utc()
+            .timestamp_millis()
+    };
+    let result = execute_function(
+        &program,
+        "availability",
+        vec![
+            Value::Timestamp(utc_ms("2024-01-01", "10:00:00")),
+            Value::Timestamp(utc_ms("2024-01-04", "00:00:00")),
+            Value::String("UTC".into()),
+            Value::Array(vec![
+                Value::Tuple(vec![
+                    Value::Int(1),
+                    Value::Time("09:00:00".into()),
+                    Value::Time("12:00:00".into()),
+                ]),
+                Value::Tuple(vec![
+                    Value::Int(2),
+                    Value::Time("09:00:00".into()),
+                    Value::Time("17:00:00".into()),
+                ]),
+                Value::Tuple(vec![
+                    Value::Int(3),
+                    Value::Time("13:00:00".into()),
+                    Value::Time("15:00:00".into()),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::Tuple(vec![
+                    Value::Date("2024-01-02".into()),
+                    Value::Array(vec![Value::Tuple(vec![
+                        Value::Time("10:30:00".into()),
+                        Value::Time("11:30:00".into()),
+                    ])]),
+                ]),
+                Value::Tuple(vec![
+                    Value::Date("2024-01-03".into()),
+                    Value::Array(Vec::new()),
+                ]),
+            ]),
+            Value::String("reject".into()),
+        ],
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        Value::Result(Ok(Box::new(Value::Array(vec![
+            Value::Tuple(vec![
+                Value::Timestamp(utc_ms("2024-01-01", "10:00:00")),
+                Value::Timestamp(utc_ms("2024-01-01", "12:00:00")),
+            ]),
+            Value::Tuple(vec![
+                Value::Timestamp(utc_ms("2024-01-02", "10:30:00")),
+                Value::Timestamp(utc_ms("2024-01-02", "11:30:00")),
+            ]),
+        ]))))
+    );
+    let invalid = source.replace("rules: List<Tuple<Int, Time, Time>>", "rules: List<String>");
+    assert!(check(&parse(&lex(&invalid).unwrap()).unwrap()).is_err());
+}
+
+#[test]
+fn calendar_weekly_windows_resolve_dst_and_reject_duplicate_exceptions() {
+    let utc_ms = |date: &str, time: &str| {
+        chrono::NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%Y-%m-%d %H:%M:%S")
+            .unwrap()
+            .and_utc()
+            .timestamp_millis()
+    };
+    let weekly = Value::Array(vec![Value::Tuple(vec![
+        Value::Int(7),
+        Value::Time("02:30:00".into()),
+        Value::Time("04:00:00".into()),
+    ])]);
+    let compute = |date: &str, start: &str, end: &str, policy: &str| {
+        pure_builtins::execute_pure_builtin(
+            "calendar_weekly_windows_result",
+            vec![
+                Value::Timestamp(utc_ms(date, start)),
+                Value::Timestamp(utc_ms(date, end)),
+                Value::String("Europe/Berlin".into()),
+                weekly.clone(),
+                Value::Array(Vec::new()),
+                Value::String(policy.into()),
+            ],
+            Span::default(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        compute("2024-03-31", "00:00:00", "03:00:00", "next_valid"),
+        Value::Result(Ok(Box::new(Value::Array(vec![Value::Tuple(vec![
+            Value::Timestamp(utc_ms("2024-03-31", "01:00:00")),
+            Value::Timestamp(utc_ms("2024-03-31", "02:00:00")),
+        ])]))))
+    );
+    assert_eq!(
+        compute("2024-10-27", "00:00:00", "03:00:00", "earlier"),
+        Value::Result(Ok(Box::new(Value::Array(vec![Value::Tuple(vec![
+            Value::Timestamp(utc_ms("2024-10-27", "00:30:00")),
+            Value::Timestamp(utc_ms("2024-10-27", "03:00:00")),
+        ])]))))
+    );
+    assert_eq!(
+        compute("2024-10-27", "00:00:00", "03:00:00", "later"),
+        Value::Result(Ok(Box::new(Value::Array(vec![Value::Tuple(vec![
+            Value::Timestamp(utc_ms("2024-10-27", "01:30:00")),
+            Value::Timestamp(utc_ms("2024-10-27", "03:00:00")),
+        ])]))))
+    );
+    let exception = Value::Tuple(vec![
+        Value::Date("2024-10-27".into()),
+        Value::Array(Vec::new()),
+    ]);
+    let duplicate = pure_builtins::execute_pure_builtin(
+        "calendar_weekly_windows_result",
+        vec![
+            Value::Timestamp(utc_ms("2024-10-27", "00:00:00")),
+            Value::Timestamp(utc_ms("2024-10-27", "03:00:00")),
+            Value::String("Europe/Berlin".into()),
+            weekly,
+            Value::Array(vec![exception.clone(), exception]),
+            Value::String("earlier".into()),
+        ],
+        Span::default(),
+    )
+    .unwrap();
+    let Value::Result(Err(reason)) = duplicate else {
+        panic!("duplicate date exceptions must be rejected");
+    };
+    let Value::String(reason) = *reason else {
+        panic!("calendar availability errors must be returned as String");
+    };
+    assert!(reason.contains("duplicates an earlier date"));
+}

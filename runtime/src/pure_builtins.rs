@@ -1,7 +1,13 @@
 //! Shared, deterministic standard-library operations used by AST and MIR runtimes.
 
 use super::*;
-use chrono::{LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Utc};
+use chrono::{
+    Datelike, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Utc,
+};
+
+const MAX_CALENDAR_AVAILABILITY_DAYS: i64 = 366;
+const MAX_CALENDAR_AVAILABILITY_RULES: usize = 1_000;
+const MAX_CALENDAR_DATE_EXCEPTIONS: usize = 366;
 
 fn builtin_error(span: Span, message: impl Into<String>) -> RuntimeError {
     RuntimeError {
@@ -115,6 +121,7 @@ pub fn is_pure_builtin(name: &str) -> bool {
             | "date_diff_days"
             | "resolve_local_datetime_result"
             | "calendar_free_windows_result"
+            | "calendar_weekly_windows_result"
             | "date_add_days_result"
             | "date_add_months_result"
             | "date_days_between_result"
@@ -182,6 +189,54 @@ pub fn execute_pure_builtin(
                     .map_err(|message| Box::new(Value::String(message))),
             ))
         }
+        "calendar_weekly_windows_result" if arguments.len() == 6 => {
+            let result = match arguments.as_slice() {
+                [
+                    Value::Timestamp(window_start),
+                    Value::Timestamp(window_end),
+                    Value::String(time_zone),
+                    Value::Array(weekly_rules),
+                    Value::Array(date_exceptions),
+                    Value::String(policy),
+                ] => calendar_weekly_windows(
+                    *window_start,
+                    *window_end,
+                    time_zone,
+                    weekly_rules,
+                    date_exceptions,
+                    policy,
+                )
+                .map(|windows| {
+                    Value::Array(
+                        windows
+                            .into_iter()
+                            .map(|(start, end)| {
+                                Value::Tuple(vec![Value::Timestamp(start), Value::Timestamp(end)])
+                            })
+                            .collect(),
+                    )
+                }),
+                [start, end, zone, rules, exceptions, policy] => Err(format!(
+                    "calendar_weekly_windows_result expects Timestamp, Timestamp, String time zone, (Int, Time, Time)[], (Date, (Time, Time)[])[], and String policy; found {}, {}, {}, {}, {}, {}",
+                    start.ty(),
+                    end.ty(),
+                    zone.ty(),
+                    rules.ty(),
+                    exceptions.ty(),
+                    policy.ty()
+                )),
+                _ => unreachable!("the arity guard ensures six arguments"),
+            };
+            Ok(Value::Result(
+                result
+                    .map(Box::new)
+                    .map_err(|message| Box::new(Value::String(message))),
+            ))
+        }
+        "calendar_weekly_windows_result" => Err(builtin_error(
+            span,
+            "calendar_weekly_windows_result expects six arguments and no type arguments",
+        )),
         "calendar_free_windows_result" => Err(builtin_error(
             span,
             "calendar_free_windows_result expects five arguments and no type arguments",
@@ -1937,6 +1992,207 @@ fn calendar_free_windows(
     Ok(free)
 }
 
+/// Expands tenant-provided weekly local-time rules and date overrides into
+/// bounded, clipped UTC intervals. Weekday values use ISO numbering: Monday 1
+/// through Sunday 7. A date override replaces that date's weekly windows; an
+/// empty override closes the day. Windows must stay within one local day.
+fn calendar_weekly_windows(
+    window_start: i64,
+    window_end: i64,
+    time_zone: &str,
+    weekly_rules: &[Value],
+    date_exceptions: &[Value],
+    policy: &str,
+) -> Result<Vec<(i64, i64)>, String> {
+    let Some((minimum_timestamp, maximum_timestamp)) = timestamp_bounds_millis() else {
+        return Err("supported UTC timestamp bounds are unavailable".into());
+    };
+    if window_start < minimum_timestamp
+        || window_end > maximum_timestamp
+        || window_start >= window_end
+    {
+        return Err("calendar search window must be a non-empty, valid UTC interval".into());
+    }
+    if !matches!(policy, "reject" | "earlier" | "later" | "next_valid") {
+        return Err("local time policy must be reject, earlier, later, or next_valid".into());
+    }
+    if weekly_rules.len() > MAX_CALENDAR_AVAILABILITY_RULES {
+        return Err(format!(
+            "calendar supports at most {MAX_CALENDAR_AVAILABILITY_RULES} weekly availability rules"
+        ));
+    }
+    if date_exceptions.len() > MAX_CALENDAR_DATE_EXCEPTIONS {
+        return Err(format!(
+            "calendar supports at most {MAX_CALENDAR_DATE_EXCEPTIONS} date exceptions"
+        ));
+    }
+    let zone = time_zone
+        .parse::<chrono_tz::Tz>()
+        .map_err(|_| "time zone must be a supported IANA name".to_owned())?;
+    let first_local_instant = chrono::DateTime::<Utc>::from_timestamp_millis(window_start)
+        .ok_or_else(|| "calendar search window is outside the supported UTC range".to_owned())?;
+    let last_utc_millis = window_end
+        .checked_sub(1)
+        .ok_or_else(|| "calendar search window is outside the supported UTC range".to_owned())?;
+    let last_local_instant = chrono::DateTime::<Utc>::from_timestamp_millis(last_utc_millis)
+        .ok_or_else(|| "calendar search window is outside the supported UTC range".to_owned())?;
+    let first_date = first_local_instant.with_timezone(&zone).date_naive();
+    let last_date = last_local_instant.with_timezone(&zone).date_naive();
+    let date_count = last_date
+        .signed_duration_since(first_date)
+        .num_days()
+        .checked_add(1)
+        .ok_or_else(|| "calendar search window is too large".to_owned())?;
+    if !(1..=MAX_CALENDAR_AVAILABILITY_DAYS).contains(&date_count) {
+        return Err(format!(
+            "calendar availability search is limited to {MAX_CALENDAR_AVAILABILITY_DAYS} local dates"
+        ));
+    }
+
+    let parse_period = |start: &str, end: &str| -> Result<(NaiveTime, NaiveTime), String> {
+        let start = NaiveTime::parse_from_str(start, "%H:%M:%S")
+            .map_err(|_| "availability start time must be a valid HH:MM:SS value".to_owned())?;
+        let end = NaiveTime::parse_from_str(end, "%H:%M:%S")
+            .map_err(|_| "availability end time must be a valid HH:MM:SS value".to_owned())?;
+        if start >= end {
+            return Err(
+                "availability windows must end later on the same local date; split overnight windows at midnight"
+                    .into(),
+            );
+        }
+        Ok((start, end))
+    };
+
+    let mut weekly = Vec::with_capacity(weekly_rules.len());
+    for (index, rule) in weekly_rules.iter().enumerate() {
+        let Value::Tuple(fields) = rule else {
+            return Err(format!(
+                "weekly availability rule {} must be an (Int, Time, Time) tuple",
+                index + 1
+            ));
+        };
+        let [Value::Int(weekday), Value::Time(start), Value::Time(end)] = fields.as_slice() else {
+            return Err(format!(
+                "weekly availability rule {} must be an (Int, Time, Time) tuple",
+                index + 1
+            ));
+        };
+        if !(1..=7).contains(weekday) {
+            return Err(format!(
+                "weekly availability rule {} weekday must be between 1 (Monday) and 7 (Sunday)",
+                index + 1
+            ));
+        }
+        weekly.push((*weekday as u32, parse_period(start, end)?));
+    }
+
+    let mut exceptions = std::collections::HashMap::with_capacity(date_exceptions.len());
+    for (index, exception) in date_exceptions.iter().enumerate() {
+        let Value::Tuple(fields) = exception else {
+            return Err(format!(
+                "calendar date exception {} must be a (Date, (Time, Time)[]) tuple",
+                index + 1
+            ));
+        };
+        let [Value::Date(date_text), Value::Array(period_values)] = fields.as_slice() else {
+            return Err(format!(
+                "calendar date exception {} must be a (Date, (Time, Time)[]) tuple",
+                index + 1
+            ));
+        };
+        let date = NaiveDate::parse_from_str(date_text, "%Y-%m-%d")
+            .map_err(|_| format!("calendar date exception {} has an invalid date", index + 1))?;
+        if exceptions.contains_key(&date) {
+            return Err(format!(
+                "calendar date exception {} duplicates an earlier date",
+                index + 1
+            ));
+        }
+        if period_values.len() > MAX_CALENDAR_AVAILABILITY_RULES {
+            return Err(format!(
+                "calendar date exception {} has too many availability windows",
+                index + 1
+            ));
+        }
+        let mut periods = Vec::with_capacity(period_values.len());
+        for (period_index, period) in period_values.iter().enumerate() {
+            let Value::Tuple(fields) = period else {
+                return Err(format!(
+                    "calendar date exception {} window {} must be a (Time, Time) tuple",
+                    index + 1,
+                    period_index + 1
+                ));
+            };
+            let [Value::Time(start), Value::Time(end)] = fields.as_slice() else {
+                return Err(format!(
+                    "calendar date exception {} window {} must be a (Time, Time) tuple",
+                    index + 1,
+                    period_index + 1
+                ));
+            };
+            periods.push(parse_period(start, end)?);
+        }
+        exceptions.insert(date, periods);
+    }
+
+    let mut intervals = Vec::new();
+    let mut date = first_date;
+    loop {
+        let periods = if let Some(exception) = exceptions.get(&date) {
+            exception.clone()
+        } else {
+            let weekday = date.weekday().number_from_monday();
+            weekly
+                .iter()
+                .filter(|(rule_weekday, _)| *rule_weekday == weekday)
+                .map(|(_, period)| *period)
+                .collect::<Vec<_>>()
+        };
+        for (local_start, local_end) in periods {
+            let start = resolve_local_datetime_in_zone(
+                NaiveDateTime::new(date, local_start),
+                &zone,
+                policy,
+            )?;
+            let end =
+                resolve_local_datetime_in_zone(NaiveDateTime::new(date, local_end), &zone, policy)?;
+            if start >= end {
+                return Err("resolved availability window is empty or reversed".into());
+            }
+            let start = start.max(window_start);
+            let end = end.min(window_end);
+            if start < end {
+                intervals.push((start, end));
+                if intervals.len() > crate::calendar::MAX_CALENDAR_BUSY_INTERVALS {
+                    return Err(format!(
+                        "calendar availability exceeds the limit of {} windows",
+                        crate::calendar::MAX_CALENDAR_BUSY_INTERVALS
+                    ));
+                }
+            }
+        }
+        if date >= last_date {
+            break;
+        }
+        date = date
+            .checked_add_signed(TimeDelta::days(1))
+            .ok_or_else(|| "calendar date is outside the supported range".to_owned())?;
+    }
+
+    intervals.sort_unstable();
+    let mut merged = Vec::<(i64, i64)>::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if let Some((_, previous_end)) = merged.last_mut() {
+            if start <= *previous_end {
+                *previous_end = (*previous_end).max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    Ok(merged)
+}
+
 fn resolve_local_datetime(
     date: &str,
     time: &str,
@@ -1953,7 +2209,17 @@ fn resolve_local_datetime(
     let zone = time_zone
         .parse::<chrono_tz::Tz>()
         .map_err(|_| "time zone must be a supported IANA name".to_owned())?;
-    let local = NaiveDateTime::new(date, time);
+    resolve_local_datetime_in_zone(NaiveDateTime::new(date, time), &zone, policy)
+}
+
+fn resolve_local_datetime_in_zone(
+    local: NaiveDateTime,
+    zone: &chrono_tz::Tz,
+    policy: &str,
+) -> Result<i64, String> {
+    if !matches!(policy, "reject" | "earlier" | "later" | "next_valid") {
+        return Err("local time policy must be reject, earlier, later, or next_valid".to_owned());
+    }
     let instant = match zone.from_local_datetime(&local) {
         LocalResult::Single(value) => value.with_timezone(&Utc),
         LocalResult::Ambiguous(first, second) => match policy {

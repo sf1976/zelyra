@@ -2377,6 +2377,48 @@ impl Checker<'_> {
                 ])))),
                 Box::new(Type::String),
             )
+        } else if name == "calendar_weekly_windows_result" {
+            if !type_args.is_empty() || args.len() != 6 {
+                self.error(
+                    span,
+                    "calendar_weekly_windows_result expects Timestamp, Timestamp, String time zone, (Int, Time, Time)[], (Date, (Time, Time)[])[], String policy, and no type arguments",
+                );
+                return Type::Unknown;
+            }
+            let window_start = self.check_expr(&args[0], scopes);
+            let window_end = self.check_expr(&args[1], scopes);
+            let time_zone = self.check_expr(&args[2], scopes);
+            let weekly_rules = self.check_expr(&args[3], scopes);
+            let date_exceptions = self.check_expr(&args[4], scopes);
+            let policy = self.check_expr(&args[5], scopes);
+            self.expect_type(&Type::Timestamp, &window_start, args[0].span);
+            self.expect_type(&Type::Timestamp, &window_end, args[1].span);
+            self.expect_type(&Type::String, &time_zone, args[2].span);
+            self.expect_type(
+                &Type::Array(Box::new(Type::Tuple(vec![
+                    Type::Int,
+                    Type::Time,
+                    Type::Time,
+                ]))),
+                &weekly_rules,
+                args[3].span,
+            );
+            self.expect_type(
+                &Type::Array(Box::new(Type::Tuple(vec![
+                    Type::Date,
+                    Type::Array(Box::new(Type::Tuple(vec![Type::Time, Type::Time]))),
+                ]))),
+                &date_exceptions,
+                args[4].span,
+            );
+            self.expect_type(&Type::String, &policy, args[5].span);
+            Type::Result(
+                Box::new(Type::Array(Box::new(Type::Tuple(vec![
+                    Type::Timestamp,
+                    Type::Timestamp,
+                ])))),
+                Box::new(Type::String),
+            )
         } else if matches!(
             name,
             "date_add_days_result" | "date_add_months_result" | "date_days_between_result"
