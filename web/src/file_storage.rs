@@ -133,6 +133,60 @@ pub trait FileStorageBackend: std::fmt::Debug + Send + Sync {
     ) -> Result<Box<dyn VerifiedFileStream>, FileStorageError>;
 
     fn remove_upload(&self, tenant_id: i64, file_ref: &str) -> Result<(), FileStorageError>;
+
+    /// Reads an S3-compatible provider's version ID for one tenant-scoped
+    /// FileRef object. Backends without version management reject the call.
+    fn current_file_object_version(
+        &self,
+        _tenant_id: i64,
+        _file_ref: &str,
+        _object: S3FileObjectKind,
+    ) -> Result<String, FileStorageError> {
+        Err(FileStorageError(
+            "storage backend does not support object versions".into(),
+        ))
+    }
+
+    /// Reads retention and Legal Hold for an exact object version. The caller
+    /// must authorize and audit changes; this backend interface only enforces
+    /// provider and tenant-scoped object semantics.
+    fn file_object_lock_status(
+        &self,
+        _tenant_id: i64,
+        _file_ref: &str,
+        _object: S3FileObjectKind,
+        _version_id: &str,
+    ) -> Result<S3ObjectVersionLockStatus, FileStorageError> {
+        Err(FileStorageError(
+            "storage backend does not support Object Lock".into(),
+        ))
+    }
+
+    fn set_file_object_retention(
+        &self,
+        _tenant_id: i64,
+        _file_ref: &str,
+        _object: S3FileObjectKind,
+        _version_id: &str,
+        _retention: S3ObjectRetention,
+    ) -> Result<S3ObjectRetention, FileStorageError> {
+        Err(FileStorageError(
+            "storage backend does not support Object Lock".into(),
+        ))
+    }
+
+    fn set_file_object_legal_hold(
+        &self,
+        _tenant_id: i64,
+        _file_ref: &str,
+        _object: S3FileObjectKind,
+        _version_id: &str,
+        _enabled: bool,
+    ) -> Result<bool, FileStorageError> {
+        Err(FileStorageError(
+            "storage backend does not support Object Lock".into(),
+        ))
+    }
 }
 
 /// Server-owned assignment of a storage backend to authenticated tenant IDs.

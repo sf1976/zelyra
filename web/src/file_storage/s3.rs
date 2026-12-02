@@ -1516,6 +1516,51 @@ impl FileStorageBackend for S3StorageBackend {
         }
     }
 
+    fn current_file_object_version(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        object: S3FileObjectKind,
+    ) -> Result<String, FileStorageError> {
+        S3StorageBackend::current_file_object_version(self, tenant_id, file_ref, object)
+    }
+
+    fn file_object_lock_status(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        object: S3FileObjectKind,
+        version_id: &str,
+    ) -> Result<S3ObjectVersionLockStatus, FileStorageError> {
+        S3StorageBackend::file_object_lock_status(self, tenant_id, file_ref, object, version_id)
+    }
+
+    fn set_file_object_retention(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        object: S3FileObjectKind,
+        version_id: &str,
+        retention: S3ObjectRetention,
+    ) -> Result<S3ObjectRetention, FileStorageError> {
+        S3StorageBackend::set_file_object_retention(
+            self, tenant_id, file_ref, object, version_id, retention,
+        )
+    }
+
+    fn set_file_object_legal_hold(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        object: S3FileObjectKind,
+        version_id: &str,
+        enabled: bool,
+    ) -> Result<bool, FileStorageError> {
+        S3StorageBackend::set_file_object_legal_hold(
+            self, tenant_id, file_ref, object, version_id, enabled,
+        )
+    }
+
     fn stage_upload(
         &self,
         tenant_id: i64,
@@ -2154,18 +2199,20 @@ mod tests {
         });
         let file_ref = "4fa2c876-44de-4f20-9d8f-a41ad86442af";
         let endpoint = format!("http://127.0.0.1:{endpoint_port}");
-        let backend = S3StorageBackend::new(
-            S3StorageConfig::new(
-                endpoint,
-                "us-east-1",
-                "test-bucket",
-                "test-access-key",
-                "test-secret-key",
+        let backend: Arc<dyn FileStorageBackend> = Arc::new(
+            S3StorageBackend::new(
+                S3StorageConfig::new(
+                    endpoint,
+                    "us-east-1",
+                    "test-bucket",
+                    "test-access-key",
+                    "test-secret-key",
+                )
+                .with_private_endpoint_access(true)
+                .with_local_http(true),
             )
-            .with_private_endpoint_access(true)
-            .with_local_http(true),
-        )
-        .expect("configure isolated local S3 client");
+            .expect("configure isolated local S3 client"),
+        );
         let requested = S3ObjectRetention {
             mode: S3RetentionMode::Governance,
             retain_until: DateTime::parse_from_rfc3339("2099-01-02T03:04:05Z")
