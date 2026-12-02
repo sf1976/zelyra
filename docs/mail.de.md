@@ -43,6 +43,27 @@ Projektverzeichnis oder mit absolutem Pfad. Erlaubt ist eine reguläre Datei
 ohne Symlink mit höchstens 128 KiB. Das Zertifikat ergänzt den normalen
 Vertrauensspeicher; die Hostnamenprüfung bleibt aktiv.
 
+## SMTP-Relays
+
+Relays mit SMTP-Zugang verwenden dieselbe Transportkonfiguration. Mailjet nennt
+`in-v3.mailjet.com`; Port `587` wird mit `starttls`, Port `465` mit
+`implicit_tls` verwendet. Als Benutzername dient der Mailjet-API-Key, als
+Passwort der Secret Key. Mailchimp Transactional (ehemals Mandrill) verwendet
+`smtp.mandrillapp.com`; Port `587` mit `starttls` oder `465` mit
+`implicit_tls`. Der SMTP-Benutzername kann die Kontaktadresse des Kontos sein,
+das Passwort ist ein aktiver Transactional-API-Key. Marketingkampagnen sind
+kein Teil dieses SMTP-Versandwegs. Domain- und Relayfreigaben müssen beim
+jeweiligen Anbieter separat eingerichtet sein.
+
+Beide Profile verwenden die oben gezeigten Variablen; `.env` enthält echte
+Zugangsdaten nur lokal bzw. auf dem Server. Der Host muss zusätzlich exakt in
+`[network].allowed_hosts` stehen. Zelyra konfiguriert derzeit ein SMTP-Konto pro
+Projekt-/Serverkonfiguration; mandantenspezifische Konten und Relay-HTTP-APIs
+gehören noch nicht zur ausgelieferten Konfiguration.
+
+Anbieterhinweise: [Mailjet SMTP-Parameter](https://documentation.mailjet.com/hc/en-us/articles/360043229473-How-can-I-configure-my-SMTP-parameters),
+[Mailchimp Transactional SMTP](https://mailchimp.com/developer/transactional/docs/smtp-integration/).
+
 ## Einreihen und zustellen
 
 `mail_queue` ist eine Anweisung, die nur direkt in einer Datenbank-
