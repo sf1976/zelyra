@@ -134,12 +134,14 @@ Anwendungen mit jedem Schritt konkret verbessert:
 | 1.9.7 🧪 | **Kalender, Speicher, E-Mail, sichere Rechte und Compilerdiagnosen** | Compiler- und Runtime-Fehler außergewöhnlich verständlich und handlungsorientiert machen: stabile Codes, genaue Quellorte, klare Ursachen, relevanter Regelkontext und konkrete Lösungen. Englisch ist Standard; `--error-language en|de` soll die Sprache wählen. Das gewünschte [Abnahmemuster für `E-BUSINESS-014`](release-plans/1.9.7-diagnostics.de.md) zeigt eine Verletzung des Vier-Augen-Prinzips. Die SQL-Prüfung muss außerdem gültige MariaDB-Klauseln wie `GROUP_CONCAT(... ORDER BY ... SEPARATOR ...)` und Einheiten in `TIMESTAMPDIFF` kontextuell erkennen, ohne echte unbekannte Spalten ungeprüft durchzulassen; die [SQL-Kompatibilitätsfehler](release-plans/1.9.7-sql-compat.de.md) sind durch Regressionstests abzusichern. Außerdem sollen `UNION`/`UNION ALL` nur nach separater Tenant-Prüfung jedes SELECT-Zweigs unterstützt werden. Eine eingeschränkte öffentliche Slug-Auflösung für tenant-scoped Datensätze soll eine globale Eindeutigkeit beweisen und interne Tenant-/Record-IDs binden; [Sicherheits- und Abnahmekriterien](release-plans/1.9.7-tenant-authorization.de.md). Bis dahin bleibt der öffentliche Terminpfad mit expliziter Mandanten-ID fail-closed. Die typisierte API muss `text/calendar` als nicht ausführbaren String-Medientyp annehmen, damit iCalendar-Feeds standardkonform ausgeliefert werden können; [Abnahmekriterien](release-plans/1.9.7-content-types.de.md) sichern Compiler-, Laufzeit- und Dokumentationsparität. Zusätzlich muss die Autorisierung pro Mandant rollen- und berechtigungsabhängig funktionieren; [Abnahmekriterien](release-plans/1.9.7-tenant-authorization.de.md) decken Datenmodell, Laufzeitpfade, Admin-Oberfläche, Migration und Ende-zu-Ende-Isolation ab. Kalender werden als gemeinsame native Business-Fähigkeit für Ressourcen, Zeitfenster, Konfliktprüfung, atomare Buchung, Zeitzonen/DST, Ansichten und iCalendar integriert; [Ziel und Abnahme](release-plans/1.9.7-calendar.de.md). Anbieter wie Google/Microsoft bleiben Runtime-Adapter. |
 | 2.0.0 🗺️ | **The Proof-Carrying Business Language (LTS)** | Stabile Sprachlinie `1.0` (3-Jahres-LTS-Pflege); **verbindliche unabhängige Beweisprüfung** über den eigenständigen Proof Checker im Release- und Deployment-Pfad; versionierte Verträge für `reflect`, `certify`, `diff-verify`, `lsp`, `zelyra.lock` und Zelyra-UI-CSS; vollständige MariaDB-/PostgreSQL-Parität im definierten Umfang; reproduzierbare Mini-ERP-Referenz mit unabhängig verifiziertem `zelyra-proof.json`; positive und negative Regression-Gates für endliche verschachtelte Payload-Exhaustivität (einschließlich einzelnem `None`) verbindlich erhalten; zusätzlich die verbindliche Projektinitialisierungs- und Datenbankkonfigurations-Gate im folgenden Abschnitt. |
 
-**1.9.7 Speicher:** Ein [gemeinsames Speichermodul](release-plans/1.9.7-storage.de.md)
-für lokale Ablage, S3-kompatible Speicher, SFTP, HTTPS-WebDAV und FTPS ist
-geplant. Unverschlüsseltes FTP bleibt eine explizite Legacy-Option, `rclone`
-ein optionaler Adapter. Mandantengebundene Konten, sichere Referenzen,
-Transferstatus und Backup/Restore gehören zur Abnahme. Die Netzwerkadapter
-sind noch nicht implementiert.
+**1.9.7 Speicher:** Das [gemeinsame Speichermodul](release-plans/1.9.7-storage.de.md)
+hat einen backend-neutralen FileRef-Vertrag, ein streamendes lokales Backend,
+serverseitige Mandantenzuordnung und einen S3-Grundadapter für private
+FileRefs. S3-Versionierung/Object Lock, weitere S3-Abnahmedienste, SFTP,
+HTTPS-WebDAV, FTPS, explizites Legacy-FTP und optionales `rclone` sind noch
+offen. Zur Abnahme gehören außerdem mandantengebundene Speicherkonten,
+Transferstatus, Backup/Restore und Datenschutzanforderungen; der verlinkte
+Plan dokumentiert geprüfte Fähigkeiten und Grenzen.
 
 Das Speicherziel umfasst außerdem Datenschutz durch Voreinstellungen,
 Verschlüsselung/Schlüsselverwaltung, Aufbewahrung/Löschung einschließlich

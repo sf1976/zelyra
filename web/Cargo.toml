@@ -23,6 +23,9 @@ subtle.workspace = true
 zeroize.workspace = true
 url.workspace = true
 mime.workspace = true
+bytes.workspace = true
+object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
+tokio.workspace = true
 
 [dev-dependencies]
 zelyra-lexer.workspace = true

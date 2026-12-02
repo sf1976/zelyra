@@ -862,7 +862,9 @@ impl ureq::unversioned::resolver::Resolver for PublicOnlyResolver {
     }
 }
 
-fn is_public_ip(address: std::net::IpAddr) -> bool {
+/// Returns whether an IP address is globally routable unicast rather than a
+/// private, local, reserved, or special-purpose address.
+pub fn is_public_ip(address: std::net::IpAddr) -> bool {
     use std::net::IpAddr;
     match address {
         IpAddr::V4(ip) => {

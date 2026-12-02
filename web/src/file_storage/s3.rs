@@ -1,0 +1,802 @@
+use super::{
+    detect_media_type, is_canonical_uuid, is_sha256_hex, random_uuid, sha256_hex,
+    FileStorageBackend, FileStorageCapabilities, FileStorageError, StagedFileUpload, StoredFile,
+    VerifiedFileStream, MAX_UPLOAD_BYTES,
+};
+use bytes::Bytes;
+use object_store::{
+    aws::{AmazonS3Builder, AwsCredential, AwsCredentialProvider},
+    client::{
+        Certificate, ClientOptions, DnsError, DnsFuture, DnsResolver, StaticCredentialProvider,
+    },
+    path::Path as ObjectPath,
+    MultipartUpload, ObjectStore, ObjectStoreExt, PutMultipartOptions,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    fmt,
+    io::{self, Cursor, Read},
+    net::{IpAddr, ToSocketAddrs},
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+use tokio::runtime::Runtime;
+use url::Url;
+use zeroize::Zeroize;
+
+const S3_PART_SIZE: usize = 8 * 1024 * 1024;
+const S3_MANIFEST_MAX_BYTES: u64 = 512;
+
+/// Server-side S3 credentials and endpoint configuration. HTTP is allowed only
+/// for a loopback endpoint explicitly marked for local development/testing.
+pub struct S3StorageConfig {
+    endpoint: String,
+    region: String,
+    bucket: String,
+    access_key_id: String,
+    secret_access_key: String,
+    prefix: String,
+    allow_private_endpoint: bool,
+    allow_local_http: bool,
+    root_certificate_pem: Option<String>,
+}
+
+impl S3StorageConfig {
+    pub fn new(
+        endpoint: impl Into<String>,
+        region: impl Into<String>,
+        bucket: impl Into<String>,
+        access_key_id: impl Into<String>,
+        secret_access_key: impl Into<String>,
+    ) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            region: region.into(),
+            bucket: bucket.into(),
+            access_key_id: access_key_id.into(),
+            secret_access_key: secret_access_key.into(),
+            prefix: "zelyra".into(),
+            allow_private_endpoint: false,
+            allow_local_http: false,
+            root_certificate_pem: None,
+        }
+    }
+
+    /// Allows endpoints whose complete DNS answer set is private or loopback.
+    /// Link-local, unspecified and multicast addresses remain rejected.
+    pub fn with_private_endpoint_access(mut self, enabled: bool) -> Self {
+        self.allow_private_endpoint = enabled;
+        self
+    }
+
+    /// Permits plain HTTP only when every resolved endpoint address is
+    /// loopback. This is intended for local development and test services.
+    pub fn with_local_http(mut self, enabled: bool) -> Self {
+        self.allow_local_http = enabled;
+        self
+    }
+
+    /// Adds a private CA certificate while keeping normal certificate and
+    /// hostname verification enabled.
+    pub fn with_root_certificate_pem(mut self, pem: impl Into<String>) -> Self {
+        self.root_certificate_pem = Some(pem.into());
+        self
+    }
+
+    /// Sets the opaque key prefix used inside the configured bucket.
+    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = prefix.into();
+        self
+    }
+}
+
+impl fmt::Debug for S3StorageConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("S3StorageConfig")
+            .field("endpoint", &"[configured]")
+            .field("region", &self.region)
+            .field("bucket", &self.bucket)
+            .field("credentials", &"[REDACTED]")
+            .field("prefix", &self.prefix)
+            .field("allow_private_endpoint", &self.allow_private_endpoint)
+            .field("allow_local_http", &self.allow_local_http)
+            .finish()
+    }
+}
+
+impl Drop for S3StorageConfig {
+    fn drop(&mut self) {
+        self.access_key_id.zeroize();
+        self.secret_access_key.zeroize();
+    }
+}
+
+#[derive(Clone)]
+struct PinnedEndpointResolver {
+    host: String,
+    addresses: Vec<IpAddr>,
+}
+
+impl fmt::Debug for PinnedEndpointResolver {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PinnedEndpointResolver")
+            .field("host", &"[configured]")
+            .field("address_count", &self.addresses.len())
+            .finish()
+    }
+}
+
+impl DnsResolver for PinnedEndpointResolver {
+    fn resolve(&self, host: &str) -> DnsFuture {
+        let expected_host = self.host.clone();
+        let requested_host = host.to_owned();
+        let addresses = self.addresses.clone();
+        Box::pin(async move {
+            if requested_host.eq_ignore_ascii_case(&expected_host) {
+                Ok(addresses)
+            } else {
+                Err(Box::new(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "storage endpoint host is not configured",
+                )) as DnsError)
+            }
+        })
+    }
+}
+
+pub struct S3StorageBackend {
+    store: Arc<dyn ObjectStore>,
+    runtime: Arc<Runtime>,
+    prefix: String,
+}
+
+impl fmt::Debug for S3StorageBackend {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("S3StorageBackend")
+            .field("configured", &true)
+            .field("prefix", &self.prefix)
+            .finish()
+    }
+}
+
+impl S3StorageBackend {
+    pub fn new(mut config: S3StorageConfig) -> Result<Self, FileStorageError> {
+        if config.region.is_empty()
+            || !config
+                .region
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            || !valid_bucket_name(&config.bucket)
+            || config.access_key_id.is_empty()
+            || config.secret_access_key.is_empty()
+        {
+            return Err(FileStorageError(
+                "S3 storage configuration is incomplete or invalid".into(),
+            ));
+        }
+        let prefix = validate_prefix(&config.prefix)?;
+        if config
+            .root_certificate_pem
+            .as_ref()
+            .is_some_and(|pem| pem.len() > 64 * 1024)
+        {
+            return Err(FileStorageError(
+                "S3 root certificate exceeds its size limit".into(),
+            ));
+        }
+        let endpoint = Url::parse(&config.endpoint)
+            .map_err(|_| FileStorageError("S3 endpoint URL is invalid".into()))?;
+        if !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+            || endpoint.path() != "/"
+        {
+            return Err(FileStorageError(
+                "S3 endpoint must not contain credentials, paths, query, or fragment".into(),
+            ));
+        }
+        let host = endpoint
+            .host_str()
+            .ok_or_else(|| FileStorageError("S3 endpoint must include a host".into()))?
+            .to_owned();
+        let allow_http = if endpoint.scheme() == "https" {
+            false
+        } else if endpoint.scheme() == "http" && config.allow_local_http {
+            true
+        } else {
+            return Err(FileStorageError(
+                "S3 endpoint must use HTTPS (local HTTP requires explicit loopback mode)".into(),
+            ));
+        };
+        let port = endpoint
+            .port_or_known_default()
+            .ok_or_else(|| FileStorageError("S3 endpoint port is invalid".into()))?;
+        let addresses = resolve_endpoint(&host, port)?;
+        if addresses.is_empty()
+            || addresses.iter().any(|address| {
+                if allow_http {
+                    !address.is_loopback()
+                } else if config.allow_private_endpoint {
+                    !is_public_or_allowed_private(*address)
+                } else {
+                    !zelyra_runtime::is_public_ip(*address)
+                }
+            })
+        {
+            return Err(FileStorageError(
+                "S3 endpoint resolves to an address outside its configured network policy".into(),
+            ));
+        }
+        let proxy_exclusion = host.clone();
+        let resolver = Arc::new(PinnedEndpointResolver { host, addresses });
+        let mut client_options = ClientOptions::new()
+            .with_allow_http(allow_http)
+            .with_timeout(Duration::from_secs(120))
+            .with_connect_timeout(Duration::from_secs(5))
+            .with_read_timeout(Duration::from_secs(30))
+            .with_dns_resolver(resolver)
+            // An explicit proxy disables reqwest's environment proxy discovery;
+            // exclude the sole pinned endpoint so its credentials go directly.
+            .with_proxy_url("http://127.0.0.1:9")
+            .with_proxy_excludes(proxy_exclusion);
+        if let Some(pem) = &config.root_certificate_pem {
+            let certificate = Certificate::from_pem(pem.as_bytes())
+                .map_err(|_| FileStorageError("S3 root certificate is invalid".into()))?;
+            client_options = client_options.with_root_certificate(certificate);
+        }
+        let credential: AwsCredentialProvider =
+            Arc::new(StaticCredentialProvider::new(AwsCredential {
+                key_id: std::mem::take(&mut config.access_key_id),
+                secret_key: std::mem::take(&mut config.secret_access_key),
+                token: None,
+            }));
+        let store = AmazonS3Builder::new()
+            .with_region(config.region.clone())
+            .with_bucket_name(config.bucket.clone())
+            .with_credentials(credential)
+            .with_endpoint(config.endpoint.clone())
+            .with_virtual_hosted_style_request(false)
+            .with_allow_http(allow_http)
+            .with_client_options(client_options)
+            .build()
+            .map_err(|_| FileStorageError("S3 backend configuration could not be built".into()))?;
+        let runtime = shared_runtime()?;
+        Ok(Self {
+            store: Arc::new(store),
+            runtime,
+            prefix,
+        })
+    }
+
+    fn object_path(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        staging: bool,
+        manifest: bool,
+    ) -> Result<ObjectPath, FileStorageError> {
+        if tenant_id < 0 || !is_canonical_uuid(file_ref) {
+            return Err(FileStorageError("invalid tenant or file reference".into()));
+        }
+        let key = if staging {
+            format!("{}/staging/{tenant_id}/{file_ref}", self.prefix)
+        } else {
+            format!(
+                "{}/tenants/{tenant_id}/{file_ref}{}",
+                self.prefix,
+                if manifest { ".meta" } else { "" }
+            )
+        };
+        ObjectPath::parse(&key)
+            .map_err(|_| FileStorageError("S3 object reference is invalid".into()))
+    }
+}
+
+impl FileStorageBackend for S3StorageBackend {
+    fn capabilities(&self) -> FileStorageCapabilities {
+        FileStorageCapabilities {
+            streaming_reads: false,
+            streaming_writes: true,
+            listing: false,
+            deletion: true,
+            versioning: false,
+            immutable_retention: false,
+            atomic_publish: false,
+        }
+    }
+
+    fn stage_upload(
+        &self,
+        tenant_id: i64,
+        reader: &mut dyn Read,
+        max_size_bytes: u64,
+        allowed_types: &[String],
+    ) -> Result<Box<dyn StagedFileUpload>, FileStorageError> {
+        if tenant_id < 0 || max_size_bytes == 0 || max_size_bytes > MAX_UPLOAD_BYTES {
+            return Err(FileStorageError(
+                "upload tenant or size limit is invalid".into(),
+            ));
+        }
+        let mut prefix = [0_u8; 8];
+        let mut prefix_len = 0;
+        while prefix_len < prefix.len() {
+            let count = reader
+                .read(&mut prefix[prefix_len..])
+                .map_err(|_| FileStorageError("upload stream could not be read".into()))?;
+            if count == 0 {
+                break;
+            }
+            prefix_len += count;
+        }
+        let media_type = detect_media_type(&prefix[..prefix_len]).ok_or_else(|| {
+            FileStorageError("uploaded content is not a supported PDF, PNG, or JPEG file".into())
+        })?;
+        if !allowed_types
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(media_type))
+        {
+            return Err(FileStorageError(format!(
+                "detected media type `{media_type}` is not allowed for this field"
+            )));
+        }
+        if prefix_len == 0 || prefix_len as u64 > max_size_bytes {
+            return Err(FileStorageError(
+                "upload is empty or exceeds its declared size limit".into(),
+            ));
+        }
+        let file_ref = random_uuid()?;
+        let staging_path = self.object_path(tenant_id, &file_ref, true, false)?;
+        let mut upload = self
+            .runtime
+            .block_on(
+                self.store
+                    .put_multipart_opts(&staging_path, PutMultipartOptions::default()),
+            )
+            .map_err(|_| FileStorageError("S3 multipart upload could not be started".into()))?;
+        let uploaded = self.runtime.block_on(async {
+            let mut size_bytes = prefix_len as u64;
+            let mut digest = Sha256::new();
+            digest.update(&prefix[..prefix_len]);
+            let mut chunk = Vec::with_capacity(S3_PART_SIZE);
+            chunk.extend_from_slice(&prefix[..prefix_len]);
+            let mut end_of_stream = false;
+            while !end_of_stream {
+                while chunk.len() < S3_PART_SIZE {
+                    let remaining = max_size_bytes.saturating_sub(size_bytes);
+                    let read_limit = (S3_PART_SIZE - chunk.len()).min(remaining as usize + 1);
+                    let mut buffer = vec![0_u8; read_limit.clamp(1, 64 * 1024)];
+                    let count = reader
+                        .read(&mut buffer)
+                        .map_err(|_| FileStorageError("upload stream could not be read".into()))?;
+                    if count == 0 {
+                        end_of_stream = true;
+                        break;
+                    }
+                    size_bytes = size_bytes
+                        .checked_add(count as u64)
+                        .ok_or_else(|| FileStorageError("upload size is out of range".into()))?;
+                    if size_bytes > max_size_bytes {
+                        return Err(FileStorageError(
+                            "upload is empty or exceeds its declared size limit".into(),
+                        ));
+                    }
+                    digest.update(&buffer[..count]);
+                    chunk.extend_from_slice(&buffer[..count]);
+                }
+                if !chunk.is_empty() {
+                    let part = std::mem::replace(&mut chunk, Vec::with_capacity(S3_PART_SIZE));
+                    upload
+                        .put_part(part.into())
+                        .await
+                        .map_err(|_| FileStorageError("S3 multipart upload failed".into()))?;
+                }
+            }
+            let sha256 = format!("{:x}", digest.finalize());
+            Ok::<_, FileStorageError>((size_bytes, sha256))
+        });
+        let (size_bytes, sha256) = match uploaded {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                let _ = self.runtime.block_on(upload.abort());
+                let _ = self.runtime.block_on(self.store.delete(&staging_path));
+                return Err(error);
+            }
+        };
+        if let Err(_error) = self.runtime.block_on(upload.complete()) {
+            let _ = self.runtime.block_on(upload.abort());
+            let _ = self.runtime.block_on(self.store.delete(&staging_path));
+            return Err(FileStorageError(
+                "S3 multipart upload could not complete".into(),
+            ));
+        }
+        let metadata = StoredFile {
+            file_ref: file_ref.clone(),
+            tenant_id,
+            media_type,
+            size_bytes,
+            sha256,
+        };
+        Ok(Box::new(S3StagedUpload {
+            store: Arc::clone(&self.store),
+            runtime: Arc::clone(&self.runtime),
+            staging_path: Some(staging_path),
+            final_path: self.object_path(tenant_id, &file_ref, false, false)?,
+            manifest_path: self.object_path(tenant_id, &file_ref, false, true)?,
+            metadata,
+        }))
+    }
+
+    fn open_verified_upload(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        max_size_bytes: u64,
+    ) -> Result<Box<dyn VerifiedFileStream>, FileStorageError> {
+        let manifest_path = self.object_path(tenant_id, file_ref, false, true)?;
+        let manifest_meta = self
+            .runtime
+            .block_on(self.store.head(&manifest_path))
+            .map_err(|_| FileStorageError("stored file manifest is unavailable".into()))?;
+        if manifest_meta.size == 0 || manifest_meta.size > S3_MANIFEST_MAX_BYTES {
+            return Err(FileStorageError("stored file manifest is invalid".into()));
+        }
+        let manifest = self
+            .runtime
+            .block_on(self.store.get_range(&manifest_path, 0..manifest_meta.size))
+            .map_err(|_| FileStorageError("stored file manifest is invalid".into()))?;
+        if manifest.len() as u64 != manifest_meta.size {
+            return Err(FileStorageError("stored file manifest is invalid".into()));
+        }
+        let manifest = std::str::from_utf8(&manifest)
+            .map_err(|_| FileStorageError("stored file manifest is invalid".into()))?;
+        let mut fields = manifest.lines();
+        let stored_ref = fields.next().unwrap_or_default();
+        let stored_tenant = fields.next().and_then(|value| value.parse::<i64>().ok());
+        let media_type = match fields.next().unwrap_or_default() {
+            "application/pdf" => "application/pdf",
+            "image/png" => "image/png",
+            "image/jpeg" => "image/jpeg",
+            _ => return Err(FileStorageError("stored file manifest is invalid".into())),
+        };
+        let size_bytes = fields
+            .next()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|size| *size > 0 && *size <= max_size_bytes && *size <= MAX_UPLOAD_BYTES)
+            .ok_or_else(|| FileStorageError("stored file manifest is invalid".into()))?;
+        let sha256 = fields.next().unwrap_or_default();
+        if fields.next().is_some()
+            || stored_ref != file_ref
+            || stored_tenant != Some(tenant_id)
+            || !is_sha256_hex(sha256)
+        {
+            return Err(FileStorageError("stored file manifest is invalid".into()));
+        }
+        let object_path = self.object_path(tenant_id, file_ref, false, false)?;
+        let object = self
+            .runtime
+            .block_on(self.store.head(&object_path))
+            .map_err(|_| FileStorageError("stored file is unavailable".into()))?;
+        if object.size != size_bytes {
+            return Err(FileStorageError("stored file size is invalid".into()));
+        }
+        let bytes = self
+            .runtime
+            .block_on(self.store.get_range(&object_path, 0..size_bytes))
+            .map_err(|_| FileStorageError("stored file is unavailable".into()))?;
+        if bytes.len() as u64 != size_bytes
+            || !super::constant_time_hex_eq(&sha256_hex(&bytes), sha256)
+            || detect_media_type(&bytes) != Some(media_type)
+        {
+            return Err(FileStorageError(
+                "stored file content does not match its manifest".into(),
+            ));
+        }
+        Ok(Box::new(VerifiedS3File {
+            metadata: StoredFile {
+                file_ref: file_ref.to_owned(),
+                tenant_id,
+                media_type,
+                size_bytes,
+                sha256: sha256.to_owned(),
+            },
+            bytes: Cursor::new(bytes),
+        }))
+    }
+
+    fn remove_upload(&self, tenant_id: i64, file_ref: &str) -> Result<(), FileStorageError> {
+        let manifest_path = self.object_path(tenant_id, file_ref, false, true)?;
+        let object_path = self.object_path(tenant_id, file_ref, false, false)?;
+        self.runtime
+            .block_on(self.store.delete(&manifest_path))
+            .map_err(|_| FileStorageError("stored file manifest could not be removed".into()))?;
+        self.runtime
+            .block_on(self.store.delete(&object_path))
+            .map_err(|_| FileStorageError("stored file could not be removed".into()))
+    }
+}
+
+struct S3StagedUpload {
+    store: Arc<dyn ObjectStore>,
+    runtime: Arc<Runtime>,
+    staging_path: Option<ObjectPath>,
+    final_path: ObjectPath,
+    manifest_path: ObjectPath,
+    metadata: StoredFile,
+}
+
+impl fmt::Debug for S3StagedUpload {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("S3StagedUpload")
+            .field("tenant_id", &self.metadata.tenant_id)
+            .field("size_bytes", &self.metadata.size_bytes)
+            .finish()
+    }
+}
+
+impl StagedFileUpload for S3StagedUpload {
+    fn metadata(&self) -> &StoredFile {
+        &self.metadata
+    }
+
+    fn publish(self: Box<Self>) -> Result<StoredFile, FileStorageError> {
+        let mut this = *self;
+        let staging_path = this
+            .staging_path
+            .as_ref()
+            .ok_or_else(|| FileStorageError("S3 staged upload is unavailable".into()))?;
+        let result = this.runtime.block_on(async {
+            this.store
+                .copy(staging_path, &this.final_path)
+                .await
+                .map_err(|_| FileStorageError("S3 file publication failed".into()))?;
+            let manifest = format!(
+                "{}\n{}\n{}\n{}\n{}\n",
+                this.metadata.file_ref,
+                this.metadata.tenant_id,
+                this.metadata.media_type,
+                this.metadata.size_bytes,
+                this.metadata.sha256
+            );
+            this.store
+                .put(&this.manifest_path, manifest.into())
+                .await
+                .map_err(|_| FileStorageError("S3 file manifest publication failed".into()))?;
+            Ok::<_, FileStorageError>(())
+        });
+        if let Err(error) = result {
+            let manifest_cleanup = this
+                .runtime
+                .block_on(this.store.delete(&this.manifest_path));
+            let object_cleanup = this.runtime.block_on(this.store.delete(&this.final_path));
+            if manifest_cleanup.is_err() || object_cleanup.is_err() {
+                eprintln!("zelyra web: failed S3 publication cleanup; operator review is required");
+            }
+            return Err(error);
+        }
+        if let Some(path) = this.staging_path.take() {
+            if this.runtime.block_on(this.store.delete(&path)).is_err() {
+                eprintln!("zelyra web: S3 staging cleanup failed; provider cleanup is required");
+            }
+        }
+        Ok(this.metadata.clone())
+    }
+}
+
+impl Drop for S3StagedUpload {
+    fn drop(&mut self) {
+        if let Some(path) = self.staging_path.take() {
+            let store = Arc::clone(&self.store);
+            self.runtime.spawn(async move {
+                if store.delete(&path).await.is_err() {
+                    eprintln!(
+                        "zelyra web: S3 staging cleanup failed; provider cleanup is required"
+                    );
+                }
+            });
+        }
+    }
+}
+
+#[derive(Debug)]
+struct VerifiedS3File {
+    metadata: StoredFile,
+    bytes: Cursor<Bytes>,
+}
+
+impl Read for VerifiedS3File {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        self.bytes.read(output)
+    }
+}
+
+impl VerifiedFileStream for VerifiedS3File {
+    fn metadata(&self) -> &StoredFile {
+        &self.metadata
+    }
+}
+
+fn shared_runtime() -> Result<Arc<Runtime>, FileStorageError> {
+    static RUNTIME: OnceLock<Result<Arc<Runtime>, ()>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("zelyra-storage-io")
+                .enable_all()
+                .build()
+                .map(Arc::new)
+                .map_err(|_| ())
+        })
+        .clone()
+        .map_err(|_| FileStorageError("S3 async runtime could not be initialized".into()))
+}
+
+fn resolve_endpoint(host: &str, port: u16) -> Result<Vec<IpAddr>, FileStorageError> {
+    if let Ok(address) = host.parse::<IpAddr>() {
+        return Ok(vec![address]);
+    }
+    (host, port)
+        .to_socket_addrs()
+        .map(|addresses| addresses.map(|address| address.ip()).collect())
+        .map_err(|_| FileStorageError("S3 endpoint DNS lookup failed".into()))
+}
+
+fn is_public_or_allowed_private(address: IpAddr) -> bool {
+    if zelyra_runtime::is_public_ip(address) {
+        return true;
+    }
+    match address {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback(),
+        IpAddr::V6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return is_public_or_allowed_private(IpAddr::V4(mapped));
+            }
+            let first_segment = ip.segments()[0];
+            ip.is_loopback() || (first_segment & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+fn valid_bucket_name(bucket: &str) -> bool {
+    (3..=63).contains(&bucket.len())
+        && bucket
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b".-".contains(&byte))
+        && !bucket.starts_with(['.', '-'])
+        && !bucket.ends_with(['.', '-'])
+        && !bucket.contains("..")
+}
+
+fn validate_prefix(prefix: &str) -> Result<String, FileStorageError> {
+    let segments = prefix.split('/').collect::<Vec<_>>();
+    if prefix.is_empty()
+        || segments.iter().any(|segment| {
+            segment.is_empty()
+                || *segment == "."
+                || *segment == ".."
+                || !segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+        })
+    {
+        return Err(FileStorageError("S3 object prefix is invalid".into()));
+    }
+    Ok(prefix.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::memory::InMemory;
+
+    #[test]
+    fn configured_endpoint_dns_is_pinned_and_host_bound() {
+        let resolver = PinnedEndpointResolver {
+            host: "storage.example.test".into(),
+            addresses: vec!["192.0.2.10".parse().unwrap()],
+        };
+        let runtime = shared_runtime().expect("storage runtime");
+        assert!(runtime
+            .block_on(resolver.resolve("storage.example.test"))
+            .is_ok());
+        assert!(runtime
+            .block_on(resolver.resolve("attacker.example.test"))
+            .is_err());
+    }
+
+    #[test]
+    fn endpoint_address_policy_rejects_link_local_and_accepts_explicit_private_ranges() {
+        assert!(is_public_or_allowed_private("10.12.0.5".parse().unwrap()));
+        assert!(is_public_or_allowed_private(
+            "fd12:3456::5".parse().unwrap()
+        ));
+        assert!(!is_public_or_allowed_private(
+            "169.254.169.254".parse().unwrap()
+        ));
+        assert!(!is_public_or_allowed_private("fe80::1".parse().unwrap()));
+        assert!(!is_public_or_allowed_private("0.0.0.0".parse().unwrap()));
+    }
+
+    #[test]
+    fn storage_prefix_and_bucket_names_are_path_safe() {
+        assert!(valid_bucket_name("company-files-01"));
+        assert!(!valid_bucket_name("../bucket"));
+        assert!(validate_prefix("business/private-files").is_ok());
+        assert!(validate_prefix("business/../private-files").is_err());
+    }
+
+    #[test]
+    fn object_storage_file_ref_contract_stages_verifies_and_deletes() {
+        let backend = S3StorageBackend {
+            store: Arc::new(InMemory::new()),
+            runtime: shared_runtime().expect("storage runtime"),
+            prefix: "zelyra".into(),
+        };
+        let bytes = b"%PDF-1.7\nobject storage contract";
+        let mut reader = Cursor::new(bytes);
+        let staged = backend
+            .stage_upload(17, &mut reader, 1024, &["application/pdf".into()])
+            .expect("stage object through multipart contract");
+        let expected = staged.metadata().clone();
+        let published = staged.publish().expect("publish object and manifest");
+        assert_eq!(published, expected);
+
+        let mut verified = backend
+            .open_verified_upload(17, &expected.file_ref, 1024)
+            .expect("verify object before returning the stream");
+        assert_eq!(verified.metadata(), &expected);
+        let mut actual = Vec::new();
+        verified.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, bytes);
+        assert!(backend
+            .open_verified_upload(18, &expected.file_ref, 1024)
+            .is_err());
+        backend
+            .remove_upload(17, &expected.file_ref)
+            .expect("remove object and manifest");
+        assert!(backend
+            .open_verified_upload(17, &expected.file_ref, 1024)
+            .is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a local S3-compatible service and pre-created test bucket"]
+    fn s3_backend_roundtrips_with_local_provider() {
+        let endpoint = std::env::var("ZELYRA_S3_TEST_ENDPOINT")
+            .expect("local S3 test endpoint must be configured");
+        let bucket = std::env::var("ZELYRA_S3_TEST_BUCKET")
+            .expect("local S3 test bucket must be configured");
+        let access_key = std::env::var("ZELYRA_S3_TEST_ACCESS_KEY")
+            .expect("local S3 test access key must be configured");
+        let secret_key = std::env::var("ZELYRA_S3_TEST_SECRET_KEY")
+            .expect("local S3 test secret key must be configured");
+        let backend = S3StorageBackend::new(
+            S3StorageConfig::new(endpoint, "us-east-1", bucket, access_key, secret_key)
+                .with_private_endpoint_access(true)
+                .with_local_http(true),
+        )
+        .expect("configure local S3 backend");
+        let bytes = b"%PDF-1.7\nlocal S3 integration";
+        let mut reader = Cursor::new(bytes);
+        let staged = backend
+            .stage_upload(29, &mut reader, 1024, &["application/pdf".into()])
+            .expect("stage PDF in local S3 service");
+        let expected = staged.metadata().clone();
+        let published = staged.publish().expect("publish S3 FileRef");
+        assert_eq!(published, expected);
+        let mut verified = backend
+            .open_verified_upload(29, &expected.file_ref, 1024)
+            .expect("verify FileRef from local S3 service");
+        let mut actual = Vec::new();
+        verified.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, bytes);
+        backend
+            .remove_upload(29, &expected.file_ref)
+            .expect("delete local S3 FileRef");
+    }
+}
