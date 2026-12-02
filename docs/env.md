@@ -337,6 +337,18 @@ keine TOML-Werte. Der gelesene Datei-Puffer und die geparsten Schlüssel werden
 nach Verwendung überschrieben; die aktive S3-Backend-Instanz hält die für
 Anfragen nötigen Zugangsdaten.
 
+Für AWS muss die S3-Richtlinie mindestens die tatsächlich benötigten
+Objektzugriffe erlauben. Vor dem logischen Löschen fragt Zelyra
+`s3:GetBucketObjectLockConfiguration` ab. Ist Object Lock aktiviert, benötigt
+der Löschpfad zusätzlich `s3:GetBucketVersioning`, `s3:GetObjectRetention` und
+`s3:GetObjectLegalHold` für die betroffenen Versionen. Wird einer dieser
+Statuswerte verweigert oder vom Anbieter nicht unterstützt, bricht Zelyra das
+Löschen ab. Die niedrigstufigen Sperränderungen benötigen
+`s3:PutObjectRetention` und `s3:PutObjectLegalHold`; ein rollen- und
+auditgeschützter FileRef-Verwaltungsablauf ist noch offen. Siehe die AWS-
+[Berechtigungsübersicht für Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock-managing.html)
+und die [S3-IAM-Aktionsreferenz](https://docs.aws.amazon.com/service-authorization/latest/reference/list_s3.html).
+
 | TOML-Schlüssel | Zulässigkeit und Bedeutung |
 | --- | --- |
 | `accounts` | Erforderliche Liste mit 1 bis 1.000 Einträgen. |

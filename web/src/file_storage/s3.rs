@@ -575,6 +575,70 @@ impl S3StorageBackend {
         Ok(())
     }
 
+    fn ensure_file_ref_is_not_locked(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+    ) -> Result<(), FileStorageError> {
+        let lock_status = self.bucket_object_lock_status().map_err(|_| {
+            FileStorageError(
+                "S3 Object Lock configuration cannot be confirmed; FileRef deletion was denied"
+                    .into(),
+            )
+        })?;
+        match lock_status {
+            S3ObjectLockStatus::NotEnabled => return Ok(()),
+            S3ObjectLockStatus::Unsupported => {
+                return Err(FileStorageError(
+                    "S3 Object Lock configuration cannot be confirmed; FileRef deletion was denied"
+                        .into(),
+                ));
+            }
+            S3ObjectLockStatus::Enabled { .. } => {}
+        }
+        if self.bucket_versioning_status().map_err(|_| {
+            FileStorageError(
+                "S3 Object Lock versioning cannot be confirmed; FileRef deletion was denied".into(),
+            )
+        })? != S3BucketVersioningStatus::Enabled
+        {
+            return Err(FileStorageError(
+                "S3 Object Lock versioning cannot be confirmed; FileRef deletion was denied".into(),
+            ));
+        }
+
+        for object in [S3FileObjectKind::Manifest, S3FileObjectKind::Content] {
+            let path = self.file_object_path(tenant_id, file_ref, object)?;
+            let metadata = match self.runtime.block_on(self.store.head(&path)) {
+                Ok(metadata) => metadata,
+                Err(object_store::Error::NotFound { .. }) => continue,
+                Err(_) => {
+                    return Err(FileStorageError(
+                        "S3 FileRef Object Lock state cannot be confirmed; deletion was denied"
+                            .into(),
+                    ));
+                }
+            };
+            let version = metadata.version.ok_or_else(|| {
+                FileStorageError(
+                    "S3 FileRef version cannot be confirmed; deletion was denied".into(),
+                )
+            })?;
+            validate_object_version_id(&version)?;
+            let lock_status = S3ObjectVersionLockStatus {
+                version_id: version.clone(),
+                retention: self.read_object_retention(&path, &version)?,
+                legal_hold: self.read_object_legal_hold(&path, &version)?,
+            };
+            if object_version_is_protected(&lock_status) {
+                return Err(FileStorageError(
+                    "S3 FileRef is protected by active Object Lock; deletion was denied".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn read_object_retention(
         &self,
         path: &ObjectPath,
@@ -792,6 +856,14 @@ fn validate_retention_transition(
         ));
     }
     Ok(())
+}
+
+fn object_version_is_protected(status: &S3ObjectVersionLockStatus) -> bool {
+    status.legal_hold
+        || status
+            .retention
+            .as_ref()
+            .is_some_and(|retention| retention.retain_until > Utc::now())
 }
 
 fn validate_object_version_id(version_id: &str) -> Result<(), FileStorageError> {
@@ -1848,6 +1920,7 @@ impl FileStorageBackend for S3StorageBackend {
     }
 
     fn remove_upload(&self, tenant_id: i64, file_ref: &str) -> Result<(), FileStorageError> {
+        self.ensure_file_ref_is_not_locked(tenant_id, file_ref)?;
         let manifest_path = self.object_path(tenant_id, file_ref, false, true)?;
         let object_path = self.object_path(tenant_id, file_ref, false, false)?;
         self.runtime
@@ -2124,6 +2197,28 @@ mod tests {
             retain_until: retention.retain_until + chrono::Duration::days(1),
         };
         assert!(validate_retention_transition(Some(&compliance), &weaker).is_err());
+
+        assert!(object_version_is_protected(&S3ObjectVersionLockStatus {
+            version_id: "version-1".into(),
+            retention: Some(S3ObjectRetention {
+                mode: S3RetentionMode::Governance,
+                retain_until: Utc::now() + chrono::Duration::days(1),
+            }),
+            legal_hold: false,
+        }));
+        assert!(object_version_is_protected(&S3ObjectVersionLockStatus {
+            version_id: "version-2".into(),
+            retention: None,
+            legal_hold: true,
+        }));
+        assert!(!object_version_is_protected(&S3ObjectVersionLockStatus {
+            version_id: "version-3".into(),
+            retention: Some(S3ObjectRetention {
+                mode: S3RetentionMode::Compliance,
+                retain_until: Utc::now() - chrono::Duration::days(1),
+            }),
+            legal_hold: false,
+        }));
     }
 
     #[test]
@@ -2277,6 +2372,109 @@ mod tests {
             Some(expected_hold_md5.as_str())
         );
         assert!(hold_request.ends_with(expected_hold_body));
+    }
+
+    #[test]
+    fn s3_remove_rejects_active_retention_before_creating_a_delete_marker() {
+        fn read_request(stream: &mut std::net::TcpStream) -> String {
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 2048];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = stream.read(&mut chunk).expect("read HTTP request");
+                assert_ne!(count, 0, "request ended before HTTP headers");
+                request.extend_from_slice(&chunk[..count]);
+                assert!(request.len() < 16 * 1024, "request headers exceeded limit");
+            }
+            String::from_utf8(request).expect("HTTP request is UTF-8")
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local S3 test endpoint");
+        let endpoint_port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..5 {
+                let (mut connection, _) = listener.accept().expect("accept S3 request");
+                let request = read_request(&mut connection);
+                let request_line = request.lines().next().unwrap_or_default();
+                let (status, body, extra_headers) = if request_line.contains("object-lock=") {
+                    (
+                        "200 OK",
+                        b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>"
+                            .as_slice(),
+                        "Content-Type: application/xml\r\n",
+                    )
+                } else if request_line.contains("versioning=") {
+                    (
+                        "200 OK",
+                        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"
+                            .as_slice(),
+                        "Content-Type: application/xml\r\n",
+                    )
+                } else if request_line.starts_with("HEAD ") {
+                    ("200 OK", b"".as_slice(), "x-amz-version-id: locked-v1\r\n")
+                } else if request_line.contains("retention") {
+                    (
+                        "200 OK",
+                        b"<Retention><Mode>COMPLIANCE</Mode><RetainUntilDate>2099-01-02T03:04:05Z</RetainUntilDate></Retention>"
+                            .as_slice(),
+                        "Content-Type: application/xml\r\n",
+                    )
+                } else if request_line.contains("legal-hold") {
+                    (
+                        "200 OK",
+                        b"<LegalHold><Status>OFF</Status></LegalHold>".as_slice(),
+                        "Content-Type: application/xml\r\n",
+                    )
+                } else {
+                    (
+                        "400 Bad Request",
+                        b"<Error><Code>UnexpectedRequest</Code></Error>".as_slice(),
+                        "Content-Type: application/xml\r\n",
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                connection
+                    .write_all(response.as_bytes())
+                    .and_then(|()| connection.write_all(body))
+                    .expect("send S3 response");
+                requests.push(request);
+            }
+            requests
+        });
+        let endpoint = format!("http://127.0.0.1:{endpoint_port}");
+        let backend = S3StorageBackend::new(
+            S3StorageConfig::new(
+                endpoint,
+                "us-east-1",
+                "test-bucket",
+                "test-access-key",
+                "test-secret-key",
+            )
+            .with_private_endpoint_access(true)
+            .with_local_http(true),
+        )
+        .expect("configure isolated local S3 client");
+
+        let result = backend.remove_upload(7, "4fa2c876-44de-4f20-9d8f-a41ad86442af");
+        let requests = server.join().expect("local S3 lock server completed");
+        let error = result.expect_err("active Compliance retention must prevent logical deletion");
+        assert!(
+            error.to_string().contains("active Object Lock"),
+            "{error}; requests: {:?}",
+            requests
+                .iter()
+                .map(|request| request.lines().next())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(requests.len(), 5);
+        assert!(requests.iter().any(|request| request.starts_with("HEAD ")));
+        assert!(requests.iter().any(|request| request.contains("retention")));
+        assert!(requests
+            .iter()
+            .all(|request| !request.starts_with("DELETE ")));
     }
 
     #[test]
@@ -2514,6 +2712,30 @@ mod tests {
 
     #[test]
     fn object_storage_file_ref_contract_stages_verifies_and_deletes() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local S3 test endpoint");
+        let endpoint_port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut connection, _) = listener.accept().expect("accept Object Lock status");
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = connection.read(&mut chunk).expect("read HTTP request");
+                assert_ne!(count, 0, "request ended before HTTP headers");
+                request.extend_from_slice(&chunk[..count]);
+                assert!(request.len() < 16 * 1024, "request headers exceeded limit");
+            }
+            let request = String::from_utf8(request).expect("HTTP request is UTF-8");
+            assert!(request.lines().next().unwrap().contains("object-lock="));
+            let body = b"<Error><Code>ObjectLockConfigurationNotFoundError</Code></Error>";
+            let response = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            connection
+                .write_all(response.as_bytes())
+                .and_then(|()| connection.write_all(body))
+                .expect("send Object Lock status");
+        });
         let backend = S3StorageBackend {
             store: Arc::new(InMemory::new()),
             signer: Arc::new(
@@ -2522,19 +2744,19 @@ mod tests {
                     .with_bucket_name("test-bucket")
                     .with_access_key_id("test-access-key")
                     .with_secret_access_key("test-secret-key")
-                    .with_endpoint("http://127.0.0.1:19090")
+                    .with_endpoint(format!("http://127.0.0.1:{endpoint_port}"))
                     .with_allow_http(true)
                     .build()
                     .expect("configure test S3 signer"),
             ),
             management_client: build_s3_management_client(
                 "127.0.0.1",
-                &["127.0.0.1:19090".parse().unwrap()],
+                &[format!("127.0.0.1:{endpoint_port}").parse().unwrap()],
                 None,
             )
             .expect("configure test S3 management client"),
             endpoint_host: "127.0.0.1".into(),
-            endpoint_port: 19090,
+            endpoint_port,
             allow_http: true,
             runtime: shared_runtime().expect("storage runtime"),
             prefix: "zelyra".into(),
@@ -2601,6 +2823,7 @@ mod tests {
         backend
             .remove_upload(17, &expected.file_ref)
             .expect("remove object and manifest");
+        server.join().expect("Object Lock status server completed");
         assert!(backend
             .open_verified_upload(17, &expected.file_ref, 1024)
             .is_err());

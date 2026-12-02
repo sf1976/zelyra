@@ -316,6 +316,16 @@ Parse errors do not include TOML values. The read buffer and parsed keys are
 zeroized after use; the active S3 backend retains the credentials needed for
 requests.
 
+For AWS, the S3 policy should allow only the data actions the deployment needs.
+Before logical deletion, Zelyra checks `s3:GetBucketObjectLockConfiguration`.
+When Object Lock is enabled, deletion also requires `s3:GetBucketVersioning`,
+`s3:GetObjectRetention` and `s3:GetObjectLegalHold` for the affected versions.
+Deletion fails closed if any status is denied or unsupported. Low-level lock
+changes require `s3:PutObjectRetention` and `s3:PutObjectLegalHold`; a
+role-authorized and audited FileRef management workflow is still open. See the
+AWS [Object Lock permissions guide](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock-managing.html)
+and the [S3 IAM actions reference](https://docs.aws.amazon.com/service-authorization/latest/reference/list_s3.html).
+
 | TOML key | Allowed values and meaning |
 | --- | --- |
 | `accounts` | Required list with 1 to 1,000 entries. |
