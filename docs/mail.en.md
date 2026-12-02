@@ -42,6 +42,66 @@ project directory or at an absolute path. It must be a regular non-symlink file
 of at most 128 KiB. The certificate is added to the normal trust store; hostname
 verification remains enabled.
 
+### Tenant-bound SMTP accounts
+
+Operators can load one SMTP account per tenant. Copy the example file, protect
+the real file, and set only its path instead of `ZELYRA_SMTP_*`:
+
+```sh
+cp secrets/mail-accounts.example.toml secrets/mail-accounts.toml
+chmod 600 secrets/mail-accounts.toml
+```
+
+```dotenv
+ZELYRA_MAIL_ACCOUNTS_FILE=secrets/mail-accounts.toml
+```
+
+Each TOML account accepts `tenant_id` (positive integer), `host` (required
+hostname), `from` (required sender address), `port` (optional integer from 1 to
+65535), `security` (optional `implicit_tls`, `starttls`, or `local_plaintext`),
+`username` and `password` (optional strings, but set together), and
+`ca_certificate` (optional PEM file path). Tenant IDs must be unique. The file
+must contain 1 to 1,000 accounts and be no larger than 64 KiB. Unknown fields,
+symlinks, and group/world-readable modes are rejected. Without `port`, defaults
+are 465 for `implicit_tls`, 587 for `starttls`, and 25 for `local_plaintext`;
+without `security`, `implicit_tls` is used. The optional CA certificate
+follows `ZELYRA_SMTP_CA_CERT` rules: a regular non-symlink file up to 128 KiB.
+Every SMTP host must appear exactly in `[network].allowed_hosts`.
+
+```toml
+[[accounts]]
+tenant_id = 7
+host = "smtp.example.test"
+security = "starttls"
+username = "tenant-seven-user"
+password = "replace-with-a-secret"
+from = "Company <mail@example.test>"
+
+[[accounts]]
+tenant_id = 8
+host = "smtp.example.test"
+security = "starttls"
+username = "tenant-eight-user"
+password = "replace-with-a-secret"
+from = "Company <mail@example.test>"
+```
+
+Accounts remain in the server-owned file and are not stored in the database.
+Debug output redacts usernames and passwords. Processes load the file at
+startup, so restart the web process and outbox worker after changes. Password
+recovery continues to use the individual `ZELYRA_SMTP_*` variables. For API
+requests, the outbox tenant ID comes from the verified session; the worker uses
+that stored value for account selection. Missing, unknown, or mismatched
+tenants are rejected without falling back to a global account. This stage
+supports one account per tenant. Multiple selectable accounts per tenant and
+role authorization for that choice remain open.
+
+Process environment takes precedence over `.env`; relative config and
+certificate paths resolve from the project directory. In the generated Compose project, `./secrets` is mounted read-only at
+`/run/zelyra-secrets`, and the account-file variable maps to
+`/run/zelyra-secrets/mail-accounts.toml`. Private CA files in that mount need an
+absolute in-container path such as `/run/zelyra-secrets/smtp-ca.pem`.
+
 ## SMTP relays
 
 Relays that expose SMTP use the same transport configuration. Mailjet lists
@@ -54,11 +114,10 @@ password is an active Transactional API key. Marketing campaigns are outside
 this transactional SMTP path. Configure sending domains and relay permissions
 with the provider separately.
 
-Both profiles use the variables shown above. Keep real credentials only in the
-local/server `.env` or a secret store. The host must also appear exactly in
-`[network].allowed_hosts`. Zelyra currently configures one SMTP account per
-project/server configuration; tenant-specific accounts and provider HTTP APIs
-are not part of the shipped configuration.
+Both profiles use the SMTP parameters shown above. Keep real credentials only
+in the local/server `.env` or a secret store. Tenant-specific accounts use
+`ZELYRA_MAIL_ACCOUNTS_FILE` instead. Provider HTTP APIs, multiple selectable
+accounts per tenant, and a delivery overview remain open.
 
 Provider references: [Mailjet SMTP parameters](https://documentation.mailjet.com/hc/en-us/articles/360043229473-How-can-I-configure-my-SMTP-parameters),
 [Mailchimp Transactional SMTP](https://mailchimp.com/developer/transactional/docs/smtp-integration/).

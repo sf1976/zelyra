@@ -17,6 +17,18 @@ pub fn prepare_mail_queue_query(
     call_span: Span,
     host_services: &dyn HostServices,
 ) -> Result<zelyra_database::Query, RuntimeError> {
+    prepare_mail_queue_query_for_tenant(values, argument_spans, call_span, host_services, None)
+}
+
+/// Build an outbox INSERT carrying a tenant only when supplied by trusted
+/// runtime context. Caller-provided message fields cannot choose an account.
+pub fn prepare_mail_queue_query_for_tenant(
+    values: &[Value],
+    argument_spans: &[Span],
+    call_span: Span,
+    host_services: &dyn HostServices,
+    trusted_tenant_id: Option<i64>,
+) -> Result<zelyra_database::Query, RuntimeError> {
     if !matches!(values.len(), 3..=6) {
         return Err(RuntimeError {
             message: "mail_queue expects recipient, subject, text body, optional HTML body, and optional PDF or iCalendar attachment".into(),
@@ -108,14 +120,17 @@ pub fn prepare_mail_queue_query(
             })]
         })
         .unwrap_or_default();
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "to": &to,
         "subject": &subject,
         "text": &text_body,
         "html": html,
         "attachments": attachments,
-    })
-    .to_string();
+    });
+    if let Some(tenant_id) = trusted_tenant_id {
+        payload["tenant_id"] = serde_json::json!(tenant_id);
+    }
+    let payload = payload.to_string();
     if payload.len() > zelyra_database::outbox::MAX_EVENT_PAYLOAD_BYTES {
         return Err(RuntimeError {
             message: "mail_queue payload exceeds the outbox size limit".into(),
@@ -209,6 +224,46 @@ pub(crate) fn deliver_outbox_message(
         .map_err(|_| "SMTP delivery failed")
 }
 
+/// Resolve the SMTP account using the tenant supplied independently from the
+/// message fields. In tenant-account mode, the trusted context and outbox claim
+/// must match, and there is no project-account fallback.
+pub(crate) fn mail_policy_for_delivery(
+    mail: Option<&MailPolicy>,
+    payload_json: &str,
+    trusted_tenant_id: Option<i64>,
+) -> Result<Option<MailPolicy>, String> {
+    let Some(mail) = mail else {
+        return Ok(None);
+    };
+    if mail.tenant_accounts.is_empty() {
+        return Ok(Some(mail.clone()));
+    }
+    let tenant_id = trusted_tenant_id
+        .ok_or_else(|| "tenant SMTP delivery requires trusted tenant context".to_owned())?;
+    if tenant_id <= 0 {
+        return Err("tenant SMTP delivery requires a positive tenant ID".into());
+    }
+    let payload: serde_json::Value = zelyra_ast::json::parse(payload_json)
+        .map_err(|_| "invalid mail outbox payload".to_owned())?;
+    if payload.get("tenant_id").and_then(serde_json::Value::as_i64) != Some(tenant_id) {
+        return Err("mail outbox tenant does not match the verified session".into());
+    }
+    let account = mail
+        .tenant_accounts
+        .get(&tenant_id)
+        .ok_or_else(|| "no SMTP account is configured for the verified tenant".to_owned())?;
+    Ok(Some(MailPolicy {
+        host: Some(account.host.clone()),
+        port: Some(account.port),
+        security: Some(account.security.clone()),
+        username: account.username.clone(),
+        password: account.password.clone(),
+        ca_certificate_pem: account.ca_certificate_pem.clone(),
+        from: Some(account.from.clone()),
+        tenant_accounts: Default::default(),
+    }))
+}
+
 pub(crate) fn validate_mail_network_policy(
     mail: Option<&MailPolicy>,
     network: Option<&NetworkPolicy>,
@@ -258,6 +313,52 @@ fn parse_attachments(payload: &serde_json::Value) -> Result<Vec<DecodedAttachmen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outbox_claim_uses_only_the_supplied_verified_tenant() {
+        let values = [
+            Value::String("recipient@example.test".into()),
+            Value::String("Subject".into()),
+            Value::String("Body".into()),
+        ];
+        let spans = [Span::default(); 3];
+        let query = prepare_mail_queue_query_for_tenant(
+            &values,
+            &spans,
+            Span::default(),
+            &crate::SystemHostServices,
+            Some(42),
+        )
+        .unwrap();
+        let payload = query
+            .params
+            .iter()
+            .find_map(|(name, value)| {
+                (name == "payload").then(|| match value {
+                    zelyra_database::QueryValue::String(value) => value,
+                    _ => panic!("mail payload must be a String"),
+                })
+            })
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(payload["tenant_id"], 42);
+
+        let query =
+            prepare_mail_queue_query(&values, &spans, Span::default(), &crate::SystemHostServices)
+                .unwrap();
+        let payload = query
+            .params
+            .iter()
+            .find_map(|(name, value)| {
+                (name == "payload").then(|| match value {
+                    zelyra_database::QueryValue::String(value) => value,
+                    _ => panic!("mail payload must be a String"),
+                })
+            })
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert!(payload.get("tenant_id").is_none());
+    }
 
     #[test]
     fn decodes_bounded_pdf_attachment_payloads() {

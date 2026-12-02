@@ -252,6 +252,36 @@ pub fn execute_api_function_with_capabilities_and_policies(
     )
 }
 
+/// Execute a handler for a database outbox event carrying a tenant stamped by
+/// `mail_queue`. This context is deliberately separate from an authenticated
+/// API session: it supplies only the tenant binding needed to select the
+/// server-owned mail account while the trusted outbox worker processes a row.
+pub fn execute_outbox_function_with_capabilities_and_policies(
+    program: &Program,
+    name: &str,
+    args: Vec<Value>,
+    database_url: Option<&str>,
+    grants: Option<&HashSet<String>>,
+    policy: Option<&RuntimePolicy>,
+    tenant_id: i64,
+) -> Result<Value, RuntimeError> {
+    execute_function_with_services(
+        program,
+        name,
+        args,
+        database_url,
+        grants,
+        policy,
+        RuntimeServices {
+            host_services: Arc::new(SystemHostServices),
+            stream_console_output: false,
+            sql_tenant: SqlTenantContext::OutboxWorker(tenant_id),
+            database_transaction: None,
+            transactional_query: None,
+        },
+    )
+}
+
 /// Execute a function using caller-supplied host services.
 pub fn execute_function_with_host_services_and_capabilities_and_policies(
     program: &Program,

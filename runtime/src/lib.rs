@@ -262,7 +262,8 @@ pub use ast_interpreter::execution_api::{
     execute_function_with_capabilities, execute_function_with_capabilities_and_filesystem_policy,
     execute_function_with_capabilities_and_policies,
     execute_function_with_host_services_and_capabilities_and_policies,
-    execute_guarded_function_captured_with_transactional_query, execute_with_capabilities,
+    execute_guarded_function_captured_with_transactional_query,
+    execute_outbox_function_with_capabilities_and_policies, execute_with_capabilities,
     execute_with_capabilities_and_filesystem_policy, execute_with_capabilities_and_policies,
     execute_with_database, execute_with_database_and_capabilities,
     execute_with_database_and_capabilities_and_filesystem_policy,
@@ -299,14 +300,18 @@ mod operators;
 mod package_settings;
 mod policies;
 mod repl;
-pub use policies::{FileSystemPolicy, MailPolicy, NetworkPolicy, ProcessPolicy, RuntimePolicy};
+pub use policies::{
+    FileSystemPolicy, MailAccount, MailPolicy, NetworkPolicy, ProcessPolicy, RuntimePolicy,
+};
 mod einvoice;
 mod pdf;
 mod pdf_template;
 pub mod privacy;
 mod pure_builtins;
 mod step_budget;
-pub use mail::{prepare_mail_queue_query, supports_mail_outbox_database};
+pub use mail::{
+    prepare_mail_queue_query, prepare_mail_queue_query_for_tenant, supports_mail_outbox_database,
+};
 pub use markdown::{markdown_toc, render_markdown};
 pub use operators::{evaluate_binary_value, evaluate_unary_value, index_collection_value};
 pub use package_settings::PackageSettings;
@@ -925,8 +930,32 @@ pub fn deliver_outbox_message_with_host(
     network_policy: Option<&NetworkPolicy>,
     host_services: &dyn HostServices,
 ) -> Result<(), String> {
-    mail::validate_mail_network_policy(mail_policy, network_policy)?;
-    let mail = mail_policy.ok_or_else(|| "SMTP configuration is incomplete".to_string())?;
+    deliver_outbox_message_for_tenant_with_host(
+        event_id,
+        payload_json,
+        mail_policy,
+        network_policy,
+        host_services,
+        None,
+    )
+}
+
+/// Deliver an outbox event with optional trusted tenant context. The tenant
+/// mapping is resolved before the host receives the selected SMTP account.
+pub fn deliver_outbox_message_for_tenant_with_host(
+    event_id: &str,
+    payload_json: &str,
+    mail_policy: Option<&MailPolicy>,
+    network_policy: Option<&NetworkPolicy>,
+    host_services: &dyn HostServices,
+    trusted_tenant_id: Option<i64>,
+) -> Result<(), String> {
+    let resolved_mail =
+        mail::mail_policy_for_delivery(mail_policy, payload_json, trusted_tenant_id)?;
+    let mail = resolved_mail
+        .as_ref()
+        .ok_or_else(|| "SMTP configuration is incomplete".to_string())?;
+    mail::validate_mail_network_policy(Some(mail), network_policy)?;
     let network = network_policy
         .ok_or_else(|| "SMTP host is not allowed by the project network policy".to_string())?;
     host_services
@@ -1472,11 +1501,15 @@ fn transaction_queries(
                     .iter()
                     .map(|argument| argument.span)
                     .collect::<Vec<_>>();
-                queries.push(prepare_mail_queue_query(
+                queries.push(prepare_mail_queue_query_for_tenant(
                     &evaluated,
                     &argument_spans,
                     expression.span,
                     interpreter.execution_context.host_services.as_ref(),
+                    interpreter
+                        .execution_context
+                        .sql_tenant
+                        .trusted_mail_tenant_id(),
                 )?);
             }
             _ => return Err(RuntimeError {

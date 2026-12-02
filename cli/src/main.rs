@@ -37,10 +37,11 @@ use zelyra_runtime::{
     execute_api_function_with_capabilities_and_policies,
     execute_function_captured_with_capabilities_and_policies,
     execute_function_streaming_captured_with_host_services_and_capabilities_and_policies,
-    execute_function_with_capabilities_and_policies, verify as verify_program, FileSystemPolicy,
-    HostFileMetadata, HostHttpResponse, HostServices, MailPolicy, NetworkPolicy, ProcessPolicy,
-    RuntimePolicy, SystemHostServices, Value as RuntimeValue, VerificationResult,
-    VerificationStatus, KNOWN_CAPABILITIES, MAX_CONFIGURED_FUNCTION_CALL_DEPTH,
+    execute_function_with_capabilities_and_policies,
+    execute_outbox_function_with_capabilities_and_policies, verify as verify_program,
+    FileSystemPolicy, HostFileMetadata, HostHttpResponse, HostServices, MailAccount, MailPolicy,
+    NetworkPolicy, ProcessPolicy, RuntimePolicy, SystemHostServices, Value as RuntimeValue,
+    VerificationResult, VerificationStatus, KNOWN_CAPABILITIES, MAX_CONFIGURED_FUNCTION_CALL_DEPTH,
 };
 use zelyra_web::{
     html_escape, parse_urlencoded, serve_app, serve_app_listener, ApiRoute, AuthRoute, CorsPolicy,
@@ -483,6 +484,10 @@ ZELYRA_DB_TLS_MODE=disabled
 # ZELYRA_SMTP_FROM=Zelyra <no-reply@example.test>
 # ZELYRA_SMTP_USERNAME=
 # ZELYRA_SMTP_PASSWORD=
+# For one operator-owned SMTP account per tenant, copy
+# secrets/mail-accounts.example.toml to secrets/mail-accounts.toml, set mode 0600,
+# and use only ZELYRA_MAIL_ACCOUNTS_FILE (do not combine with ZELYRA_SMTP_*).
+# ZELYRA_MAIL_ACCOUNTS_FILE=secrets/mail-accounts.toml
 # Queue with mail_queue and deliver only through an explicit outbox worker.
 # See https://github.com/sf1976/zelyra/blob/main/docs/mail.en.md
 # Optional shared private S3-compatible FileRef storage. Local storage remains
@@ -1105,6 +1110,10 @@ console = false
             "secrets/storage-accounts.example.toml",
             "# Copy to storage-accounts.toml and set ZELYRA_STORAGE_BACKEND=tenant_accounts.\n# Keep real credentials in the ignored storage-accounts.toml file.\n\n[[accounts]]\ntenant_id = 7\nbackend = \"s3\"\nendpoint = \"https://s3.eu-central-1.amazonaws.com\"\nregion = \"eu-central-1\"\nbucket = \"company-private-files\"\naccess_key_id = \"replace-with-operator-key\"\nsecret_access_key = \"replace-with-operator-secret\"\nprefix = \"tenant-7\"\nallow_private_endpoint = false\nallow_local_http = false\n# ca_certificate = \"secrets/s3-ca.pem\"\n\n# Local accounts are also supported:\n# [[accounts]]\n# tenant_id = 8\n# backend = \"local\"\n# root = \"storage/tenant-8\"\n".to_owned(),
         ),
+        (
+            "secrets/mail-accounts.example.toml",
+            "# Copy to mail-accounts.toml and set ZELYRA_MAIL_ACCOUNTS_FILE.\n# Protect the real file with mode 0600; never commit it.\n# This first version supports one SMTP account per tenant.\n\n[[accounts]]\ntenant_id = 7\nhost = \"smtp.example.test\"\nsecurity = \"starttls\"\n# port defaults to 587 for starttls, 465 for implicit_tls, and 25 for local_plaintext.\nusername = \"tenant-seven-user\"\npassword = \"replace-with-operator-secret\"\nfrom = \"Business <mail@example.test>\"\n# In Compose, mount private CA files under ./secrets and use /run/zelyra-secrets/...\n# ca_certificate = \"/run/zelyra-secrets/smtp-ca.pem\"\n\n[[accounts]]\ntenant_id = 8\nhost = \"smtp-eight.example.test\"\nsecurity = \"implicit_tls\"\nfrom = \"Business <mail@example.test>\"\n".to_owned(),
+        ),
         // Keep the conventional module source directory present so the
         // generated Dockerfile can copy it even for a fresh single-file app.
         ("src/.keep", String::new()),
@@ -1222,6 +1231,7 @@ console = false
       ZELYRA_SMTP_FROM: ${ZELYRA_SMTP_FROM:-}
       ZELYRA_SMTP_USERNAME: ${ZELYRA_SMTP_USERNAME:-}
       ZELYRA_SMTP_PASSWORD: ${ZELYRA_SMTP_PASSWORD:-}
+      ZELYRA_MAIL_ACCOUNTS_FILE: ${ZELYRA_MAIL_ACCOUNTS_FILE:+/run/zelyra-secrets/mail-accounts.toml}
       ZELYRA_STORAGE_BACKEND: ${ZELYRA_STORAGE_BACKEND:-local}
       ZELYRA_STORAGE_ACCOUNTS_FILE: ${ZELYRA_STORAGE_ACCOUNTS_FILE:+/run/zelyra-secrets/storage-accounts.toml}
       ZELYRA_STORAGE_S3_ENDPOINT: ${ZELYRA_STORAGE_S3_ENDPOINT:-}
@@ -1311,7 +1321,7 @@ CMD ["zelyra", "serve", "main.zyl", "0.0.0.0:__WEB_PORT__"]
         files.extend([
             (
                 ".env.example",
-                "# Copy settings here when the project needs them.\n# DATABASE_URL=mariadb://<user>:<password>@127.0.0.1:3306/<database>\n".to_owned(),
+                "# Copy settings here when the project needs them.\n# DATABASE_URL=mariadb://<user>:<password>@127.0.0.1:3306/<database>\n# For tenant-bound application email, copy secrets/mail-accounts.example.toml\n# to secrets/mail-accounts.toml, set mode 0600, then set this path.\n# ZELYRA_MAIL_ACCOUNTS_FILE=secrets/mail-accounts.toml\n".to_owned(),
             ),
             (".gitignore", ".env\ntarget/\n.zelyra/schedules.cron\nsecrets/*.toml\n!secrets/*.example.toml\n".to_owned()),
         ]);
@@ -8963,6 +8973,7 @@ fn project_runtime_limits(path: &str) -> Result<ProjectRuntimeLimits, String> {
 }
 
 fn project_mail_policy(path: &str) -> Result<Option<MailPolicy>, String> {
+    let accounts_file = project_optional_setting(path, "ZELYRA_MAIL_ACCOUNTS_FILE")?;
     let host = project_optional_setting(path, "ZELYRA_SMTP_HOST")?;
     let raw_port = project_optional_setting(path, "ZELYRA_SMTP_PORT")?;
     let security = project_optional_setting(path, "ZELYRA_SMTP_SECURITY")?;
@@ -8970,6 +8981,104 @@ fn project_mail_policy(path: &str) -> Result<Option<MailPolicy>, String> {
     let password = project_optional_setting(path, "ZELYRA_SMTP_PASSWORD")?;
     let ca_certificate_path = project_optional_setting(path, "ZELYRA_SMTP_CA_CERT")?;
     let from = project_optional_setting(path, "ZELYRA_SMTP_FROM")?;
+    if let Some(accounts_file) = accounts_file {
+        if [
+            host.as_ref(),
+            raw_port.as_ref(),
+            security.as_ref(),
+            username.as_ref(),
+            password.as_ref(),
+            ca_certificate_path.as_ref(),
+            from.as_ref(),
+        ]
+        .into_iter()
+        .any(|value| value.is_some())
+        {
+            return Err(
+                "ZELYRA_MAIL_ACCOUNTS_FILE cannot be combined with ZELYRA_SMTP_* settings".into(),
+            );
+        }
+        let mut document = read_tenant_mail_accounts(path, &accounts_file)?;
+        if document.accounts.is_empty() || document.accounts.len() > 1_000 {
+            return Err(
+                "mail accounts file must contain between 1 and 1000 tenant accounts".into(),
+            );
+        }
+        let mut tenant_accounts = HashMap::new();
+        for mut account in document.accounts.drain(..) {
+            if account.tenant_id <= 0 {
+                return Err("mail account tenant_id must be a positive integer".into());
+            }
+            let host = account.host.take().unwrap_or_default();
+            let from = account.from.take().unwrap_or_default();
+            if host.trim().is_empty() || from.trim().is_empty() {
+                return Err(format!(
+                    "tenant {} mail account requires non-empty host and from",
+                    account.tenant_id
+                ));
+            }
+            if account.username.is_some() != account.password.is_some() {
+                return Err(format!(
+                    "tenant {} mail account username and password must be set together",
+                    account.tenant_id
+                ));
+            }
+            let security = account
+                .security
+                .take()
+                .unwrap_or_else(|| "implicit_tls".into());
+            let default_port = match security.as_str() {
+                "implicit_tls" => 465,
+                "starttls" => 587,
+                "local_plaintext" => 25,
+                _ => {
+                    return Err(format!(
+                        "tenant {} mail account security must be implicit_tls, starttls, or local_plaintext",
+                        account.tenant_id
+                    ));
+                }
+            };
+            let port = account.port.take().unwrap_or(default_port);
+            if port == 0 {
+                return Err(format!(
+                    "tenant {} mail account port must be between 1 and 65535",
+                    account.tenant_id
+                ));
+            }
+            let ca_certificate_pem = account
+                .ca_certificate
+                .take()
+                .map(|certificate_path| {
+                    project_smtp_ca_certificate(path, certificate_path.to_string_lossy().as_ref())
+                })
+                .transpose()?;
+            let tenant_id = account.tenant_id;
+            let mail_account = MailAccount {
+                host,
+                port,
+                security,
+                username: account.username.take(),
+                password: account.password.take(),
+                ca_certificate_pem,
+                from,
+            };
+            if tenant_accounts.insert(tenant_id, mail_account).is_some() {
+                return Err(format!(
+                    "mail accounts file contains duplicate tenant_id {tenant_id}"
+                ));
+            }
+        }
+        return Ok(Some(MailPolicy {
+            host: None,
+            port: None,
+            security: None,
+            username: None,
+            password: None,
+            ca_certificate_pem: None,
+            from: None,
+            tenant_accounts,
+        }));
+    }
     if [
         host.as_ref(),
         raw_port.as_ref(),
@@ -9022,7 +9131,94 @@ fn project_mail_policy(path: &str) -> Result<Option<MailPolicy>, String> {
         password,
         ca_certificate_pem,
         from: Some(from),
+        tenant_accounts: HashMap::new(),
     }))
+}
+
+const MAX_TENANT_MAIL_CONFIG_BYTES: u64 = 64 * 1024;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TenantMailAccountsDocument {
+    accounts: Vec<TenantMailAccountConfig>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TenantMailAccountConfig {
+    tenant_id: i64,
+    host: Option<String>,
+    port: Option<u16>,
+    security: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+    ca_certificate: Option<PathBuf>,
+    from: Option<String>,
+}
+
+impl Drop for TenantMailAccountConfig {
+    fn drop(&mut self) {
+        self.username.zeroize();
+        self.password.zeroize();
+    }
+}
+
+fn read_tenant_mail_accounts(
+    entry_path: &str,
+    configured_path: &str,
+) -> Result<TenantMailAccountsDocument, String> {
+    let configured_path = PathBuf::from(configured_path);
+    let project_directory = Path::new(entry_path)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let path = if configured_path.is_absolute() {
+        configured_path
+    } else {
+        project_directory.join(configured_path)
+    };
+    let metadata = fs::symlink_metadata(&path)
+        .map_err(|_| "cannot inspect tenant mail accounts file".to_owned())?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_TENANT_MAIL_CONFIG_BYTES {
+        return Err(
+            "tenant mail accounts file must be a regular file no larger than 64 KiB".into(),
+        );
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|_| "cannot open tenant mail accounts file".to_owned())?;
+    let opened_metadata = file
+        .metadata()
+        .map_err(|_| "cannot inspect tenant mail accounts file".to_owned())?;
+    if !opened_metadata.is_file() || opened_metadata.len() > MAX_TENANT_MAIL_CONFIG_BYTES {
+        return Err(
+            "tenant mail accounts file must be a regular file no larger than 64 KiB".into(),
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if opened_metadata.permissions().mode() & 0o077 != 0 {
+            return Err("tenant mail accounts file permissions must be 0600 or stricter".into());
+        }
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(opened_metadata.len() as usize));
+    file.take(MAX_TENANT_MAIL_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read tenant mail accounts file".to_owned())?;
+    if bytes.len() as u64 > MAX_TENANT_MAIL_CONFIG_BYTES {
+        return Err("tenant mail accounts file exceeds 64 KiB".into());
+    }
+    let source = std::str::from_utf8(&bytes)
+        .map_err(|_| "tenant mail accounts file must be UTF-8 TOML".to_owned())?;
+    toml::from_str(source).map_err(|_| "tenant mail accounts file is invalid TOML".to_owned())
 }
 
 fn project_smtp_ca_certificate(entry_path: &str, configured_path: &str) -> Result<Vec<u8>, String> {

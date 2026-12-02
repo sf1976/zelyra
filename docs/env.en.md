@@ -239,16 +239,23 @@ The Zelyra email API uses the same SMTP variables as password recovery. Set
 `[capabilities].email = true` as well, and add the exact SMTP host to
 `[network].allowed_hosts`. The 0.9.5 mail outbox supports MariaDB and must be
 created explicitly with `zelyra outbox setup main.zyl`.
+`ZELYRA_MAIL_ACCOUNTS_FILE` applies only to application email; password
+recovery continues to use the individual SMTP variables.
 
 | Variable | Default | Use and security classification |
 |---|---:|---|
-| `ZELYRA_SMTP_HOST` | none | Required SMTP host for delivery. |
+| `ZELYRA_MAIL_ACCOUNTS_FILE` | none | Optional path to the private TOML file with one SMTP account per tenant. Application email only; disables `ZELYRA_SMTP_*`. Regular non-symlink file, mode `0600` or stricter, at most 64 KiB. |
+| `ZELYRA_SMTP_HOST` | none | Required SMTP host when no tenant account file is set. |
 | `ZELYRA_SMTP_PORT` | `465` / `587` / `25` | Port for `implicit_tls` / `starttls` / `local_plaintext`; plaintext is limited to loopback without authentication. |
 | `ZELYRA_SMTP_SECURITY` | `implicit_tls` | `implicit_tls`, `starttls`, or `local_plaintext`; TLS failure never falls back to plaintext. |
-| `ZELYRA_SMTP_FROM` | none | Required sender address. |
+| `ZELYRA_SMTP_FROM` | none | Required sender address when no tenant account file is set. |
 | `ZELYRA_SMTP_USERNAME` | none | Optional SMTP user; must be set together with the password. Secret. |
 | `ZELYRA_SMTP_PASSWORD` | none | SMTP password. Secret; never print or commit it. |
 | `ZELYRA_SMTP_CA_CERT` | none | Optional PEM root certificate, relative to the project or absolute; regular non-symlink file up to 128 KiB. Public trust material; hostname checks remain enabled. |
+
+See the [email configuration](mail.en.md#tenant-bound-smtp-accounts) for the
+TOML schema, tenant binding, examples, and Compose paths. Keep the secret-bearing
+file outside version control.
 
 Set up the table and explicitly run a delivery worker:
 

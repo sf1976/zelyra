@@ -1661,11 +1661,12 @@ impl<'program, 'services> Interpreter<'program, 'services> {
                     .iter()
                     .map(|argument| argument.span)
                     .collect::<Vec<_>>();
-                prepare_mail_queue_query(
+                prepare_mail_queue_query_for_tenant(
                     &evaluated,
                     &argument_spans,
                     span,
                     self.execution_context.host_services.as_ref(),
+                    self.execution_context.sql_tenant.trusted_mail_tenant_id(),
                 )?
             };
             if let Some(query_executor) = &mut self.transactional_query {
@@ -1698,12 +1699,13 @@ impl<'program, 'services> Interpreter<'program, 'services> {
             else {
                 return Err(self.runtime_error(span, "mail_deliver expects String arguments"));
             };
-            let result = deliver_outbox_message_with_host(
+            let result = deliver_outbox_message_for_tenant_with_host(
                 &event_id,
                 &payload_json,
                 self.execution_context.mail_policy.as_ref(),
                 self.execution_context.network_policy.as_ref(),
                 self.execution_context.host_services.as_ref(),
+                self.execution_context.sql_tenant.trusted_mail_tenant_id(),
             )
             .map(|()| Box::new(Value::Unit))
             .map_err(|error| Box::new(Value::String(error.to_owned())));

@@ -32,6 +32,49 @@ pub struct MailPolicy {
     pub password: Option<String>,
     pub ca_certificate_pem: Option<Vec<u8>>,
     pub from: Option<String>,
+    /// Optional server-owned SMTP account mapping. When non-empty, delivery
+    /// requires a verified tenant and never falls back to the project account.
+    pub tenant_accounts: HashMap<i64, MailAccount>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct MailAccount {
+    pub host: String,
+    pub port: u16,
+    pub security: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub ca_certificate_pem: Option<Vec<u8>>,
+    pub from: String,
+}
+
+impl fmt::Debug for MailAccount {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MailAccount")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("security", &self.security)
+            .field("username", &self.username.as_ref().map(|_| "<redacted>"))
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field(
+                "ca_certificate_pem",
+                &self.ca_certificate_pem.as_ref().map(|_| "<configured>"),
+            )
+            .field("from", &self.from)
+            .finish()
+    }
+}
+
+impl Drop for MailAccount {
+    fn drop(&mut self) {
+        if let Some(username) = &mut self.username {
+            zeroize::Zeroize::zeroize(username);
+        }
+        if let Some(password) = &mut self.password {
+            zeroize::Zeroize::zeroize(password);
+        }
+    }
 }
 
 impl fmt::Debug for MailPolicy {
@@ -48,6 +91,7 @@ impl fmt::Debug for MailPolicy {
                 &self.ca_certificate_pem.as_ref().map(|_| "<configured>"),
             )
             .field("from", &self.from)
+            .field("tenant_accounts", &self.tenant_accounts)
             .finish()
     }
 }
@@ -57,6 +101,7 @@ impl Drop for MailPolicy {
         if let Some(password) = &mut self.password {
             zeroize::Zeroize::zeroize(password);
         }
+        self.tenant_accounts.clear();
     }
 }
 

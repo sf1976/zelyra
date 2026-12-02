@@ -428,6 +428,26 @@ fn compiler_scope_gate_rejects_tableviews_reading_tenant_tables() {
 
 #[test]
 fn project_mail_policy_reads_local_smtp_settings_and_redacts_secrets() {
+    let _environment = TEST_ENVIRONMENT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let keys = [
+        "ZELYRA_MAIL_ACCOUNTS_FILE",
+        "ZELYRA_SMTP_HOST",
+        "ZELYRA_SMTP_PORT",
+        "ZELYRA_SMTP_SECURITY",
+        "ZELYRA_SMTP_USERNAME",
+        "ZELYRA_SMTP_PASSWORD",
+        "ZELYRA_SMTP_CA_CERT",
+        "ZELYRA_SMTP_FROM",
+    ];
+    let previous = keys
+        .iter()
+        .map(|key| (*key, env::var_os(key)))
+        .collect::<Vec<_>>();
+    for key in keys {
+        env::remove_var(key);
+    }
     let directory = std::env::temp_dir().join(format!(
         "zelyra-mail-policy-{}-{}",
         std::process::id(),
@@ -459,6 +479,111 @@ fn project_mail_policy_reads_local_smtp_settings_and_redacts_secrets() {
     assert!(format!("{policy:?}").contains("<redacted>"));
     assert!(!format!("{policy:?}").contains("mail-secret-value"));
     fs::remove_dir_all(directory).unwrap();
+    for (key, value) in previous {
+        if let Some(value) = value {
+            env::set_var(key, value);
+        } else {
+            env::remove_var(key);
+        }
+    }
+}
+
+#[test]
+fn project_mail_policy_loads_private_tenant_accounts_without_secret_debug_output() {
+    let _environment = TEST_ENVIRONMENT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let keys = [
+        "ZELYRA_MAIL_ACCOUNTS_FILE",
+        "ZELYRA_SMTP_HOST",
+        "ZELYRA_SMTP_PORT",
+        "ZELYRA_SMTP_SECURITY",
+        "ZELYRA_SMTP_USERNAME",
+        "ZELYRA_SMTP_PASSWORD",
+        "ZELYRA_SMTP_CA_CERT",
+        "ZELYRA_SMTP_FROM",
+    ];
+    let previous = keys
+        .iter()
+        .map(|key| (*key, env::var_os(key)))
+        .collect::<Vec<_>>();
+    for key in keys {
+        env::remove_var(key);
+    }
+
+    let directory = std::env::temp_dir().join(format!(
+        "zelyra-tenant-mail-config-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&directory).unwrap();
+    let entry = directory.join("main.zyl");
+    fs::write(&entry, "fn main() {}\n").unwrap();
+    let accounts = directory.join("mail-accounts.toml");
+    fs::write(
+        &accounts,
+        concat!(
+            "[[accounts]]\n",
+            "tenant_id = 7\n",
+            "host = \"smtp-seven.example.test\"\n",
+            "security = \"starttls\"\n",
+            "username = \"tenant-seven-user\"\n",
+            "password = \"tenant-seven-secret\"\n",
+            "from = \"Seven <mail@example.test>\"\n\n",
+            "[[accounts]]\n",
+            "tenant_id = 8\n",
+            "host = \"smtp-eight.example.test\"\n",
+            "from = \"Eight <mail@example.test>\"\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        directory.join(".env"),
+        "ZELYRA_MAIL_ACCOUNTS_FILE=mail-accounts.toml\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&accounts, fs::Permissions::from_mode(0o644)).unwrap();
+        let unsafe_permissions = project_mail_policy(entry.to_str().unwrap()).unwrap_err();
+        assert!(unsafe_permissions.contains("permissions must be 0600 or stricter"));
+        fs::set_permissions(&accounts, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let policy = project_mail_policy(entry.to_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(policy.tenant_accounts.len(), 2);
+    let seven = policy.tenant_accounts.get(&7).unwrap();
+    assert_eq!(seven.host, "smtp-seven.example.test");
+    assert_eq!(seven.port, 587);
+    assert_eq!(seven.security, "starttls");
+    assert_eq!(seven.username.as_deref(), Some("tenant-seven-user"));
+    let debug = format!("{policy:?}");
+    assert!(debug.contains("<redacted>"));
+    assert!(!debug.contains("tenant-seven-secret"));
+    fs::write(
+        directory.join(".env"),
+        concat!(
+            "ZELYRA_MAIL_ACCOUNTS_FILE=mail-accounts.toml\n",
+            "ZELYRA_SMTP_HOST=smtp.global.example.test\n",
+        ),
+    )
+    .unwrap();
+    let mixed_configuration = project_mail_policy(entry.to_str().unwrap()).unwrap_err();
+    assert!(mixed_configuration.contains("cannot be combined"));
+
+    fs::remove_dir_all(directory).unwrap();
+    for (key, value) in previous {
+        if let Some(value) = value {
+            env::set_var(key, value);
+        } else {
+            env::remove_var(key);
+        }
+    }
 }
 
 #[test]
@@ -5887,6 +6012,7 @@ fn generated_mariadb_template_uses_selected_web_port() {
     assert!(env_example.contains("ZELYRA_STORAGE_BACKEND=s3"));
     assert!(env_example.contains("ZELYRA_STORAGE_BACKEND=tenant_accounts"));
     assert!(env_example.contains("ZELYRA_STORAGE_ACCOUNTS_FILE=secrets/storage-accounts.toml"));
+    assert!(env_example.contains("ZELYRA_MAIL_ACCOUNTS_FILE=secrets/mail-accounts.toml"));
     assert!(
         env_example.contains("ZELYRA_STORAGE_S3_ENDPOINT=https://s3.eu-central-1.amazonaws.com")
     );
@@ -5905,6 +6031,9 @@ fn generated_mariadb_template_uses_selected_web_port() {
     assert!(compose.contains("ZELYRA_STORAGE_BACKEND: ${ZELYRA_STORAGE_BACKEND:-local}"));
     assert!(compose.contains(
         "ZELYRA_STORAGE_ACCOUNTS_FILE: ${ZELYRA_STORAGE_ACCOUNTS_FILE:+/run/zelyra-secrets/storage-accounts.toml}"
+    ));
+    assert!(compose.contains(
+        "ZELYRA_MAIL_ACCOUNTS_FILE: ${ZELYRA_MAIL_ACCOUNTS_FILE:+/run/zelyra-secrets/mail-accounts.toml}"
     ));
     assert!(compose.contains("./secrets:/run/zelyra-secrets:ro"));
     assert!(compose
@@ -5931,6 +6060,10 @@ fn generated_mariadb_template_uses_selected_web_port() {
         fs::read_to_string(path.join("secrets/storage-accounts.example.toml")).unwrap();
     assert!(storage_accounts_example.contains("tenant_id = 7"));
     assert!(storage_accounts_example.contains("backend = \"s3\""));
+    let mail_accounts_example =
+        fs::read_to_string(path.join("secrets/mail-accounts.example.toml")).unwrap();
+    assert!(mail_accounts_example.contains("tenant_id = 7"));
+    assert!(mail_accounts_example.contains("password = \"replace-with-operator-secret\""));
 
     fs::remove_dir_all(path).unwrap();
 }

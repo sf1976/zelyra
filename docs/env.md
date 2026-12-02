@@ -255,18 +255,25 @@ vertrauenswürdig und werden nie automatisch in den Editor eingesetzt.
 Die Zelyra-Mail-API verwendet dieselben SMTP-Variablen wie die
 Passwortwiederherstellung. Zusätzlich muss `[capabilities].email = true`
 gesetzt sein. Der SMTP-Host muss exakt in `[network].allowed_hosts` stehen.
+`ZELYRA_MAIL_ACCOUNTS_FILE` betrifft nur Anwendungs-E-Mail; die
+Passwortwiederherstellung verwendet weiterhin die einzelnen SMTP-Variablen.
 Die Mail-Outbox unterstützt in 0.9.5 MariaDB und wird separat mit
 `zelyra outbox setup main.zyl` eingerichtet.
 
 | Variable | Standard | Verwendung und Sicherheit |
 |---|---:|---|
-| `ZELYRA_SMTP_HOST` | keiner | Erforderlicher SMTP-Host für die Zustellung. |
+| `ZELYRA_MAIL_ACCOUNTS_FILE` | keiner | Optionaler Pfad zur privaten TOML-Datei mit einem SMTP-Konto je Mandant. Nur für Anwendungs-E-Mail; schaltet `ZELYRA_SMTP_*` ab. Reguläre Datei ohne Symlink, `0600` oder strenger, höchstens 64 KiB. |
+| `ZELYRA_SMTP_HOST` | keiner | Erforderlicher SMTP-Host für die Zustellung, wenn keine Mandantenkonten-Datei gesetzt ist. |
 | `ZELYRA_SMTP_PORT` | `465` / `587` / `25` | Port für `implicit_tls` / `starttls` / `local_plaintext`; Klartext ist nur am Loopback ohne Authentifizierung erlaubt. |
 | `ZELYRA_SMTP_SECURITY` | `implicit_tls` | `implicit_tls`, `starttls` oder `local_plaintext`; TLS-Fehler führen nie zu Klartext. |
-| `ZELYRA_SMTP_FROM` | keiner | Erforderliche Absenderadresse. |
+| `ZELYRA_SMTP_FROM` | keiner | Erforderliche Absenderadresse, wenn keine Mandantenkonten-Datei gesetzt ist. |
 | `ZELYRA_SMTP_USERNAME` | keiner | Optionaler SMTP-Benutzer; muss mit dem Passwort zusammen gesetzt werden. Secret. |
 | `ZELYRA_SMTP_PASSWORD` | keiner | SMTP-Passwort. Secret; niemals ausgeben oder einchecken. |
 | `ZELYRA_SMTP_CA_CERT` | keiner | Optionales PEM-Wurzelzertifikat, relativ zum Projekt oder absolut; reguläre Datei ohne Symlink bis 128 KiB. Kein Secret; Hostnamen werden weiter geprüft. |
+
+Die TOML-Syntax, Tenant-Bindung, Beispiele und Compose-Pfade stehen in der
+[E-Mail-Konfiguration](mail.de.md#mandantengebundene-smtp-konten). Die Datei
+enthält Geheimnisse und muss außerhalb der Versionsverwaltung bleiben.
 
 Einrichten und ausdrückliches Zustellen:
 

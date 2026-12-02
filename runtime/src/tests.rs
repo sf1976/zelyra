@@ -6281,6 +6281,114 @@ fn mail_delivery_uses_host_only_after_capability_and_smtp_allowlist_checks() {
 }
 
 #[test]
+fn tenant_mail_delivery_requires_matching_verified_tenant_and_selects_its_account() {
+    struct MailHost(Mutex<Vec<String>>);
+    impl HostServices for MailHost {
+        fn unix_time_millis(&self) -> Result<i64, String> {
+            Ok(0)
+        }
+        fn environment_variable(&self, _name: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn fill_random(&self, output: &mut [u8]) -> Result<(), String> {
+            output.fill(0);
+            Ok(())
+        }
+        fn deliver_outbox_message(
+            &self,
+            _event_id: &str,
+            _payload_json: &str,
+            mail: &MailPolicy,
+            _network: &NetworkPolicy,
+        ) -> Result<(), String> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(mail.host.clone().unwrap_or_default());
+            Ok(())
+        }
+    }
+
+    let account = |host: &str, from: &str| MailAccount {
+        host: host.into(),
+        port: 587,
+        security: "starttls".into(),
+        username: Some("smtp-user".into()),
+        password: Some("smtp-secret".into()),
+        ca_certificate_pem: None,
+        from: from.into(),
+    };
+    let mut policy = MailPolicy::default();
+    policy.tenant_accounts = HashMap::from([
+        (
+            17,
+            account("smtp-seventeen.example.test", "17@example.test"),
+        ),
+        (18, account("smtp-eighteen.example.test", "18@example.test")),
+    ]);
+    let network = NetworkPolicy {
+        allowed_hosts: vec![
+            "smtp-seventeen.example.test".into(),
+            "smtp-eighteen.example.test".into(),
+        ],
+        timeout_ms: 1_000,
+        max_response_bytes: 128,
+    };
+    let host = MailHost(Mutex::new(Vec::new()));
+    let payload = r#"{"tenant_id":17,"to":"a@example.test","subject":"Hi","text":"Body"}"#;
+
+    deliver_outbox_message_for_tenant_with_host(
+        "event-01",
+        payload,
+        Some(&policy),
+        Some(&network),
+        &host,
+        Some(17),
+    )
+    .expect("the verified tenant should use its configured SMTP account");
+    assert_eq!(
+        host.0.lock().unwrap().as_slice(),
+        ["smtp-seventeen.example.test"]
+    );
+
+    let mismatch = deliver_outbox_message_for_tenant_with_host(
+        "event-02",
+        payload,
+        Some(&policy),
+        Some(&network),
+        &host,
+        Some(18),
+    )
+    .expect_err("a tenant must not select another tenant's configured account");
+    assert!(mismatch.contains("does not match"));
+    assert!(deliver_outbox_message_for_tenant_with_host(
+        "event-03",
+        payload,
+        Some(&policy),
+        Some(&network),
+        &host,
+        None,
+    )
+    .unwrap_err()
+    .contains("trusted tenant context"));
+    let unknown_tenant_payload = payload.replace("\"tenant_id\":17", "\"tenant_id\":19");
+    assert!(deliver_outbox_message_for_tenant_with_host(
+        "event-04",
+        &unknown_tenant_payload,
+        Some(&policy),
+        Some(&network),
+        &host,
+        Some(19),
+    )
+    .unwrap_err()
+    .contains("no SMTP account"));
+    assert_eq!(
+        host.0.lock().unwrap().as_slice(),
+        ["smtp-seventeen.example.test"]
+    );
+}
+
+#[test]
 fn mail_outbox_database_support_is_explicit() {
     assert!(supports_mail_outbox_database(
         "mariadb://user:secret@127.0.0.1:3306/app"

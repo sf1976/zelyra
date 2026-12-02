@@ -418,7 +418,7 @@ impl<'program, 'services> Interpreter<'program, 'services> {
         }
         let html = interpolate_pdf_data(&view.html, &data_value)
             .map_err(|_| self.runtime_error(template.span, "could not render the mail template"))?;
-        prepare_mail_queue_query(
+        prepare_mail_queue_query_for_tenant(
             &[
                 recipient_value,
                 subject_value.clone(),
@@ -428,6 +428,7 @@ impl<'program, 'services> Interpreter<'program, 'services> {
             &[recipient.span, subject.span, subject.span, template.span],
             span,
             self.execution_context.host_services.as_ref(),
+            self.execution_context.sql_tenant.trusted_mail_tenant_id(),
         )
     }
 

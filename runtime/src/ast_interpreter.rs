@@ -261,6 +261,18 @@ pub(super) struct ExecutionContext {
 pub(super) enum SqlTenantContext {
     Caller,
     ApiSession(Option<i64>),
+    /// Trusted outbox metadata used for mail routing, never for API SQL auth.
+    OutboxWorker(i64),
+}
+
+impl SqlTenantContext {
+    pub(super) fn trusted_mail_tenant_id(self) -> Option<i64> {
+        match self {
+            Self::Caller => None,
+            Self::ApiSession(tenant_id) => tenant_id,
+            Self::OutboxWorker(tenant_id) => Some(tenant_id),
+        }
+    }
 }
 
 /// Per-execution host resources shared by every AST entry point.

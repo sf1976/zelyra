@@ -43,6 +43,71 @@ Projektverzeichnis oder mit absolutem Pfad. Erlaubt ist eine reguläre Datei
 ohne Symlink mit höchstens 128 KiB. Das Zertifikat ergänzt den normalen
 Vertrauensspeicher; die Hostnamenprüfung bleibt aktiv.
 
+### Mandantengebundene SMTP-Konten
+
+Die Betreiberkonfiguration kann je Mandant ein SMTP-Konto laden. Kopiere die
+Beispieldatei, schütze die echte Datei und setze statt `ZELYRA_SMTP_*` nur den
+Dateipfad:
+
+```sh
+cp secrets/mail-accounts.example.toml secrets/mail-accounts.toml
+chmod 600 secrets/mail-accounts.toml
+```
+
+```dotenv
+ZELYRA_MAIL_ACCOUNTS_FILE=secrets/mail-accounts.toml
+```
+
+Die TOML-Datei unterstützt je Eintrag `tenant_id` (positive Ganzzahl),
+`host` (erforderlicher Hostname), `from` (erforderliche Absenderadresse),
+`port` (optionale Ganzzahl von 1 bis 65535), `security` (optional
+`implicit_tls`, `starttls` oder `local_plaintext`), `username` und `password`
+(optionale Zeichenketten, aber nur gemeinsam), sowie `ca_certificate` (optionaler
+Pfad zu PEM-Datei). `tenant_id` muss eindeutig sein. Es sind 1 bis 1.000
+Einträge und höchstens 64 KiB erlaubt; unbekannte Felder, Symlinks und
+Dateimodi mit Gruppen-/Weltzugriff werden abgewiesen. Ohne `port` gelten 465
+für `implicit_tls`, 587 für `starttls` und 25 für `local_plaintext`; ohne
+`security` gilt `implicit_tls`. Das optionale CA-Zertifikat folgt den Regeln
+von `ZELYRA_SMTP_CA_CERT`: reguläre Datei ohne Symlink bis 128 KiB. Alle
+SMTP-Hosts müssen exakt in `[network].allowed_hosts` stehen.
+
+```toml
+[[accounts]]
+tenant_id = 7
+host = "smtp.example.test"
+security = "starttls"
+username = "tenant-seven-user"
+password = "durch-ein-secret-ersetzen"
+from = "Firma <mail@example.test>"
+
+[[accounts]]
+tenant_id = 8
+host = "smtp.example.test"
+security = "starttls"
+username = "tenant-eight-user"
+password = "durch-ein-secret-ersetzen"
+from = "Firma <mail@example.test>"
+```
+
+Die Konten bleiben in der serverseitigen Datei und werden nicht in der
+Datenbank gespeichert. Debug-Ausgaben redigieren Benutzername und Passwort.
+Der Prozess liest die Konfiguration beim Start; nach Änderungen müssen
+Webprozess und Outbox-Worker neu gestartet werden. Passwortwiederherstellung
+verwendet weiterhin die einzelnen `ZELYRA_SMTP_*`-Variablen.
+Bei API-Anfragen stammt die Outbox-Mandanten-ID aus der verifizierten Sitzung;
+der Worker verwendet den gespeicherten Wert für die Auswahl. Fehlende,
+unbekannte oder abweichende Mandanten werden abgewiesen, ohne globales
+Ersatzkonto. Diese Stufe unterstützt ein Konto pro Mandant. Mehrere Konten je
+Mandant mit ausdrücklicher Auswahl und Rollenfreigaben sind noch offen.
+
+Die Prozessumgebung hat Vorrang vor `.env`; relative Konfigurations- und
+Zertifikatspfade werden relativ zum Projektverzeichnis aufgelöst. Im
+Compose-Projekt wird `./secrets` schreibgeschützt nach
+`/run/zelyra-secrets` eingebunden und die Dateivariable auf
+`/run/zelyra-secrets/mail-accounts.toml` abgebildet. Private CA-Dateien aus
+diesem Verzeichnis benötigen im Container einen absoluten Pfad wie
+`/run/zelyra-secrets/smtp-ca.pem`.
+
 ## SMTP-Relays
 
 Relays mit SMTP-Zugang verwenden dieselbe Transportkonfiguration. Mailjet nennt
@@ -55,11 +120,10 @@ das Passwort ist ein aktiver Transactional-API-Key. Marketingkampagnen sind
 kein Teil dieses SMTP-Versandwegs. Domain- und Relayfreigaben müssen beim
 jeweiligen Anbieter separat eingerichtet sein.
 
-Beide Profile verwenden die oben gezeigten Variablen; `.env` enthält echte
-Zugangsdaten nur lokal bzw. auf dem Server. Der Host muss zusätzlich exakt in
-`[network].allowed_hosts` stehen. Zelyra konfiguriert derzeit ein SMTP-Konto pro
-Projekt-/Serverkonfiguration; mandantenspezifische Konten und Relay-HTTP-APIs
-gehören noch nicht zur ausgelieferten Konfiguration.
+Beide Profile verwenden die oben gezeigten SMTP-Parameter; `.env` enthält echte
+Zugangsdaten nur lokal bzw. auf dem Server. Mandantenspezifische Konten nutzen
+stattdessen `ZELYRA_MAIL_ACCOUNTS_FILE`. Relay-HTTP-APIs, mehrere auswählbare
+Konten pro Mandant und Versandübersicht bleiben offen.
 
 Anbieterhinweise: [Mailjet SMTP-Parameter](https://documentation.mailjet.com/hc/en-us/articles/360043229473-How-can-I-configure-my-SMTP-parameters),
 [Mailchimp Transactional SMTP](https://mailchimp.com/developer/transactional/docs/smtp-integration/).

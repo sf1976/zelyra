@@ -3,6 +3,17 @@ use super::*;
 const DEFAULT_OUTBOX_LIMIT: usize = 50;
 const DEFAULT_OUTBOX_LEASE_SECONDS: u64 = 300;
 
+fn mail_tenant_id_from_outbox_event(event_type: &str, payload_json: &str) -> Option<i64> {
+    if event_type != "zelyra.mail.send" {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(payload_json)
+        .ok()?
+        .get("tenant_id")?
+        .as_i64()
+        .filter(|tenant_id| *tenant_id > 0)
+}
+
 pub(super) fn outbox_command(mut args: impl Iterator<Item = String>) -> ExitCode {
     let Some(action) = args.next() else {
         outbox_usage();
@@ -265,18 +276,33 @@ pub(super) fn run_outbox_worker(
         let grants = grants.clone();
         let policy = policy.clone();
         if let Err(error) = handlers.register(event_type.clone(), move |event, _context| {
-            let result = execute_function_with_capabilities_and_policies(
-                &program,
-                &function_name,
-                vec![
-                    RuntimeValue::String(event.id.clone()),
-                    RuntimeValue::String(event.event_type.clone()),
-                    RuntimeValue::String(event.payload_json.clone()),
-                ],
-                Some(&database_url),
-                grants.as_ref(),
-                policy.as_ref(),
-            );
+            let args = vec![
+                RuntimeValue::String(event.id.clone()),
+                RuntimeValue::String(event.event_type.clone()),
+                RuntimeValue::String(event.payload_json.clone()),
+            ];
+            let mail_tenant_id =
+                mail_tenant_id_from_outbox_event(&event.event_type, &event.payload_json);
+            let result = if let Some(tenant_id) = mail_tenant_id {
+                execute_outbox_function_with_capabilities_and_policies(
+                    &program,
+                    &function_name,
+                    args,
+                    Some(&database_url),
+                    grants.as_ref(),
+                    policy.as_ref(),
+                    tenant_id,
+                )
+            } else {
+                execute_function_with_capabilities_and_policies(
+                    &program,
+                    &function_name,
+                    args,
+                    Some(&database_url),
+                    grants.as_ref(),
+                    policy.as_ref(),
+                )
+            };
             if matches!(result, Ok(RuntimeValue::Bool(true))) {
                 Ok(())
             } else {
@@ -374,4 +400,29 @@ fn outbox_usage() {
     eprintln!(
         "Usage:\n  zelyra outbox setup [file.zyl]\n  zelyra outbox list [file.zyl] [--limit <1..200>] [--format text|json]\n  zelyra outbox requeue <event-id> [file.zyl]\n  zelyra outbox run [file.zyl] --handler <event.type=function_name> [--handler ...] [--once] [--lease-seconds <5..3600>]"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outbox_mail_tenant_binding_is_limited_to_valid_mail_events() {
+        assert_eq!(
+            mail_tenant_id_from_outbox_event("zelyra.mail.send", r#"{"tenant_id":17}"#),
+            Some(17)
+        );
+        assert_eq!(
+            mail_tenant_id_from_outbox_event("invoice.created", r#"{"tenant_id":17}"#),
+            None
+        );
+        assert_eq!(
+            mail_tenant_id_from_outbox_event("zelyra.mail.send", r#"{"tenant_id":-1}"#),
+            None
+        );
+        assert_eq!(
+            mail_tenant_id_from_outbox_event("zelyra.mail.send", "not-json"),
+            None
+        );
+    }
 }
