@@ -19,7 +19,10 @@ use std::{
 mod backup;
 pub use backup::BackupSummary;
 mod s3;
-pub use s3::{S3BucketVersioningStatus, S3StorageBackend, S3StorageConfig};
+pub use s3::{
+    S3BucketVersioningStatus, S3DefaultRetention, S3ObjectLockStatus, S3RetentionMode,
+    S3RetentionPeriod, S3StorageBackend, S3StorageConfig,
+};
 
 const MAX_UPLOAD_BYTES: u64 = 100 * 1024 * 1024;
 

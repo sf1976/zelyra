@@ -30,7 +30,7 @@ use zeroize::Zeroize;
 
 const S3_PART_SIZE: usize = 8 * 1024 * 1024;
 const S3_MANIFEST_MAX_BYTES: u64 = 512;
-const S3_VERSIONING_RESPONSE_MAX_BYTES: usize = 16 * 1024;
+const S3_BUCKET_CONFIG_RESPONSE_MAX_BYTES: usize = 16 * 1024;
 
 /// Read-only status returned by S3's GetBucketVersioning operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +39,44 @@ pub enum S3BucketVersioningStatus {
     Unversioned,
     Enabled,
     Suspended,
+}
+
+/// Read-only status returned by S3's GetObjectLockConfiguration operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum S3ObjectLockStatus {
+    /// The provider confirmed that this bucket has no Object Lock configuration.
+    NotEnabled,
+    /// The provider returned the active bucket configuration.
+    Enabled {
+        /// Default retention applied to new objects, if configured.
+        default_retention: Option<S3DefaultRetention>,
+    },
+    /// The endpoint explicitly reports that this operation is unsupported.
+    Unsupported,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct S3DefaultRetention {
+    /// Retention mode enforced for matching object versions.
+    pub mode: S3RetentionMode,
+    /// Configured retention period.
+    pub period: S3RetentionPeriod,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum S3RetentionMode {
+    /// Retention can be bypassed only with the provider's explicit bypass permission.
+    Governance,
+    /// Retention cannot be bypassed during its protected period.
+    Compliance,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum S3RetentionPeriod {
+    /// Retain for a number of days.
+    Days(u32),
+    /// Retain for a number of years.
+    Years(u32),
 }
 
 /// Server-side S3 credentials and endpoint configuration. HTTP is allowed only
@@ -317,7 +355,26 @@ impl S3StorageBackend {
     /// Reads the bucket's versioning state. This makes one signed, read-only
     /// S3 management request and never changes bucket configuration.
     pub fn bucket_versioning_status(&self) -> Result<S3BucketVersioningStatus, FileStorageError> {
-        let options = SignedUrlOptions::default().with_query([("versioning", "")]);
+        let (status, body) = self.get_bucket_configuration("versioning")?;
+        if status != 200 {
+            return Err(FileStorageError(
+                "S3 bucket versioning status is unavailable".into(),
+            ));
+        }
+        parse_s3_bucket_versioning_status(&body)
+    }
+
+    /// Reads the bucket's Object Lock configuration without changing it.
+    pub fn bucket_object_lock_status(&self) -> Result<S3ObjectLockStatus, FileStorageError> {
+        let (status, body) = self.get_bucket_configuration("object-lock")?;
+        parse_s3_object_lock_response(status, &body)
+    }
+
+    fn get_bucket_configuration(
+        &self,
+        subresource: &str,
+    ) -> Result<(u16, Vec<u8>), FileStorageError> {
+        let options = SignedUrlOptions::default().with_query([(subresource, "")]);
         let signed_url = self
             .runtime
             .block_on(self.signer.signed_url_opts(
@@ -334,10 +391,14 @@ impl S3StorageBackend {
                 .host_str()
                 .is_some_and(|host| host.eq_ignore_ascii_case(&self.endpoint_host))
             || signed_port != Some(self.endpoint_port)
-            || !signed_url.query_pairs().any(|(key, _)| key == "versioning")
+            || signed_url
+                .query_pairs()
+                .filter(|(key, _)| key == subresource)
+                .count()
+                != 1
         {
             return Err(FileStorageError(
-                "S3 bucket versioning status is unavailable".into(),
+                "S3 bucket configuration is unavailable".into(),
             ));
         }
         self.runtime.block_on(async {
@@ -346,34 +407,34 @@ impl S3StorageBackend {
                 .get(signed_url)
                 .send()
                 .await
-                .map_err(|_| {
-                    FileStorageError("S3 bucket versioning status is unavailable".into())
-                })?;
-            if !response.status().is_success()
-                || response
-                    .content_length()
-                    .is_some_and(|size| size > S3_VERSIONING_RESPONSE_MAX_BYTES as u64)
+                .map_err(|_| FileStorageError("S3 bucket configuration is unavailable".into()))?;
+            if response
+                .content_length()
+                .is_some_and(|size| size > S3_BUCKET_CONFIG_RESPONSE_MAX_BYTES as u64)
             {
                 return Err(FileStorageError(
-                    "S3 bucket versioning status is unavailable".into(),
+                    "S3 bucket configuration response is too large".into(),
                 ));
             }
+            let status = response.status().as_u16();
             let mut body = Vec::new();
             let mut stream = response.bytes_stream();
-            while let Some(chunk) = stream.try_next().await.map_err(|_| {
-                FileStorageError("S3 bucket versioning status is unavailable".into())
-            })? {
+            while let Some(chunk) = stream
+                .try_next()
+                .await
+                .map_err(|_| FileStorageError("S3 bucket configuration is unavailable".into()))?
+            {
                 let new_len = body
                     .len()
                     .checked_add(chunk.len())
-                    .filter(|length| *length <= S3_VERSIONING_RESPONSE_MAX_BYTES)
+                    .filter(|length| *length <= S3_BUCKET_CONFIG_RESPONSE_MAX_BYTES)
                     .ok_or_else(|| {
-                        FileStorageError("S3 bucket versioning response is too large".into())
+                        FileStorageError("S3 bucket configuration response is too large".into())
                     })?;
                 body.reserve(new_len - body.len());
                 body.extend_from_slice(&chunk);
             }
-            parse_s3_bucket_versioning_status(&body)
+            Ok((status, body))
         })
     }
 
@@ -398,6 +459,24 @@ impl S3StorageBackend {
         };
         ObjectPath::parse(&key)
             .map_err(|_| FileStorageError("S3 object reference is invalid".into()))
+    }
+}
+
+fn parse_s3_object_lock_response(
+    status: u16,
+    body: &[u8],
+) -> Result<S3ObjectLockStatus, FileStorageError> {
+    match status {
+        200 => parse_s3_object_lock_status(body),
+        404 if parse_s3_error_code(body).as_deref()
+            == Some("ObjectLockConfigurationNotFoundError") =>
+        {
+            Ok(S3ObjectLockStatus::NotEnabled)
+        }
+        501 => Ok(S3ObjectLockStatus::Unsupported),
+        _ => Err(FileStorageError(
+            "S3 bucket Object Lock status is unavailable".into(),
+        )),
     }
 }
 
@@ -597,6 +676,306 @@ fn parse_s3_bucket_versioning_status(
         _ => Err(FileStorageError(
             "S3 bucket versioning response is invalid".into(),
         )),
+    }
+}
+
+fn parse_s3_error_code(body: &[u8]) -> Option<String> {
+    let mut reader = XmlReader::from_reader(io::Cursor::new(body));
+    reader.config_mut().trim_text(true);
+    let mut buffer = Vec::new();
+    let mut stack = Vec::<Vec<u8>>::new();
+    let mut root_seen = false;
+    let mut code = None::<String>;
+    loop {
+        match reader.read_event_into(&mut buffer).ok()? {
+            Event::Start(event) => {
+                let name = event.local_name().as_ref().to_vec();
+                if stack.is_empty() {
+                    if root_seen || name != b"Error" {
+                        return None;
+                    }
+                    root_seen = true;
+                } else if stack.len() == 1
+                    && stack[0].as_slice() == b"Error"
+                    && name.as_slice() == b"Code"
+                {
+                    if code.is_some() {
+                        return None;
+                    }
+                    code = Some(String::new());
+                }
+                stack.push(name);
+            }
+            Event::Empty(event) => {
+                let name = event.local_name().as_ref().to_vec();
+                if stack.is_empty() {
+                    if root_seen || name != b"Error" {
+                        return None;
+                    }
+                    root_seen = true;
+                } else if stack.len() == 1
+                    && stack[0].as_slice() == b"Error"
+                    && name.as_slice() == b"Code"
+                    && code.replace(String::new()).is_some()
+                {
+                    return None;
+                }
+            }
+            Event::Text(event) => {
+                let text = event.decode().ok()?;
+                if stack.len() == 2
+                    && stack[0].as_slice() == b"Error"
+                    && stack[1].as_slice() == b"Code"
+                {
+                    code.as_mut()?.push_str(text.as_ref());
+                } else if (stack.is_empty()
+                    || (stack.len() == 1 && stack[0].as_slice() == b"Error"))
+                    && !text.trim().is_empty()
+                {
+                    return None;
+                }
+            }
+            Event::End(_) => {
+                stack.pop()?;
+            }
+            Event::DocType(_) | Event::CData(_) | Event::GeneralRef(_) => return None,
+            Event::Eof => break,
+            _ => {}
+        }
+        buffer.clear();
+    }
+    if !root_seen || !stack.is_empty() {
+        return None;
+    }
+    code.map(|code| code.trim().to_owned())
+}
+
+fn parse_s3_object_lock_status(body: &[u8]) -> Result<S3ObjectLockStatus, FileStorageError> {
+    let invalid = || FileStorageError("S3 bucket Object Lock response is invalid".into());
+    let mut reader = XmlReader::from_reader(io::Cursor::new(body));
+    reader.config_mut().trim_text(true);
+    let mut buffer = Vec::new();
+    let mut stack = Vec::<Vec<u8>>::new();
+    let mut root_seen = false;
+    let mut root_complete = false;
+    let mut fields = S3ObjectLockXmlFields::default();
+
+    loop {
+        match reader.read_event_into(&mut buffer) {
+            Ok(Event::Start(event)) => {
+                let name = event.local_name().as_ref().to_vec();
+                if stack.is_empty() {
+                    if root_seen || name != b"ObjectLockConfiguration" {
+                        return Err(invalid());
+                    }
+                    root_seen = true;
+                } else {
+                    if root_complete || !valid_object_lock_child(&stack, &name) {
+                        return Err(invalid());
+                    }
+                    fields.add_child(&stack, &name)?;
+                }
+                stack.push(name);
+            }
+            Ok(Event::Empty(event)) => {
+                let name = event.local_name().as_ref().to_vec();
+                if stack.is_empty() {
+                    if root_seen || name != b"ObjectLockConfiguration" {
+                        return Err(invalid());
+                    }
+                    root_seen = true;
+                    root_complete = true;
+                } else {
+                    if root_complete || !valid_object_lock_child(&stack, &name) {
+                        return Err(invalid());
+                    }
+                    fields.add_child(&stack, &name)?;
+                }
+            }
+            Ok(Event::Text(event)) => {
+                let text = event.decode().map_err(|_| invalid())?;
+                fields.append_text(&stack, &text)?;
+            }
+            Ok(Event::End(_)) => {
+                stack.pop().ok_or_else(invalid)?;
+                if stack.is_empty() {
+                    root_complete = true;
+                }
+            }
+            Ok(Event::DocType(_) | Event::CData(_) | Event::GeneralRef(_)) => {
+                return Err(invalid());
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(_) => return Err(invalid()),
+        }
+        buffer.clear();
+    }
+
+    if !root_seen
+        || !root_complete
+        || !stack.is_empty()
+        || fields.enabled.as_deref() != Some("Enabled")
+    {
+        return Err(invalid());
+    }
+    let default_retention = if fields.default_retention_seen {
+        let mode = match fields.mode.as_deref() {
+            Some("GOVERNANCE") => S3RetentionMode::Governance,
+            Some("COMPLIANCE") => S3RetentionMode::Compliance,
+            _ => return Err(invalid()),
+        };
+        let period = match (fields.days.as_deref(), fields.years.as_deref()) {
+            (Some(value), None) => S3RetentionPeriod::Days(
+                value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or_else(invalid)?,
+            ),
+            (None, Some(value)) => S3RetentionPeriod::Years(
+                value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or_else(invalid)?,
+            ),
+            _ => return Err(invalid()),
+        };
+        Some(S3DefaultRetention { mode, period })
+    } else {
+        if fields.mode.is_some() || fields.days.is_some() || fields.years.is_some() {
+            return Err(invalid());
+        }
+        None
+    };
+    Ok(S3ObjectLockStatus::Enabled { default_retention })
+}
+
+#[derive(Clone, Copy)]
+enum ObjectLockTextField {
+    Enabled,
+    Mode,
+    Days,
+    Years,
+}
+
+#[derive(Default)]
+struct S3ObjectLockXmlFields {
+    enabled: Option<String>,
+    rule_seen: bool,
+    default_retention_seen: bool,
+    mode: Option<String>,
+    days: Option<String>,
+    years: Option<String>,
+}
+
+impl S3ObjectLockXmlFields {
+    fn add_child(&mut self, stack: &[Vec<u8>], name: &[u8]) -> Result<(), FileStorageError> {
+        let invalid = || FileStorageError("S3 bucket Object Lock response is invalid".into());
+        let field = match stack {
+            [root] if root.as_slice() == b"ObjectLockConfiguration" => match name {
+                b"ObjectLockEnabled" => Some(&mut self.enabled),
+                b"Rule" if !self.rule_seen => {
+                    self.rule_seen = true;
+                    None
+                }
+                b"Rule" => return Err(invalid()),
+                _ => return Err(invalid()),
+            },
+            [root, rule]
+                if root.as_slice() == b"ObjectLockConfiguration" && rule.as_slice() == b"Rule" =>
+            {
+                match name {
+                    b"DefaultRetention" if !self.default_retention_seen => {
+                        self.default_retention_seen = true;
+                        None
+                    }
+                    b"DefaultRetention" => return Err(invalid()),
+                    _ => return Err(invalid()),
+                }
+            }
+            [root, rule, retention]
+                if root.as_slice() == b"ObjectLockConfiguration"
+                    && rule.as_slice() == b"Rule"
+                    && retention.as_slice() == b"DefaultRetention" =>
+            {
+                match name {
+                    b"Mode" => Some(&mut self.mode),
+                    b"Days" => Some(&mut self.days),
+                    b"Years" => Some(&mut self.years),
+                    _ => return Err(invalid()),
+                }
+            }
+            _ => return Err(invalid()),
+        };
+        if let Some(field) = field {
+            if field.is_some() {
+                return Err(invalid());
+            }
+            *field = Some(String::new());
+        }
+        Ok(())
+    }
+
+    fn append_text(&mut self, stack: &[Vec<u8>], text: &str) -> Result<(), FileStorageError> {
+        let invalid = || FileStorageError("S3 bucket Object Lock response is invalid".into());
+        let field = match object_lock_text_field(stack) {
+            Some(ObjectLockTextField::Enabled) => self.enabled.as_mut(),
+            Some(ObjectLockTextField::Mode) => self.mode.as_mut(),
+            Some(ObjectLockTextField::Days) => self.days.as_mut(),
+            Some(ObjectLockTextField::Years) => self.years.as_mut(),
+            None if text.trim().is_empty() => return Ok(()),
+            None => return Err(invalid()),
+        }
+        .ok_or_else(invalid)?;
+        field.push_str(text);
+        Ok(())
+    }
+}
+
+fn valid_object_lock_child(stack: &[Vec<u8>], name: &[u8]) -> bool {
+    match stack {
+        [root] if root.as_slice() == b"ObjectLockConfiguration" => {
+            name == b"ObjectLockEnabled" || name == b"Rule"
+        }
+        [root, rule]
+            if root.as_slice() == b"ObjectLockConfiguration" && rule.as_slice() == b"Rule" =>
+        {
+            name == b"DefaultRetention"
+        }
+        [root, rule, retention]
+            if root.as_slice() == b"ObjectLockConfiguration"
+                && rule.as_slice() == b"Rule"
+                && retention.as_slice() == b"DefaultRetention" =>
+        {
+            name == b"Mode" || name == b"Days" || name == b"Years"
+        }
+        _ => false,
+    }
+}
+
+fn object_lock_text_field(stack: &[Vec<u8>]) -> Option<ObjectLockTextField> {
+    match stack {
+        [root, field]
+            if root.as_slice() == b"ObjectLockConfiguration"
+                && field.as_slice() == b"ObjectLockEnabled" =>
+        {
+            Some(ObjectLockTextField::Enabled)
+        }
+        [root, rule, retention, field]
+            if root.as_slice() == b"ObjectLockConfiguration"
+                && rule.as_slice() == b"Rule"
+                && retention.as_slice() == b"DefaultRetention" =>
+        {
+            match field.as_slice() {
+                b"Mode" => Some(ObjectLockTextField::Mode),
+                b"Days" => Some(ObjectLockTextField::Days),
+                b"Years" => Some(ObjectLockTextField::Years),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1151,26 +1530,109 @@ mod tests {
     }
 
     #[test]
+    fn object_lock_status_parser_requires_a_confirmed_configuration() {
+        assert_eq!(
+            parse_s3_object_lock_status(
+                br#"<ObjectLockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>"#
+            )
+            .unwrap(),
+            S3ObjectLockStatus::Enabled {
+                default_retention: None
+            }
+        );
+        assert_eq!(
+            parse_s3_object_lock_status(
+                b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>30</Days></DefaultRetention></Rule></ObjectLockConfiguration>"
+            )
+            .unwrap(),
+            S3ObjectLockStatus::Enabled {
+                default_retention: Some(S3DefaultRetention {
+                    mode: S3RetentionMode::Governance,
+                    period: S3RetentionPeriod::Days(30),
+                })
+            }
+        );
+        assert_eq!(
+            parse_s3_object_lock_status(
+                b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Years>2</Years></DefaultRetention></Rule></ObjectLockConfiguration>"
+            )
+            .unwrap(),
+            S3ObjectLockStatus::Enabled {
+                default_retention: Some(S3DefaultRetention {
+                    mode: S3RetentionMode::Compliance,
+                    period: S3RetentionPeriod::Years(2),
+                })
+            }
+        );
+        assert_eq!(
+            parse_s3_object_lock_response(
+                404,
+                b"<Error><Code>ObjectLockConfigurationNotFoundError</Code><Message>No configuration</Message></Error>"
+            )
+            .unwrap(),
+            S3ObjectLockStatus::NotEnabled
+        );
+        assert_eq!(
+            parse_s3_object_lock_response(501, b"unsupported").unwrap(),
+            S3ObjectLockStatus::Unsupported
+        );
+        for invalid in [
+            b"<ObjectLockConfiguration/>".as_slice(),
+            b"<ObjectLockConfiguration><ObjectLockEnabled>Disabled</ObjectLockEnabled></ObjectLockConfiguration>",
+            b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>UNKNOWN</Mode><Days>30</Days></DefaultRetention></Rule></ObjectLockConfiguration>",
+            b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>0</Days></DefaultRetention></Rule></ObjectLockConfiguration>",
+            b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>30</Days><Years>1</Years></DefaultRetention></Rule></ObjectLockConfiguration>",
+        ] {
+            assert!(parse_s3_object_lock_status(invalid).is_err());
+        }
+        assert!(
+            parse_s3_object_lock_response(404, b"<Error><Code>NoSuchBucket</Code></Error>")
+                .is_err()
+        );
+        assert!(parse_s3_error_code(
+            b"<Error><Code>ObjectLockConfigurationNotFoundError</Code></Error>trailing"
+        )
+        .is_none());
+        assert!(parse_s3_object_lock_response(403, b"<Error/>").is_err());
+    }
+
+    #[test]
     fn bucket_versioning_status_uses_a_signed_read_only_request() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind local S3 test endpoint");
         let endpoint_port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
-            let (mut connection, _) = listener.accept().expect("accept versioning request");
-            let mut request = Vec::new();
-            let mut chunk = [0_u8; 1024];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                let count = connection.read(&mut chunk).expect("read HTTP request");
-                assert_ne!(count, 0, "request ended before HTTP headers");
-                request.extend_from_slice(&chunk[..count]);
-                assert!(request.len() < 16 * 1024, "request headers exceeded limit");
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut connection, _) = listener.accept().expect("accept S3 request");
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let count = connection.read(&mut chunk).expect("read HTTP request");
+                    assert_ne!(count, 0, "request ended before HTTP headers");
+                    request.extend_from_slice(&chunk[..count]);
+                    assert!(request.len() < 16 * 1024, "request headers exceeded limit");
+                }
+                let request = String::from_utf8(request).expect("HTTP request is ASCII/UTF-8");
+                let body: &[u8] = if request
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line.contains("object-lock="))
+                {
+                    b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>7</Days></DefaultRetention></Rule></ObjectLockConfiguration>"
+                } else {
+                    b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                connection
+                    .write_all(response.as_bytes())
+                    .and_then(|()| connection.write_all(body))
+                    .expect("send S3 management response");
+                requests.push(request);
             }
-            let request = String::from_utf8(request).expect("HTTP request is ASCII/UTF-8");
-            connection
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: 75\r\nConnection: close\r\n\r\n<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
-                )
-                .expect("send S3 versioning response");
-            request
+            requests
         });
         let endpoint = format!("http://127.0.0.1:{endpoint_port}");
         let backend = S3StorageBackend::new(
@@ -1190,11 +1652,22 @@ mod tests {
             backend.bucket_versioning_status().unwrap(),
             S3BucketVersioningStatus::Enabled
         );
-        let request = server.join().expect("local S3 server completed");
-        let request_line = request.lines().next().expect("HTTP request line");
-        assert!(request_line.starts_with("GET /test-bucket/?"));
-        assert!(request_line.contains("versioning="));
-        assert!(request_line.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+        assert_eq!(
+            backend.bucket_object_lock_status().unwrap(),
+            S3ObjectLockStatus::Enabled {
+                default_retention: Some(S3DefaultRetention {
+                    mode: S3RetentionMode::Governance,
+                    period: S3RetentionPeriod::Days(7),
+                })
+            }
+        );
+        let requests = server.join().expect("local S3 server completed");
+        for (request, subresource) in requests.iter().zip(["versioning=", "object-lock="]) {
+            let request_line = request.lines().next().expect("HTTP request line");
+            assert!(request_line.starts_with("GET /test-bucket/?"));
+            assert!(request_line.contains(subresource));
+            assert!(request_line.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+        }
     }
 
     #[test]
