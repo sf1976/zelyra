@@ -1794,6 +1794,30 @@ fn main() {}
     let program = parse(&lex(valid).unwrap()).unwrap();
     check(&program).unwrap();
 
+    let result = execute_function(
+        &program,
+        "free_windows",
+        vec![
+            Value::Timestamp(0),
+            Value::Timestamp(100),
+            Value::Array(vec![Value::Tuple(vec![
+                Value::Timestamp(25),
+                Value::Timestamp(50),
+            ])]),
+            Value::Duration(5),
+            Value::Duration(5),
+        ],
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        Value::Result(Ok(Box::new(Value::Array(vec![
+            Value::Tuple(vec![Value::Timestamp(0), Value::Timestamp(20)]),
+            Value::Tuple(vec![Value::Timestamp(55), Value::Timestamp(100)]),
+        ]))))
+    );
+
     let invalid = valid.replace(
         "busy: List<Tuple<Timestamp, Timestamp>>",
         "busy: List<String>",
