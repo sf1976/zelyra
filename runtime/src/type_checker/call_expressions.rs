@@ -2378,6 +2378,32 @@ impl Checker<'_> {
                 ])))),
                 Box::new(Type::String),
             )
+        } else if name == "calendar_capacity_available_result" {
+            if !type_args.is_empty() || args.len() != 5 {
+                self.error(
+                    span,
+                    "calendar_capacity_available_result expects Timestamp, Timestamp, (Timestamp, Timestamp)[], capacity Int, requested units Int, and no type arguments",
+                );
+                return Type::Unknown;
+            }
+            let window_start = self.check_expr(&args[0], scopes);
+            let window_end = self.check_expr(&args[1], scopes);
+            let busy_intervals = self.check_expr(&args[2], scopes);
+            let capacity = self.check_expr(&args[3], scopes);
+            let requested_units = self.check_expr(&args[4], scopes);
+            self.expect_type(&Type::Timestamp, &window_start, args[0].span);
+            self.expect_type(&Type::Timestamp, &window_end, args[1].span);
+            self.expect_type(
+                &Type::Array(Box::new(Type::Tuple(vec![
+                    Type::Timestamp,
+                    Type::Timestamp,
+                ]))),
+                &busy_intervals,
+                args[2].span,
+            );
+            self.expect_type(&Type::Int, &capacity, args[3].span);
+            self.expect_type(&Type::Int, &requested_units, args[4].span);
+            Type::Result(Box::new(Type::Bool), Box::new(Type::String))
         } else if name == "calendar_weekly_windows_result" {
             if !type_args.is_empty() || args.len() != 6 {
                 self.error(

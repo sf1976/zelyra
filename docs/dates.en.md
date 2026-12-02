@@ -90,6 +90,14 @@ PostgreSQL transactions are accepted only at `READ COMMITTED`, because higher
 isolation levels can retain a stale snapshot for the following conflict check.
 Capacity rules, idempotency, and a complete booking flow remain separate work.
 
+`calendar_capacity_available_result(start, end, occupied_intervals, capacity,
+requested_units) -> Result<Bool, String>` checks a half-open request against a
+positive resource capacity. Each supplied occupied event interval consumes
+one unit; adjacent intervals do not consume capacity at the same instant. The
+pure builtin accepts at most 100,000 valid UTC intervals, does not query the
+database, and does not enforce permissions. Load capacity and events first
+from an authorized tenant and resource context.
+
 ## Timestamp and Duration
 
 `Timestamp` is a UTC instant expressed in integer Unix milliseconds.

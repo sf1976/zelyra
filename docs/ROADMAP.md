@@ -208,9 +208,12 @@ and then reads event intervals with `FOR UPDATE`; it fails closed outside an
 active transaction and requires event/resource read scopes plus event write
 scope. Callers still need to check conflicts and insert within that same
 transaction. PostgreSQL transactions must use `READ COMMITTED`; higher
-isolation levels are rejected to prevent a stale snapshot. Persistent
-schedules, capacity, complete atomic booking with idempotency, views, public
-tokens, iCalendar generation, and provider adapters remain open.
+isolation levels are rejected to prevent a stale snapshot. A pure
+`calendar_capacity_available_result` checks caller-supplied intervals against
+capacity, with each event counting as one unit; persistent and weighted
+capacity data still need implementation. Persistent schedules, complete atomic
+booking with idempotency, views, public tokens, iCalendar generation, and
+provider adapters remain open.
 
 ### Additional Binding 2.0.0 Gate: Project Initialization & Database Configuration
 

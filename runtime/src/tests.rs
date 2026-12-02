@@ -1827,6 +1827,85 @@ fn main() {}
 }
 
 #[test]
+fn calendar_capacity_check_counts_half_open_occupancy_and_validates_units() {
+    let signature = r#"
+fn capacity_available(
+    start: Timestamp,
+    end: Timestamp,
+    busy: List<Tuple<Timestamp, Timestamp>>,
+    capacity: Int,
+    requested: Int
+) -> Result<Bool, String> {
+    return calendar_capacity_available_result(start, end, busy, capacity, requested)
+}
+fn main() {}
+"#;
+    let program = parse(&lex(signature).unwrap()).unwrap();
+    check(&program).expect("capacity checks have a typed interval and unit contract");
+    let typed_result = execute_function(
+        &program,
+        "capacity_available",
+        vec![
+            Value::Timestamp(10),
+            Value::Timestamp(25),
+            Value::Array(vec![Value::Tuple(vec![
+                Value::Timestamp(0),
+                Value::Timestamp(20),
+            ])]),
+            Value::Int(2),
+            Value::Int(1),
+        ],
+        None,
+    )
+    .unwrap();
+    assert_eq!(typed_result, Value::Result(Ok(Box::new(Value::Bool(true)))));
+
+    let calculate = |start, end, busy, capacity, requested| {
+        pure_builtins::execute_pure_builtin(
+            "calendar_capacity_available_result",
+            vec![
+                Value::Timestamp(start),
+                Value::Timestamp(end),
+                Value::Array(busy),
+                Value::Int(capacity),
+                Value::Int(requested),
+            ],
+            Span::default(),
+        )
+        .unwrap()
+    };
+    let adjacent = vec![
+        Value::Tuple(vec![Value::Timestamp(0), Value::Timestamp(20)]),
+        Value::Tuple(vec![Value::Timestamp(20), Value::Timestamp(30)]),
+    ];
+    assert_eq!(
+        calculate(10, 25, adjacent.clone(), 2, 1),
+        Value::Result(Ok(Box::new(Value::Bool(true))))
+    );
+    assert_eq!(
+        calculate(10, 25, adjacent, 1, 1),
+        Value::Result(Ok(Box::new(Value::Bool(false))))
+    );
+    assert_eq!(
+        calculate(
+            10,
+            20,
+            vec![Value::Tuple(vec![
+                Value::Timestamp(0),
+                Value::Timestamp(10)
+            ])],
+            1,
+            1,
+        ),
+        Value::Result(Ok(Box::new(Value::Bool(true))))
+    );
+    assert!(matches!(
+        calculate(10, 20, Vec::new(), 0, 1),
+        Value::Result(Err(_))
+    ));
+}
+
+#[test]
 fn calendar_declaration_checks_tenant_resource_time_and_state_bindings() {
     let source = r#"
 type TenantId = Id

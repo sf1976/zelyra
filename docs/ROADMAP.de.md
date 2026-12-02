@@ -229,9 +229,11 @@ abgewiesen. Erforderlich sind Lesezugriffe auf Termin- und Ressourcentabelle
 sowie Schreibzugriff auf die Termintabelle. Der Aufrufer muss Konflikte prüfen
 und den Termin in derselben Transaktion einfügen. PostgreSQL erfordert
 `READ COMMITTED`; höhere Isolationsstufen werden wegen möglicher alter
-Transaktionssnapshots abgewiesen. Persistente Wochenpläne/Ausnahmen, Kapazität,
-vollständige atomare Buchung mit Idempotenz, Ansichten, öffentliche Tokens,
-iCalendar-Erzeugung und Provideradapter bleiben offen.
+Transaktionssnapshots abgewiesen. `calendar_capacity_available_result` prüft
+übergebene Intervalle gegen eine Kapazität, wobei jedes Ereignis eine Einheit
+zählt; persistierte und gewichtete Kapazitätsdaten fehlen noch. Persistente
+Wochenpläne/Ausnahmen, vollständige atomare Buchung mit Idempotenz, Ansichten,
+öffentliche Tokens, iCalendar-Erzeugung und Provideradapter bleiben offen.
 
 ### Zusätzliche verbindliche 2.0.0-Gate: Projektinitialisierung & Datenbankkonfiguration
 

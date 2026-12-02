@@ -98,6 +98,15 @@ einfügen, bevor sie endet. Es serialisiert Aufrufer, die dieselbe Ressource
 Snapshot für die anschließende Konfliktprüfung behalten können. Kapazitätsregeln,
 Idempotenz und der vollständige Buchungsablauf bleiben separate Arbeiten.
 
+`calendar_capacity_available_result(start, ende, belegte_intervalle,
+kapazitaet, angeforderte_einheiten) -> Result<Bool, String>` prüft eine
+halboffene Anfrage gegen eine positive Ressourcenkapazität. Jedes übergebene
+belegte Terminintervall zählt als eine Einheit; aneinandergrenzende Intervalle
+belegen nicht gleichzeitig Kapazität. Das pure Builtin akzeptiert höchstens
+100.000 validierte UTC-Intervalle, fragt keine Datenbank ab und erzwingt keine
+Rechte. Kapazität und Termine müssen zuvor aus dem autorisierten Mandanten- und
+Ressourcenkontext geladen worden sein.
+
 ## Timestamp und Duration
 
 `Timestamp` ist ein UTC-Instant in ganzzahligen Unix-Millisekunden.

@@ -121,6 +121,7 @@ pub fn is_pure_builtin(name: &str) -> bool {
             | "date_diff_days"
             | "resolve_local_datetime_result"
             | "calendar_free_windows_result"
+            | "calendar_capacity_available_result"
             | "calendar_weekly_windows_result"
             | "date_add_days_result"
             | "date_add_months_result"
@@ -189,6 +190,38 @@ pub fn execute_pure_builtin(
                     .map_err(|message| Box::new(Value::String(message))),
             ))
         }
+        "calendar_capacity_available_result" if arguments.len() == 5 => {
+            let result = match arguments.as_slice() {
+                [
+                    Value::Timestamp(window_start),
+                    Value::Timestamp(window_end),
+                    Value::Array(busy),
+                    Value::Int(capacity),
+                    Value::Int(requested_units),
+                ] => calendar_capacity_available(
+                    *window_start,
+                    *window_end,
+                    busy,
+                    *capacity,
+                    *requested_units,
+                )
+                .map(Value::Bool),
+                [start, end, busy, capacity, requested] => Err(format!(
+                    "calendar_capacity_available_result expects Timestamp, Timestamp, (Timestamp, Timestamp)[], Int capacity, and Int requested units; found {}, {}, {}, {}, {}",
+                    start.ty(),
+                    end.ty(),
+                    busy.ty(),
+                    capacity.ty(),
+                    requested.ty()
+                )),
+                _ => unreachable!("the arity guard ensures five arguments"),
+            };
+            Ok(Value::Result(
+                result
+                    .map(Box::new)
+                    .map_err(|message| Box::new(Value::String(message))),
+            ))
+        }
         "calendar_weekly_windows_result" if arguments.len() == 6 => {
             let result = match arguments.as_slice() {
                 [
@@ -240,6 +273,10 @@ pub fn execute_pure_builtin(
         "calendar_free_windows_result" => Err(builtin_error(
             span,
             "calendar_free_windows_result expects five arguments and no type arguments",
+        )),
+        "calendar_capacity_available_result" => Err(builtin_error(
+            span,
+            "calendar_capacity_available_result expects five arguments and no type arguments",
         )),
         "resolve_local_datetime_result" if arguments.len() == 4 => {
             let result = match arguments.as_slice() {
@@ -1990,6 +2027,90 @@ fn calendar_free_windows(
         free.push((cursor, window_end));
     }
     Ok(free)
+}
+
+/// Checks whether caller-supplied occupied events leave enough resource
+/// capacity for the proposed half-open UTC interval. Each occupied event
+/// consumes one unit; callers provide only already-authorized intervals.
+fn calendar_capacity_available(
+    window_start: i64,
+    window_end: i64,
+    busy_intervals: &[Value],
+    capacity: i64,
+    requested_units: i64,
+) -> Result<bool, String> {
+    let Some((minimum_timestamp, maximum_timestamp)) = timestamp_bounds_millis() else {
+        return Err("supported UTC timestamp bounds are unavailable".into());
+    };
+    let valid_timestamp =
+        |timestamp: i64| (minimum_timestamp..=maximum_timestamp).contains(&timestamp);
+    if !valid_timestamp(window_start) || !valid_timestamp(window_end) || window_start >= window_end
+    {
+        return Err("calendar search window must be a non-empty, valid UTC interval".into());
+    }
+    if capacity <= 0 || requested_units <= 0 || requested_units > capacity {
+        return Err("calendar capacity and requested units must be positive, and units cannot exceed capacity".into());
+    }
+    if busy_intervals.len() > crate::calendar::MAX_CALENDAR_BUSY_INTERVALS {
+        return Err(format!(
+            "calendar query exceeds the limit of {} occupied intervals",
+            crate::calendar::MAX_CALENDAR_BUSY_INTERVALS
+        ));
+    }
+
+    let mut changes = Vec::with_capacity(busy_intervals.len().saturating_mul(2) + 2);
+    changes.push((window_start, requested_units));
+    changes.push((window_end, -requested_units));
+    for (index, interval) in busy_intervals.iter().enumerate() {
+        let Value::Tuple(bounds) = interval else {
+            return Err(format!(
+                "calendar occupied interval {} must be a (Timestamp, Timestamp) pair",
+                index + 1
+            ));
+        };
+        let [Value::Timestamp(start), Value::Timestamp(end)] = bounds.as_slice() else {
+            return Err(format!(
+                "calendar occupied interval {} must be a (Timestamp, Timestamp) pair",
+                index + 1
+            ));
+        };
+        if !valid_timestamp(*start) || !valid_timestamp(*end) || start >= end {
+            return Err(format!(
+                "calendar occupied interval {} must be a non-empty, valid UTC interval",
+                index + 1
+            ));
+        }
+        let clipped_start = (*start).max(window_start);
+        let clipped_end = (*end).min(window_end);
+        if clipped_start < clipped_end {
+            changes.push((clipped_start, 1));
+            changes.push((clipped_end, -1));
+        }
+    }
+
+    changes.sort_unstable_by_key(|(timestamp, _)| *timestamp);
+    let mut active_units = 0i64;
+    let mut index = 0;
+    while index < changes.len() {
+        let timestamp = changes[index].0;
+        let mut delta = 0i64;
+        while index < changes.len() && changes[index].0 == timestamp {
+            delta = delta
+                .checked_add(changes[index].1)
+                .ok_or_else(|| "calendar capacity counter overflow".to_owned())?;
+            index += 1;
+        }
+        active_units = active_units
+            .checked_add(delta)
+            .ok_or_else(|| "calendar capacity counter overflow".to_owned())?;
+        if active_units < 0 {
+            return Err("calendar capacity intervals are inconsistent".into());
+        }
+        if active_units > capacity {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Expands tenant-provided weekly local-time rules and date overrides into
