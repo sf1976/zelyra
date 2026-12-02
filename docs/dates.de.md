@@ -35,6 +35,22 @@ prüfen diese Werte. Schaltsekunden, Zeitzonen, Sommerzeit und lokale
 Uhrzeitumrechnung sind nicht implementiert. Kalender-Tagesrechnung ist von
 UTC-Dauerrechnung getrennt.
 
+## Lokale Uhrzeiten im 1.9.7-Arbeitsstand
+
+Der unveröffentlichte Kalenderbaustein ergänzt
+`resolve_local_datetime_result(date, time, zone, policy) -> Result<Timestamp,
+String>`. `zone` ist ein unterstützter IANA-Zeitzonenname, zum Beispiel
+`"Europe/Berlin"`; die Runtime-Zeitzone des Servers wird nie verwendet.
+`"reject"` lehnt doppelte und nicht existierende Ortszeiten ab. Bei einer
+doppelten Uhrzeit wählt `"earlier"` bzw. `"later"` den früheren bzw. späteren
+UTC-Instant. `"next_valid"` rückt eine Uhrzeit in einer Sommerzeitlücke
+minutenweise bis zur ersten gültigen lokalen Minute vor; trifft der Weg auf
+eine doppelte Uhrzeit, liefert die Funktion einen Fehler. Ungültige IANA-Namen,
+Strategien und Zeitwerte liefern ebenfalls `Err`. Das Ergebnis ist ein UTC-
+Timestamp in Millisekunden. Der eingebaute Resolver ist ein Sprachbaustein,
+noch kein vollständiges Kalender-, Wiederholungs- oder Buchungssystem und ist
+vor Veröffentlichung der 1.9.7 noch keine stabile Release-Zusage.
+
 ## Timestamp und Duration
 
 `Timestamp` ist ein UTC-Instant in ganzzahligen Unix-Millisekunden.

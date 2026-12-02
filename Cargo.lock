@@ -3376,6 +3376,8 @@ dependencies = [
 name = "zelyra-runtime"
 version = "1.9.6"
 dependencies = [
+ "chrono",
+ "chrono-tz",
  "mime",
  "num-bigint",
  "pulldown-cmark",

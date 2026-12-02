@@ -33,6 +33,21 @@ and `23:59:59`. The `date`/`time` constructors and JSON decoding validate them.
 Leap seconds, time zones, DST, and local wall-clock conversions are not
 implemented. Calendar-day arithmetic is separate from UTC duration arithmetic.
 
+## Local wall times in the 1.9.7 working branch
+
+The unreleased calendar foundation adds
+`resolve_local_datetime_result(date, time, zone, policy) -> Result<Timestamp,
+String>`. `zone` is a supported IANA time-zone name such as `"Europe/Berlin"`;
+the server runtime timezone is never consulted. `"reject"` rejects repeated
+and nonexistent wall times. For a repeated time, `"earlier"` or `"later"`
+selects the earlier or later UTC instant. `"next_valid"` advances a wall time
+inside a DST gap minute by minute to the first valid local minute; if that
+advance encounters a repeated time, it returns an error. Invalid IANA names,
+policies, and time values also return `Err`. The result is a UTC Timestamp in
+milliseconds. This resolver is a language building block, not a complete
+calendar, recurrence, or booking system, and it is not a stable release promise
+before Zelyra 1.9.7 is published.
+
 ## Timestamp and Duration
 
 `Timestamp` is a UTC instant expressed in integer Unix milliseconds.

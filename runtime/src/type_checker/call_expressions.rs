@@ -2230,6 +2230,23 @@ impl Checker<'_> {
             self.expect_type(&Type::Int, &value, args[0].span);
             self.expect_type(&Type::Int, &scale, args[1].span);
             Type::Result(Box::new(Type::String), Box::new(Type::String))
+        } else if name == "resolve_local_datetime_result" {
+            if !type_args.is_empty() || args.len() != 4 {
+                self.error(
+                    span,
+                    "resolve_local_datetime_result expects Date, Time, time-zone String, policy String, and no type arguments",
+                );
+                return Type::Unknown;
+            }
+            let date = self.check_expr(&args[0], scopes);
+            let time = self.check_expr(&args[1], scopes);
+            let time_zone = self.check_expr(&args[2], scopes);
+            let policy = self.check_expr(&args[3], scopes);
+            self.expect_type(&Type::Date, &date, args[0].span);
+            self.expect_type(&Type::Time, &time, args[1].span);
+            self.expect_type(&Type::String, &time_zone, args[2].span);
+            self.expect_type(&Type::String, &policy, args[3].span);
+            Type::Result(Box::new(Type::Timestamp), Box::new(Type::String))
         } else if matches!(
             name,
             "date_add_days_result" | "date_add_months_result" | "date_days_between_result"

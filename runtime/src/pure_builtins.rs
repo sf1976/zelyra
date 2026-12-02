@@ -1,6 +1,7 @@
 //! Shared, deterministic standard-library operations used by AST and MIR runtimes.
 
 use super::*;
+use chrono::{LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Utc};
 
 fn builtin_error(span: Span, message: impl Into<String>) -> RuntimeError {
     RuntimeError {
@@ -112,6 +113,7 @@ pub fn is_pure_builtin(name: &str) -> bool {
             | "dedup"
             | "date_add_days"
             | "date_diff_days"
+            | "resolve_local_datetime_result"
             | "date_add_days_result"
             | "date_add_months_result"
             | "date_days_between_result"
@@ -149,6 +151,30 @@ pub fn execute_pure_builtin(
     span: Span,
 ) -> Result<Value, RuntimeError> {
     match name {
+        "resolve_local_datetime_result" if arguments.len() == 4 => {
+            let result = match arguments.as_slice() {
+                [Value::Date(date), Value::Time(time), Value::String(time_zone), Value::String(policy)] => {
+                    resolve_local_datetime(date, time, time_zone, policy).map(Value::Timestamp)
+                }
+                [date, time, time_zone, policy] => Err(format!(
+                    "resolve_local_datetime_result expects Date, Time, String time zone, and String policy; found {}, {}, {}, {}",
+                    date.ty(),
+                    time.ty(),
+                    time_zone.ty(),
+                    policy.ty()
+                )),
+                _ => unreachable!("the arity guard ensures four arguments"),
+            };
+            Ok(Value::Result(
+                result
+                    .map(Box::new)
+                    .map_err(|message| Box::new(Value::String(message))),
+            ))
+        }
+        "resolve_local_datetime_result" => Err(builtin_error(
+            span,
+            "resolve_local_datetime_result expects Date, Time, String time zone, String policy, and no type arguments",
+        )),
         "render_markdown" if arguments.len() == 1 => match &arguments[0] {
             Value::String(source) => render_markdown(source)
                 .map(Value::String)
@@ -1783,6 +1809,68 @@ pub fn execute_pure_builtin(
     }
 }
 
+fn resolve_local_datetime(
+    date: &str,
+    time: &str,
+    time_zone: &str,
+    policy: &str,
+) -> Result<i64, String> {
+    if !matches!(policy, "reject" | "earlier" | "later" | "next_valid") {
+        return Err("local time policy must be reject, earlier, later, or next_valid".to_owned());
+    }
+    let date = NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        .map_err(|_| "local date is invalid".to_owned())?;
+    let time = NaiveTime::parse_from_str(time, "%H:%M:%S")
+        .map_err(|_| "local time is invalid".to_owned())?;
+    let zone = time_zone
+        .parse::<chrono_tz::Tz>()
+        .map_err(|_| "time zone must be a supported IANA name".to_owned())?;
+    let local = NaiveDateTime::new(date, time);
+    let instant = match zone.from_local_datetime(&local) {
+        LocalResult::Single(value) => value.with_timezone(&Utc),
+        LocalResult::Ambiguous(first, second) => match policy {
+            "earlier" => first.min(second).with_timezone(&Utc),
+            "later" => first.max(second).with_timezone(&Utc),
+            _ => {
+                return Err(
+                    "local time occurs twice; choose the earlier or later occurrence".to_owned(),
+                );
+            }
+        },
+        LocalResult::None if policy == "next_valid" => {
+            let mut found = None;
+            for minute in 1..=1_440 {
+                let candidate = local
+                    .checked_add_signed(TimeDelta::minutes(minute))
+                    .ok_or_else(|| "local time is outside the supported range".to_owned())?;
+                match zone.from_local_datetime(&candidate) {
+                    LocalResult::Single(value) => {
+                        found = Some(value.with_timezone(&Utc));
+                        break;
+                    }
+                    LocalResult::Ambiguous(_, _) => {
+                        return Err(
+                            "next_valid reaches an ambiguous local time; choose earlier or later"
+                                .to_owned(),
+                        );
+                    }
+                    LocalResult::None => {}
+                }
+            }
+            found.ok_or_else(|| "no valid local time found within the next 24 hours".to_owned())?
+        }
+        LocalResult::None => {
+            return Err(
+                "local time does not exist because of a time-zone transition; choose next_valid to advance to the first valid minute".to_owned(),
+            );
+        }
+    };
+    let timestamp = instant.timestamp_millis();
+    zelyra_ast::temporal::valid_timestamp_millis(timestamp)
+        .then_some(timestamp)
+        .ok_or_else(|| "resolved timestamp is outside years 0001 through 9999".to_owned())
+}
+
 fn pad_text_to_codepoints(
     text: &str,
     target_len: i64,
@@ -1824,4 +1912,32 @@ fn pad_text_to_codepoints(
     } else {
         format!("{text}{fill}")
     })
+}
+
+#[cfg(test)]
+mod calendar_time_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_daylight_saving_folds_and_gaps_explicitly() {
+        let earlier =
+            resolve_local_datetime("2024-10-27", "02:30:00", "Europe/Berlin", "earlier").unwrap();
+        let later =
+            resolve_local_datetime("2024-10-27", "02:30:00", "Europe/Berlin", "later").unwrap();
+        assert_eq!(later - earlier, 60 * 60 * 1000);
+        assert!(
+            resolve_local_datetime("2024-10-27", "02:30:00", "Europe/Berlin", "reject",).is_err()
+        );
+
+        assert!(
+            resolve_local_datetime("2024-03-31", "02:30:00", "Europe/Berlin", "reject",).is_err()
+        );
+        assert_eq!(
+            resolve_local_datetime("2024-03-31", "02:30:00", "Europe/Berlin", "next_valid",)
+                .unwrap(),
+            Utc.with_ymd_and_hms(2024, 3, 31, 1, 0, 0)
+                .unwrap()
+                .timestamp_millis()
+        );
+    }
 }

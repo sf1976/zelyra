@@ -1642,6 +1642,44 @@ fn main() {
 }
 
 #[test]
+fn calendar_local_time_resolution_is_typed_and_never_uses_server_timezone() {
+    let source = r#"
+fn main() {
+    match resolve_local_datetime_result(date("2024-10-27"), time("02:30:00"), "Europe/Berlin", "earlier") {
+        Ok(earlier) => {
+            match resolve_local_datetime_result(date("2024-10-27"), time("02:30:00"), "Europe/Berlin", "later") {
+                Ok(later) => { print(later > earlier) }
+                Err(_) => { print(false) }
+            }
+        }
+        Err(_) => { print(false) }
+    }
+    match resolve_local_datetime_result(date("2024-03-31"), time("02:30:00"), "Europe/Berlin", "reject") {
+        Ok(_) => { print("gap-accepted") }
+        Err(_) => { print("gap-rejected") }
+    }
+    match resolve_local_datetime_result(date("2024-03-31"), time("02:30:00"), "Europe/Berlin", "next_valid") {
+        Ok(value) => { print(value) }
+        Err(_) => { print("gap-unresolved") }
+    }
+    match resolve_local_datetime_result(date("2024-01-15"), time("12:00:00"), "Not/A_Time_Zone", "reject") {
+        Ok(_) => { print("unknown-zone-accepted") }
+        Err(_) => { print("unknown-zone-rejected") }
+    }
+}
+"#;
+    assert_eq!(
+        run(source),
+        [
+            "true",
+            "gap-rejected",
+            "1711846800000",
+            "unknown-zone-rejected"
+        ]
+    );
+}
+
+#[test]
 fn decimal_quantize_rejects_invalid_scale_and_rounding_mode() {
     assert!(quantize_decimal(1, 10, "half_up").is_err());
     assert!(quantize_decimal(1, 2, "bankers_maybe").is_err());
