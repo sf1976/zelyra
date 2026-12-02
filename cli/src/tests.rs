@@ -5716,6 +5716,41 @@ fn defaults_project_network_policy_to_no_allowed_hosts() {
 }
 
 #[test]
+fn public_https_network_wildcard_must_be_the_only_allowed_host() {
+    let directory = std::env::temp_dir().join(format!(
+        "zelyra-public-network-policy-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&directory).unwrap();
+    let source_path = directory.join("main.zyl");
+    fs::write(&source_path, "").unwrap();
+    fs::write(
+        directory.join("zelyra.toml"),
+        "[network]\nallowed_hosts = [\"*\"]\n",
+    )
+    .unwrap();
+    assert_eq!(
+        project_network_policy(source_path.to_str().unwrap())
+            .unwrap()
+            .unwrap()
+            .allowed_hosts,
+        ["*"]
+    );
+
+    fs::write(
+        directory.join("zelyra.toml"),
+        "[network]\nallowed_hosts = [\"*\", \"api.example.test\"]\n",
+    )
+    .unwrap();
+    assert!(project_network_policy(source_path.to_str().unwrap()).is_err());
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn defaults_project_process_policy_to_no_allowed_commands() {
     let policy = project_process_policy("../examples/filesystem_api.zyl")
         .unwrap()

@@ -8848,8 +8848,12 @@ fn project_network_policy(path: &str) -> Result<Option<NetworkPolicy>, String> {
             _ => return Err(format!("unknown network setting {key}")),
         }
     }
+    let allowed_hosts = allowed_hosts.unwrap_or_default();
+    if allowed_hosts.iter().any(|host| host == "*") && allowed_hosts.len() != 1 {
+        return Err("network allowed_hosts wildcard must be the sole entry".into());
+    }
     Ok(Some(NetworkPolicy {
-        allowed_hosts: allowed_hosts.unwrap_or_default(),
+        allowed_hosts,
         timeout_ms,
         max_response_bytes,
     }))

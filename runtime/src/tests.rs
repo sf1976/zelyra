@@ -4615,8 +4615,6 @@ fn wildcard_network_policy_uses_public_https_transport_only() {
         host.clone(),
     )
     .unwrap();
-    assert_eq!(host.public_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(host.regular_calls.load(Ordering::Relaxed), 0);
 
     let url_checked_by_policy = parse(
         &lex("fn request(url: String) -> HttpResponse uses Network { return http_request(\"POST\", url, [], None) } fn main() {}")
@@ -4625,6 +4623,23 @@ fn wildcard_network_policy_uses_public_https_transport_only() {
     .unwrap();
     check(&url_checked_by_policy).unwrap();
     check_capabilities(&url_checked_by_policy).unwrap();
+    for public_ip_url in [
+        "https://1.1.1.1/customers",
+        "https://[2001:4860:4860::8888]/customers",
+    ] {
+        execute_function_with_host_services_and_capabilities_and_policies(
+            &url_checked_by_policy,
+            "request",
+            vec![Value::String(public_ip_url.into())],
+            None,
+            Some(&grants),
+            Some(&policy),
+            host.clone(),
+        )
+        .unwrap();
+    }
+    assert_eq!(host.public_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(host.regular_calls.load(Ordering::Relaxed), 0);
     for (rejected_url, expected_message) in [
         ("http://api.example.test/customers", "requires an HTTPS URL"),
         (
@@ -4662,7 +4677,7 @@ fn wildcard_network_policy_uses_public_https_transport_only() {
             error.message
         );
     }
-    assert_eq!(host.public_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(host.public_calls.load(Ordering::Relaxed), 3);
     assert_eq!(host.regular_calls.load(Ordering::Relaxed), 0);
 }
 

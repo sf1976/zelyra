@@ -1889,6 +1889,15 @@ geliefert. Der Helper `http_get` bleibt die einfache GET-Komfort-API; für
 Request-Header, Request-Bodies oder den Response-Status wird `http_request`
 verwendet.
 
+Die einzelne Allowlist-Angabe `allowed_hosts = ["*"]` aktiviert einen
+gesonderten öffentlichen Transport für benutzergesteuerte URLs. Er erlaubt nur
+HTTPS auf Port 443 ohne Zugangsdaten oder Fragment. Lokale Hostnamen sowie
+private oder reservierte IPv4-/IPv6-Ziele werden abgewiesen; bei mehreren
+DNS-Antworten müssen alle Adressen öffentlich sein, und verbunden wird mit den
+geprüften Adressen. HTTP-Redirect-Antworten werden zurückgewiesen. `"*"` darf
+nicht mit einzelnen Hostnamen kombiniert werden. Netzwerk-Capability,
+`timeout_ms` und `max_response_bytes` gelten unverändert.
+
 Typisierte Anfragen verwenden `http_request`:
 
 ~~~zelyra

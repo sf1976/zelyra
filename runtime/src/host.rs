@@ -442,6 +442,7 @@ impl HostServices for SystemHostServices {
         let mut response = agent
             .run(request)
             .map_err(|error| format!("network request failed: {error}"))?;
+        reject_public_https_redirect(response.status().as_u16()).map_err(str::to_owned)?;
         let content_length = response
             .headers()
             .get("content-length")
@@ -855,11 +856,24 @@ impl ureq::unversioned::resolver::Resolver for PublicOnlyResolver {
     ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
         let addresses = ureq::unversioned::resolver::DefaultResolver::default()
             .resolve(uri, config, timeout)?;
-        if addresses.is_empty() || addresses.iter().any(|address| !is_public_ip(address.ip())) {
-            return Err(ureq::Error::HostNotFound);
-        }
+        validate_public_addresses(&addresses)?;
         Ok(addresses)
     }
+}
+
+fn reject_public_https_redirect(status: u16) -> Result<(), &'static str> {
+    if (300..400).contains(&status) {
+        Err("public HTTPS transport rejected a redirect response")
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_public_addresses(addresses: &[std::net::SocketAddr]) -> Result<(), ureq::Error> {
+    if addresses.is_empty() || addresses.iter().any(|address| !is_public_ip(address.ip())) {
+        return Err(ureq::Error::HostNotFound);
+    }
+    Ok(())
 }
 
 /// Returns whether an IP address is globally routable unicast rather than a
@@ -903,8 +917,37 @@ pub fn is_public_ip(address: std::net::IpAddr) -> bool {
 
 #[cfg(test)]
 mod public_ip_tests {
-    use super::is_public_ip;
-    use std::net::IpAddr;
+    use super::{is_public_ip, reject_public_https_redirect, validate_public_addresses};
+    use std::net::{IpAddr, SocketAddr};
+
+    #[test]
+    fn public_https_dns_validation_rejects_mixed_public_and_private_answers() {
+        let public_addresses = [
+            "1.1.1.1:443".parse::<SocketAddr>().unwrap(),
+            "[2001:4860:4860::8888]:443".parse::<SocketAddr>().unwrap(),
+        ];
+        assert!(validate_public_addresses(&public_addresses).is_ok());
+
+        let mixed_addresses = [
+            "1.1.1.1:443".parse::<SocketAddr>().unwrap(),
+            "10.0.0.8:443".parse::<SocketAddr>().unwrap(),
+        ];
+        assert!(matches!(
+            validate_public_addresses(&mixed_addresses),
+            Err(ureq::Error::HostNotFound)
+        ));
+        assert!(validate_public_addresses(&[]).is_err());
+    }
+
+    #[test]
+    fn public_https_transport_rejects_redirect_statuses() {
+        for status in [300, 301, 302, 307, 308, 399] {
+            assert!(reject_public_https_redirect(status).is_err(), "{status}");
+        }
+        for status in [200, 204, 404, 400] {
+            assert!(reject_public_https_redirect(status).is_ok(), "{status}");
+        }
+    }
 
     #[test]
     fn public_https_resolver_rejects_non_global_ipv4_and_ipv6_ranges() {

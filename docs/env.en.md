@@ -740,6 +740,17 @@ max_stack_depth = 100
 scheduler_job_timeout_seconds = 300
 ```
 
+`[network].allowed_hosts` defaults to an empty list, which blocks outbound HTTP
+requests. Normal entries are exact hostnames or host-and-port values without a
+scheme. The sole entry `allowed_hosts = ["*"]` enables public HTTPS requests
+on port 443 only. The runtime rejects credentials, fragments, local hostnames,
+any private or reserved DNS address, and HTTP redirects; it connects only to
+the DNS addresses it checked. `timeout_ms` is a positive integer (default
+5,000); `max_response_bytes` is a positive integer (default 1,048,576). Both
+limits apply in public mode. This also requires `network = true` under
+`[capabilities]` and `uses Network` on the calling handler. Unknown or mixed
+`"*"` host lists are rejected.
+
 `[runtime].max_steps` is optional and must be a positive integer representable
 on the platform. If unset, AST evaluation through `zelyra run` and regular web
 handlers has no evaluation-step limit; MIR and bytecode CLI runs use their

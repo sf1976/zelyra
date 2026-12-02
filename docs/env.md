@@ -811,6 +811,19 @@ allowed_origins = ["http://localhost:5173"]
 allow_credentials = false
 ```
 
+`[network].allowed_hosts` ist standardmäßig leer; ohne Eintrag sind ausgehende
+HTTP-Anfragen gesperrt. Normale Einträge sind exakte Hostnamen oder
+Host-und-Port-Werte ohne Schema. Der einzelne Eintrag `allowed_hosts = ["*"]`
+schaltet ausschließlich öffentliche HTTPS-Anfragen auf Port 443 frei. Die
+Runtime weist Zugangsdaten, Fragmente, lokale Hostnamen, jede private oder
+reservierte DNS-Adresse und HTTP-Redirects ab und verbindet nur mit den zuvor
+geprüften DNS-Adressen. `timeout_ms` ist eine positive Ganzzahl (Standard
+5.000); `max_response_bytes` ist eine positive Ganzzahl (Standard 1.048.576).
+Beide Grenzwerte gelten auch im öffentlichen Modus. Die Funktion erfordert
+zusätzlich `network = true` unter `[capabilities]` und `uses Network` am
+aufrufenden Handler. Unbekannte oder gemischte `"*"`-Hostlisten werden
+abgewiesen.
+
 Diese Bereiche sind keine bequeme Umgehung von Sicherheit: Capabilities,
 Allowlisten, SQL-Prüfungen, CSRF und destruktive Datenbankfreigaben bleiben
 explizit und werden nicht durch `.env` abgeschaltet.

@@ -1756,6 +1756,14 @@ response bodies within the configured limits. The `http_get` helper remains
 the simple GET-only convenience API; use `http_request` when request headers,
 request bodies, or response status are needed.
 
+The single allowlist entry `allowed_hosts = ["*"]` enables a separate public
+transport for user-supplied URLs. It permits HTTPS on port 443 only, without
+credentials or fragments. Local hostnames and private or reserved IPv4/IPv6
+targets are rejected; every DNS answer must be public, and the connection uses
+the addresses that were checked. HTTP redirect responses are rejected. `"*"`
+cannot be combined with individual hosts. The network capability,
+`timeout_ms`, and `max_response_bytes` still apply.
+
 Typed requests use `http_request`:
 
 ~~~zelyra
