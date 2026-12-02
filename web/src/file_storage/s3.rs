@@ -2392,7 +2392,7 @@ mod tests {
         let endpoint_port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
             let mut requests = Vec::new();
-            for _ in 0..5 {
+            for _ in 0..8 {
                 let (mut connection, _) = listener.accept().expect("accept S3 request");
                 let request = read_request(&mut connection);
                 let request_line = request.lines().next().unwrap_or_default();
@@ -2412,6 +2412,12 @@ mod tests {
                     )
                 } else if request_line.starts_with("HEAD ") {
                     ("200 OK", b"".as_slice(), "x-amz-version-id: locked-v1\r\n")
+                } else if request_line.contains("retention") && request_line.contains(".meta") {
+                    (
+                        "404 Not Found",
+                        b"<Error><Code>NoSuchObjectLockConfiguration</Code></Error>".as_slice(),
+                        "Content-Type: application/xml\r\n",
+                    )
                 } else if request_line.contains("retention") {
                     (
                         "200 OK",
@@ -2469,9 +2475,20 @@ mod tests {
                 .map(|request| request.lines().next())
                 .collect::<Vec<_>>()
         );
-        assert_eq!(requests.len(), 5);
-        assert!(requests.iter().any(|request| request.starts_with("HEAD ")));
-        assert!(requests.iter().any(|request| request.contains("retention")));
+        assert_eq!(requests.len(), 8);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.starts_with("HEAD "))
+                .count(),
+            2
+        );
+        assert!(requests
+            .iter()
+            .any(|request| { request.contains("retention") && request.contains(".meta") }));
+        assert!(requests
+            .iter()
+            .any(|request| { request.contains("retention") && !request.contains(".meta") }));
         assert!(requests
             .iter()
             .all(|request| !request.starts_with("DELETE ")));
