@@ -361,6 +361,42 @@ fn live_admin_mutations_revalidate_session_membership_and_permissions() {
     }
     prove_session_lock_serializes_revocation(&db);
     prove_global_audit_failure_rolls_back(&db);
+    measure_global_admin_candidate_query(&db);
+}
+
+fn measure_global_admin_candidate_query(db: &TestDatabase) {
+    const NON_ADMIN_ACCOUNTS: usize = 10_000;
+    let rows = (0..NON_ADMIN_ACCOUNTS)
+        .map(|index| format!("('load-{index}@example.test', 'unused')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    db.apply(&format!(
+        "INSERT INTO users (email, password_hash) VALUES {rows}"
+    ));
+    db.apply(if db.postgres {
+        "ANALYZE users;"
+    } else {
+        "ANALYZE TABLE users;"
+    });
+
+    let query = global_admin_candidate_query(&db.auth, "auth.manage", db.postgres);
+    let candidate_count = db.query(&query.sql, query.params.clone()).rows.len();
+    assert!(candidate_count > 0);
+    let mut measurements = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let started = std::time::Instant::now();
+        let candidates = db.query(&query.sql, query.params.clone());
+        measurements.push(started.elapsed());
+        assert_eq!(candidates.rows.len(), candidate_count);
+    }
+    measurements.sort_unstable();
+    eprintln!(
+        "global administrator candidate query: backend={}, accounts={}, candidates={}, median_ms={}",
+        if db.postgres { "postgresql" } else { "mariadb" },
+        db.count("users"),
+        candidate_count,
+        measurements[measurements.len() / 2].as_millis(),
+    );
 }
 
 fn prove_global_audit_failure_rolls_back(db: &TestDatabase) {
