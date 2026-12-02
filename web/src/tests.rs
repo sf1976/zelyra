@@ -662,7 +662,7 @@ fn computed_field_invalid_input_returns_form_error_before_database_access() {
             runtime_policy: None,
             granted_permissions: Vec::new(),
             multipart_parts: &[],
-            upload_storage_root: None,
+            upload_storage: None,
         },
     );
 
@@ -831,7 +831,7 @@ fn computed_decimal_crud_post_persists_the_server_recalculated_value() {
             runtime_policy: None,
             granted_permissions: Vec::new(),
             multipart_parts: &[],
-            upload_storage_root: None,
+            upload_storage: None,
         },
     );
     assert_eq!(response.status, 303, "{}", response.body);
@@ -885,7 +885,7 @@ fn computed_decimal_crud_post_persists_the_server_recalculated_value() {
         runtime_policy: None,
         granted_permissions: Vec::new(),
         multipart_parts: &[],
-        upload_storage_root: None,
+        upload_storage: None,
     };
     let edit_page = dispatch_form_with_language(
         &edit_route,
@@ -1848,7 +1848,7 @@ fn table_validation_rejects_invalid_form_before_action_execution() {
             runtime_policy: None,
             granted_permissions: Vec::new(),
             multipart_parts: &[],
-            upload_storage_root: None,
+            upload_storage: None,
         },
     );
     assert_eq!(response.status, 422);
@@ -1881,7 +1881,7 @@ fn table_validation_rejects_invalid_form_before_action_execution() {
             runtime_policy: None,
             granted_permissions: Vec::new(),
             multipart_parts: &[],
-            upload_storage_root: None,
+            upload_storage: None,
         },
     );
     assert_eq!(
@@ -4603,6 +4603,7 @@ fn multipart_upload_commits_reference_and_removes_file_after_sql_rollback() {
             .unwrap()
             .as_nanos()
     ));
+    let storage_config = file_storage::UploadStorageConfig::LocalRoot(storage_root.clone());
     let mut route = form_route();
     route.path = "/upload".into();
     route.form.fields = vec![zelyra_ast::FormField {
@@ -4962,7 +4963,7 @@ fn multipart_upload_commits_reference_and_removes_file_after_sql_rollback() {
         &path_params,
         CrudFileDownloadContext {
             database_url: Some(&database_url),
-            storage_root: Some(&storage_root),
+            storage: Some(&storage_config),
             validation_program: Some(&program),
             actor_user_id: Some(7),
             tenant_context: None,
@@ -5016,7 +5017,7 @@ fn multipart_upload_commits_reference_and_removes_file_after_sql_rollback() {
         &path_params,
         CrudFileDownloadContext {
             database_url: Some(&database_url),
-            storage_root: Some(&storage_root),
+            storage: Some(&storage_config),
             validation_program: Some(&program),
             actor_user_id: Some(7),
             tenant_context: Some(&tenant_context),
@@ -5040,7 +5041,7 @@ fn multipart_upload_commits_reference_and_removes_file_after_sql_rollback() {
         &path_params,
         CrudFileDownloadContext {
             database_url: Some(&database_url),
-            storage_root: Some(&storage_root),
+            storage: Some(&storage_config),
             validation_program: Some(&program),
             actor_user_id: Some(7),
             tenant_context: Some(&other_tenant),
@@ -5083,7 +5084,7 @@ fn multipart_upload_commits_reference_and_removes_file_after_sql_rollback() {
             &path_params,
             CrudFileDownloadContext {
                 database_url: Some(&database_url),
-                storage_root: Some(&storage_root),
+                storage: Some(&storage_config),
                 validation_program: Some(&program),
                 actor_user_id: Some(8),
                 tenant_context: None,
@@ -5190,7 +5191,7 @@ fn multipart_upload_commits_reference_and_removes_file_after_sql_rollback() {
             remote_addr: None,
         },
         &HashMap::from([("id".into(), id.clone())]),
-        Some(&storage_root),
+        Some(&storage_config),
         CrudMutationContext {
             database_url: Some(&database_url),
             audit_table: None,
@@ -5223,7 +5224,7 @@ fn multipart_upload_commits_reference_and_removes_file_after_sql_rollback() {
             remote_addr: None,
         },
         &HashMap::from([("id".into(), "1".into())]),
-        Some(&storage_root),
+        Some(&storage_config),
         CrudMutationContext {
             database_url: Some(&database_url),
             audit_table: None,

@@ -8,10 +8,11 @@
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::Arc,
     time::SystemTime,
 };
 
@@ -74,6 +75,102 @@ pub struct StorageActivityLock {
     _file: File,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileStorageCapabilities {
+    pub streaming_reads: bool,
+    pub streaming_writes: bool,
+    pub listing: bool,
+    pub deletion: bool,
+    pub versioning: bool,
+    pub immutable_retention: bool,
+    pub atomic_publish: bool,
+}
+
+pub trait StorageActivityGuard: std::fmt::Debug + Send + Sync {}
+
+impl StorageActivityGuard for StorageActivityLock {}
+
+pub trait StagedFileUpload: std::fmt::Debug + Send {
+    fn metadata(&self) -> &StoredFile;
+    fn publish(self: Box<Self>) -> Result<StoredFile, FileStorageError>;
+}
+
+pub trait VerifiedFileStream: Read + std::fmt::Debug + Send {
+    fn metadata(&self) -> &StoredFile;
+}
+
+/// Backend-neutral operations used by upload fields and private FileRef
+/// downloads. A backend instance is configured by the server; request data
+/// supplies only its authenticated tenant and opaque reference.
+pub trait FileStorageBackend: std::fmt::Debug + Send + Sync {
+    fn capabilities(&self) -> FileStorageCapabilities;
+
+    fn acquire_server_guard(
+        &self,
+    ) -> Result<Option<Box<dyn StorageActivityGuard>>, FileStorageError> {
+        Ok(None)
+    }
+
+    fn stage_upload(
+        &self,
+        tenant_id: i64,
+        reader: &mut dyn Read,
+        max_size_bytes: u64,
+        allowed_types: &[String],
+    ) -> Result<Box<dyn StagedFileUpload>, FileStorageError>;
+
+    fn open_verified_upload(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        max_size_bytes: u64,
+    ) -> Result<Box<dyn VerifiedFileStream>, FileStorageError>;
+
+    fn remove_upload(&self, tenant_id: i64, file_ref: &str) -> Result<(), FileStorageError>;
+}
+
+#[derive(Clone, Debug)]
+pub enum UploadStorageConfig {
+    LocalRoot(PathBuf),
+    Backend(Arc<dyn FileStorageBackend>),
+}
+
+impl UploadStorageConfig {
+    pub fn open(&self) -> Result<Arc<dyn FileStorageBackend>, FileStorageError> {
+        match self {
+            Self::LocalRoot(root) => {
+                let local = FileStorage::new(root)?;
+                Ok(Arc::new(local))
+            }
+            Self::Backend(backend) => Ok(Arc::clone(backend)),
+        }
+    }
+
+    pub fn acquire_server_guard(
+        &self,
+    ) -> Result<Option<Box<dyn StorageActivityGuard>>, FileStorageError> {
+        self.open()?.acquire_server_guard()
+    }
+}
+
+#[derive(Debug)]
+struct VerifiedFileBuffer {
+    metadata: StoredFile,
+    file: File,
+}
+
+impl Read for VerifiedFileBuffer {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        self.file.read(output)
+    }
+}
+
+impl VerifiedFileStream for VerifiedFileBuffer {
+    fn metadata(&self) -> &StoredFile {
+        &self.metadata
+    }
+}
+
 impl FileStorage {
     /// Creates or opens a private storage root. The configured root itself may
     /// resolve through a symlink, but generated descendants may not.
@@ -114,6 +211,23 @@ impl FileStorage {
         max_size_bytes: u64,
         allowed_types: &[String],
     ) -> Result<StagedUpload, FileStorageError> {
+        self.stage_reader(
+            tenant_id,
+            &mut Cursor::new(bytes),
+            max_size_bytes,
+            allowed_types,
+        )
+    }
+
+    /// Streams a bounded upload into a private staging file while computing
+    /// its digest. Only the short signature prefix is retained in memory.
+    pub fn stage_reader(
+        &self,
+        tenant_id: i64,
+        reader: &mut dyn Read,
+        max_size_bytes: u64,
+        allowed_types: &[String],
+    ) -> Result<StagedUpload, FileStorageError> {
         if tenant_id < 0 {
             return Err(FileStorageError(
                 "tenant id must be a non-negative integer".into(),
@@ -124,25 +238,6 @@ impl FileStorage {
                 "upload size limit must be between 1 byte and 100 MiB".into(),
             ));
         }
-        let size_bytes = u64::try_from(bytes.len())
-            .map_err(|_| FileStorageError("upload size is out of range".into()))?;
-        if size_bytes == 0 || size_bytes > max_size_bytes {
-            return Err(FileStorageError(
-                "upload is empty or exceeds its declared size limit".into(),
-            ));
-        }
-        let media_type = detect_media_type(bytes).ok_or_else(|| {
-            FileStorageError("uploaded content is not a supported PDF, PNG, or JPEG file".into())
-        })?;
-        if !allowed_types
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(media_type))
-        {
-            return Err(FileStorageError(format!(
-                "detected media type `{media_type}` is not allowed for this field"
-            )));
-        }
-
         let tenant_directory = self.tenant_directory(tenant_id)?;
         let file_ref = random_uuid()?;
         let staging_path = tenant_directory.join(format!(".{file_ref}.stage"));
@@ -150,12 +245,66 @@ impl FileStorage {
         let metadata_staging_path = tenant_directory.join(format!(".{file_ref}.meta.stage"));
         let metadata_final_path = tenant_directory.join(format!("{file_ref}.meta"));
         let mut file = create_private_file(&staging_path).map_err(storage_error)?;
-        if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        let streamed = (|| -> Result<(u64, String, Vec<u8>), FileStorageError> {
+            let mut size_bytes = 0_u64;
+            let mut prefix = Vec::with_capacity(8);
+            let mut digest = Sha256::new();
+            let mut buffer = [0_u8; 64 * 1024];
+            loop {
+                let count = reader.read(&mut buffer).map_err(storage_error)?;
+                if count == 0 {
+                    break;
+                }
+                size_bytes = size_bytes
+                    .checked_add(count as u64)
+                    .ok_or_else(|| FileStorageError("upload size is out of range".into()))?;
+                if size_bytes > max_size_bytes {
+                    return Err(FileStorageError(
+                        "upload is empty or exceeds its declared size limit".into(),
+                    ));
+                }
+                let prefix_count = 8_usize.saturating_sub(prefix.len()).min(count);
+                prefix.extend_from_slice(&buffer[..prefix_count]);
+                digest.update(&buffer[..count]);
+                file.write_all(&buffer[..count]).map_err(storage_error)?;
+            }
+            if size_bytes == 0 {
+                return Err(FileStorageError(
+                    "upload is empty or exceeds its declared size limit".into(),
+                ));
+            }
+            file.sync_all().map_err(storage_error)?;
+            Ok((size_bytes, format!("{:x}", digest.finalize()), prefix))
+        })();
+        let (size_bytes, sha256, prefix) = match streamed {
+            Ok(values) => values,
+            Err(error) => {
+                drop(file);
+                let _ = fs::remove_file(&staging_path);
+                return Err(error);
+            }
+        };
+        let media_type = match detect_media_type(&prefix) {
+            Some(media_type) => media_type,
+            None => {
+                drop(file);
+                let _ = fs::remove_file(&staging_path);
+                return Err(FileStorageError(
+                    "uploaded content is not a supported PDF, PNG, or JPEG file".into(),
+                ));
+            }
+        };
+        if !allowed_types
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(media_type))
+        {
             drop(file);
             let _ = fs::remove_file(&staging_path);
-            return Err(storage_error(error));
+            return Err(FileStorageError(format!(
+                "detected media type `{media_type}` is not allowed for this field"
+            )));
         }
-        let sha256 = sha256_hex(bytes);
+        drop(file);
         let metadata = StoredFile {
             file_ref,
             tenant_id,
@@ -201,7 +350,20 @@ impl FileStorage {
         file_ref: &str,
         max_size_bytes: u64,
     ) -> Result<(StoredFile, Vec<u8>), FileStorageError> {
-        self.file_path(tenant_id, file_ref)?;
+        let mut verified = self.open_verified_stream(tenant_id, file_ref, max_size_bytes)?;
+        let metadata = verified.metadata().clone();
+        let mut bytes = Vec::with_capacity(metadata.size_bytes as usize);
+        verified.read_to_end(&mut bytes).map_err(storage_error)?;
+        Ok((metadata, bytes))
+    }
+
+    fn open_verified_stream(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        max_size_bytes: u64,
+    ) -> Result<VerifiedFileBuffer, FileStorageError> {
+        let path = self.file_path(tenant_id, file_ref)?;
         let metadata_path = self.metadata_path(tenant_id, file_ref)?;
         let metadata = fs::symlink_metadata(&metadata_path).map_err(storage_error)?;
         if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > 512 {
@@ -236,22 +398,53 @@ impl FileStorage {
         if fields.next().is_some() || !is_sha256_hex(sha256) {
             return Err(FileStorageError("stored file manifest is invalid".into()));
         }
-        let bytes = self.read(tenant_id, file_ref, sha256, max_size_bytes)?;
-        if bytes.len() as u64 != size_bytes || detect_media_type(&bytes) != Some(media_type) {
+        let blob_metadata = fs::symlink_metadata(&path).map_err(storage_error)?;
+        if blob_metadata.file_type().is_symlink()
+            || !blob_metadata.is_file()
+            || blob_metadata.len() != size_bytes
+            || blob_metadata.len() > max_size_bytes
+            || blob_metadata.len() > MAX_UPLOAD_BYTES
+        {
+            return Err(FileStorageError(
+                "stored file size or type does not match its manifest".into(),
+            ));
+        }
+        let mut file = open_private_file(&path).map_err(storage_error)?;
+        let mut digest = Sha256::new();
+        let mut prefix = Vec::with_capacity(8);
+        let mut size = 0_u64;
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let count = file.read(&mut buffer).map_err(storage_error)?;
+            if count == 0 {
+                break;
+            }
+            size = size
+                .checked_add(count as u64)
+                .ok_or_else(|| FileStorageError("stored file size is out of range".into()))?;
+            let prefix_count = 8_usize.saturating_sub(prefix.len()).min(count);
+            prefix.extend_from_slice(&buffer[..prefix_count]);
+            digest.update(&buffer[..count]);
+        }
+        if size != size_bytes
+            || !constant_time_hex_eq(&format!("{:x}", digest.finalize()), sha256)
+            || detect_media_type(&prefix) != Some(media_type)
+        {
             return Err(FileStorageError(
                 "stored file content does not match its manifest".into(),
             ));
         }
-        Ok((
-            StoredFile {
+        file.seek(SeekFrom::Start(0)).map_err(storage_error)?;
+        Ok(VerifiedFileBuffer {
+            metadata: StoredFile {
                 file_ref: file_ref.to_owned(),
                 tenant_id,
                 media_type,
                 size_bytes,
                 sha256: sha256.to_owned(),
             },
-            bytes,
-        ))
+            file,
+        })
     }
 
     /// Reads a blob only when its reference is a canonical generated UUID and
@@ -509,6 +702,62 @@ impl FileStorage {
     fn metadata_path(&self, tenant_id: i64, file_ref: &str) -> Result<PathBuf, FileStorageError> {
         let path = self.file_path(tenant_id, file_ref)?;
         Ok(path.with_file_name(format!("{file_ref}.meta")))
+    }
+}
+
+impl FileStorageBackend for FileStorage {
+    fn capabilities(&self) -> FileStorageCapabilities {
+        FileStorageCapabilities {
+            streaming_reads: true,
+            streaming_writes: true,
+            listing: false,
+            deletion: true,
+            versioning: false,
+            immutable_retention: false,
+            atomic_publish: true,
+        }
+    }
+
+    fn acquire_server_guard(
+        &self,
+    ) -> Result<Option<Box<dyn StorageActivityGuard>>, FileStorageError> {
+        self.acquire_server_lock()
+            .map(|guard| Some(Box::new(guard) as Box<dyn StorageActivityGuard>))
+    }
+
+    fn stage_upload(
+        &self,
+        tenant_id: i64,
+        reader: &mut dyn Read,
+        max_size_bytes: u64,
+        allowed_types: &[String],
+    ) -> Result<Box<dyn StagedFileUpload>, FileStorageError> {
+        self.stage_reader(tenant_id, reader, max_size_bytes, allowed_types)
+            .map(|staged| Box::new(staged) as Box<dyn StagedFileUpload>)
+    }
+
+    fn open_verified_upload(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        max_size_bytes: u64,
+    ) -> Result<Box<dyn VerifiedFileStream>, FileStorageError> {
+        self.open_verified_stream(tenant_id, file_ref, max_size_bytes)
+            .map(|file| Box::new(file) as Box<dyn VerifiedFileStream>)
+    }
+
+    fn remove_upload(&self, tenant_id: i64, file_ref: &str) -> Result<(), FileStorageError> {
+        self.remove(tenant_id, file_ref)
+    }
+}
+
+impl StagedFileUpload for StagedUpload {
+    fn metadata(&self) -> &StoredFile {
+        StagedUpload::metadata(self)
+    }
+
+    fn publish(self: Box<Self>) -> Result<StoredFile, FileStorageError> {
+        (*self).publish()
     }
 }
 
@@ -883,6 +1132,53 @@ mod tests {
             .is_err());
         store.remove(42, &metadata.file_ref).unwrap();
         assert!(!manifest.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backend_contract_keeps_tenant_bound_verified_uploads_and_capabilities() {
+        let root = temporary_root();
+        let local = Arc::new(FileStorage::new(&root).expect("create private store"));
+        let config = UploadStorageConfig::Backend(local);
+        let backend = config.open().expect("open configured backend");
+        let capabilities = backend.capabilities();
+        assert!(capabilities.deletion);
+        assert!(capabilities.atomic_publish);
+        assert!(capabilities.streaming_reads);
+        assert!(capabilities.streaming_writes);
+        assert!(!capabilities.immutable_retention);
+
+        let bytes = b"%PDF-1.7\\nbackend contract";
+        let mut reader = Cursor::new(bytes);
+        let staged = backend
+            .stage_upload(42, &mut reader, 1024, &pdf_allowed())
+            .expect("stage through backend contract");
+        let expected = staged.metadata().clone();
+        let published = staged.publish().expect("publish through backend contract");
+        assert_eq!(published, expected);
+
+        let mut verified = backend
+            .open_verified_upload(42, &expected.file_ref, 1024)
+            .expect("open verified tenant file");
+        assert_eq!(verified.metadata(), &expected);
+        let mut actual = Vec::new();
+        verified.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, bytes);
+        assert!(backend
+            .open_verified_upload(43, &expected.file_ref, 1024)
+            .is_err());
+
+        let mut oversized = Cursor::new(b"%PDF-1.7-too-large");
+        assert!(backend
+            .stage_upload(42, &mut oversized, 8, &pdf_allowed())
+            .is_err());
+        backend
+            .remove_upload(42, &expected.file_ref)
+            .expect("remove through backend contract");
+        assert!(backend
+            .open_verified_upload(42, &expected.file_ref, 1024)
+            .is_err());
         let _ = fs::remove_dir_all(root);
     }
 

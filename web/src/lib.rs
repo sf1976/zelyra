@@ -835,7 +835,7 @@ struct CrudRequestContext<'a> {
 
 struct CrudFileDownloadContext<'a> {
     database_url: Option<&'a str>,
-    storage_root: Option<&'a Path>,
+    storage: Option<&'a file_storage::UploadStorageConfig>,
     validation_program: Option<&'a Program>,
     actor_user_id: Option<i64>,
     tenant_context: Option<&'a TenantContext>,
@@ -890,7 +890,7 @@ struct FormDispatchContext<'a> {
     runtime_policy: Option<&'a zelyra_runtime::RuntimePolicy>,
     granted_permissions: Vec<String>,
     multipart_parts: &'a [multipart::MultipartPart<'a>],
-    upload_storage_root: Option<&'a Path>,
+    upload_storage: Option<&'a file_storage::UploadStorageConfig>,
 }
 
 fn tenant_selector(request: &Request) -> Result<Option<String>, u16> {
@@ -1389,7 +1389,7 @@ pub struct WebApp {
     pub ui_stylesheet_css: Option<String>,
     pub project_theme_css: Option<String>,
     public_project_root: Option<PathBuf>,
-    upload_storage_root: Option<PathBuf>,
+    upload_storage: Option<file_storage::UploadStorageConfig>,
     allowed_hosts: Vec<String>,
     project_ui_catalogs: ProjectUiCatalogs,
     sessions: Arc<Mutex<HashMap<String, Session>>>,
@@ -1467,7 +1467,7 @@ impl WebApp {
             ui_stylesheet_css: None,
             project_theme_css: None,
             public_project_root: None,
-            upload_storage_root: None,
+            upload_storage: None,
             allowed_hosts: default_allowed_hosts(),
             project_ui_catalogs: ProjectUiCatalogs::default(),
             sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -1576,7 +1576,7 @@ impl WebApp {
             ui_stylesheet_css: None,
             project_theme_css: None,
             public_project_root: None,
-            upload_storage_root: None,
+            upload_storage: None,
             allowed_hosts: default_allowed_hosts(),
             project_ui_catalogs: ProjectUiCatalogs::default(),
             sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -1737,7 +1737,19 @@ impl WebApp {
     /// Configures private upload storage beneath a project-owned directory.
     /// Uploads remain disabled when this is not configured.
     pub fn with_upload_storage(mut self, storage_root: impl Into<PathBuf>) -> Self {
-        self.upload_storage_root = Some(storage_root.into());
+        self.upload_storage = Some(file_storage::UploadStorageConfig::LocalRoot(
+            storage_root.into(),
+        ));
+        self
+    }
+
+    /// Installs a server-configured storage backend for private FileRef uploads.
+    /// The backend receives tenant IDs only from authenticated request context.
+    pub fn with_upload_storage_backend(
+        mut self,
+        backend: Arc<dyn file_storage::FileStorageBackend>,
+    ) -> Self {
+        self.upload_storage = Some(file_storage::UploadStorageConfig::Backend(backend));
         self
     }
 
@@ -2322,7 +2334,7 @@ impl WebApp {
                                 )
                                 .unwrap_or_default(),
                                 multipart_parts,
-                                upload_storage_root: self.upload_storage_root.as_deref(),
+                                upload_storage: self.upload_storage.as_ref(),
                             },
                         ),
                         form.layout_html.as_deref(),
@@ -2456,7 +2468,7 @@ impl WebApp {
                                     )
                                     .unwrap_or_default(),
                                     multipart_parts,
-                                    upload_storage_root: self.upload_storage_root.as_deref(),
+                                    upload_storage: self.upload_storage.as_ref(),
                                 },
                             ),
                             action.form.layout_html.as_deref(),
@@ -2557,7 +2569,7 @@ impl WebApp {
                         &path_params,
                         CrudFileDownloadContext {
                             database_url: self.database_url.as_deref(),
-                            storage_root: self.upload_storage_root.as_deref(),
+                            storage: self.upload_storage.as_ref(),
                             validation_program: self.validation_program.as_deref(),
                             actor_user_id: session_from_request(
                                 self,
@@ -2663,7 +2675,7 @@ impl WebApp {
                             crud,
                             request,
                             &path_params,
-                            self.upload_storage_root.as_deref(),
+                            self.upload_storage.as_ref(),
                             CrudMutationContext {
                                 database_url: self.database_url.as_deref(),
                                 audit_table: self
@@ -7753,7 +7765,7 @@ fn dispatch_form(
             runtime_policy: None,
             granted_permissions: Vec::new(),
             multipart_parts: &[],
-            upload_storage_root: None,
+            upload_storage: None,
         },
     )
 }
@@ -7781,7 +7793,7 @@ fn dispatch_form_with_language(
         runtime_policy,
         granted_permissions,
         multipart_parts,
-        upload_storage_root,
+        upload_storage,
     } = context;
     if form.tenant_column.is_some() && tenant_context.is_none() {
         return Response::html(403, "<h1>403 Forbidden</h1>");
@@ -8075,21 +8087,23 @@ fn dispatch_form_with_language(
     values.remove("_zelyra_csrf");
     let mut uploaded_fields = HashSet::new();
     let mut staged_uploads = Vec::new();
+    let mut configured_storage: Option<Arc<dyn file_storage::FileStorageBackend>> = None;
     let upload_tenant_id = tenant_context.map_or(0, |tenant| tenant.tenant_id);
     if !multipart_parts.is_empty() {
-        let Some(storage_root) = upload_storage_root else {
+        let Some(storage_config) = upload_storage else {
             return Response::html(503, "<h1>503 Service Unavailable</h1>");
         };
         if form.tenant_column.is_some() && tenant_context.is_none() {
             return Response::html(403, "<h1>403 Forbidden</h1>");
         }
-        let storage = match file_storage::FileStorage::new(storage_root) {
+        let storage = match storage_config.open() {
             Ok(storage) => storage,
             Err(error) => {
                 eprintln!("zelyra web: private upload storage unavailable: {error}");
                 return Response::html(503, "<h1>503 Service Unavailable</h1>");
             }
         };
+        configured_storage = Some(Arc::clone(&storage));
         for part in multipart_parts {
             let Some(filename) = part.filename.as_deref() else {
                 continue;
@@ -8114,9 +8128,10 @@ fn dispatch_form_with_language(
             let Some(options) = field.file_upload.as_ref() else {
                 return Response::html(400, "<h1>400 Bad Request</h1>");
             };
-            let staged = match storage.stage(
+            let mut reader = io::Cursor::new(part.data);
+            let staged = match storage.stage_upload(
                 upload_tenant_id,
-                part.data,
+                &mut reader,
                 options.max_size_bytes,
                 &options.allowed_types,
             ) {
@@ -8584,10 +8599,7 @@ fn dispatch_form_with_language(
     let storage = if staged_uploads.is_empty() {
         None
     } else {
-        match upload_storage_root.and_then(|root| file_storage::FileStorage::new(root).ok()) {
-            Some(storage) => Some(storage),
-            None => return Response::html(503, "<h1>503 Service Unavailable</h1>"),
-        }
+        configured_storage
     };
     let mut published_upload_refs = Vec::new();
     for staged in staged_uploads {
@@ -8596,7 +8608,7 @@ fn dispatch_form_with_language(
             Err(error) => {
                 if let Some(storage) = &storage {
                     for file_ref in &published_upload_refs {
-                        let _ = storage.remove(upload_tenant_id, file_ref);
+                        let _ = storage.remove_upload(upload_tenant_id, file_ref);
                     }
                 }
                 eprintln!("zelyra web: private upload publication failed: {error}");
@@ -8608,7 +8620,7 @@ fn dispatch_form_with_language(
         let Some(database_url) = database_url else {
             if let Some(storage) = &storage {
                 for file_ref in &published_upload_refs {
-                    let _ = storage.remove(upload_tenant_id, file_ref);
+                    let _ = storage.remove_upload(upload_tenant_id, file_ref);
                 }
             }
             return action_error_response(
@@ -8643,7 +8655,7 @@ fn dispatch_form_with_language(
             eprintln!("zelyra web: form action failed: {error}");
             if let Some(storage) = &storage {
                 for file_ref in &published_upload_refs {
-                    let _ = storage.remove(upload_tenant_id, file_ref);
+                    let _ = storage.remove_upload(upload_tenant_id, file_ref);
                 }
             }
             if error.starts_with("ZELYRA_TENANT_DENIED:") {
@@ -8723,7 +8735,7 @@ fn dispatch_form_with_language(
                     .get(field)
                     .is_some_and(|current_ref| current_ref != previous_ref)
                 {
-                    if let Err(error) = storage.remove(upload_tenant_id, previous_ref) {
+                    if let Err(error) = storage.remove_upload(upload_tenant_id, previous_ref) {
                         // The database transaction already committed. Leave a
                         // failed cleanup as an unreferenced managed blob for
                         // the explicit, reference-aware cleanup command.
@@ -11270,7 +11282,7 @@ fn dispatch_crud_file_download(
 ) -> Response {
     let CrudFileDownloadContext {
         database_url,
-        storage_root,
+        storage,
         validation_program,
         actor_user_id,
         tenant_context,
@@ -11280,7 +11292,7 @@ fn dispatch_crud_file_download(
             .with_header("Allow", "GET")
             .with_header("Cache-Control", "private, no-store");
     }
-    let (Some(database_url), Some(storage_root)) = (database_url, storage_root) else {
+    let (Some(database_url), Some(storage_config)) = (database_url, storage) else {
         return Response::empty(404).with_header("Cache-Control", "private, no-store");
     };
     let Some(field) = path_params.get("field") else {
@@ -11366,20 +11378,32 @@ fn dispatch_crud_file_download(
     };
     // Unscoped applications use the private project-local storage namespace 0.
     let tenant_id = tenant_context.map_or(0, |context| context.tenant_id);
-    let storage = match file_storage::FileStorage::new(storage_root) {
+    let storage = match storage_config.open() {
         Ok(storage) => storage,
         Err(error) => {
             eprintln!("zelyra web: private upload storage unavailable: {error}");
             return Response::empty(404).with_header("Cache-Control", "private, no-store");
         }
     };
-    let (metadata, bytes) = match storage.read_verified(tenant_id, &file_ref, max_size_bytes) {
+    let mut verified_file = match storage.open_verified_upload(tenant_id, &file_ref, max_size_bytes)
+    {
         Ok(file) => file,
         Err(error) => {
             eprintln!("zelyra web: authorized CRUD file verification failed: {error}");
             return Response::empty(404).with_header("Cache-Control", "private, no-store");
         }
     };
+    let metadata = verified_file.metadata().clone();
+    let mut bytes = Vec::new();
+    if verified_file
+        .by_ref()
+        .take(max_size_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > max_size_bytes
+    {
+        return Response::empty(404).with_header("Cache-Control", "private, no-store");
+    }
     let filename = match metadata.media_type {
         "application/pdf" => "download.pdf",
         "image/png" => "download.png",
@@ -11906,7 +11930,7 @@ fn dispatch_crud_delete(
     crud: &CrudRoute,
     request: &Request,
     path_params: &HashMap<String, String>,
-    upload_storage_root: Option<&Path>,
+    upload_storage: Option<&file_storage::UploadStorageConfig>,
     context: CrudMutationContext<'_>,
 ) -> Response {
     let CrudMutationContext {
@@ -12218,8 +12242,8 @@ fn dispatch_crud_delete(
         );
     }
     if crud.soft_delete.is_none() && !file_refs_before_delete.is_empty() {
-        if let (Some(program), Some(storage_root)) = (validation_program, upload_storage_root) {
-            match file_storage::FileStorage::new(storage_root) {
+        if let (Some(program), Some(storage_config)) = (validation_program, upload_storage) {
+            match storage_config.open() {
                 Ok(storage) => {
                     let upload_tenant_id = tenant_context.map_or(0, |tenant| tenant.tenant_id);
                     for file_ref in file_refs_before_delete {
@@ -12230,7 +12254,7 @@ fn dispatch_crud_delete(
                             &file_ref,
                         ) {
                             Ok(false) => {
-                                if let Err(error) = storage.remove(upload_tenant_id, &file_ref) {
+                                if let Err(error) = storage.remove_upload(upload_tenant_id, &file_ref) {
                                     eprintln!("zelyra web: deleted record upload cleanup failed: {error}");
                                 }
                             }

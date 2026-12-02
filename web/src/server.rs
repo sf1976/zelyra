@@ -30,7 +30,7 @@ pub fn serve_app_listener(app: WebApp, listener: TcpListener) -> io::Result<()> 
             .any(|field| field.file_upload.is_some())
     });
     let _upload_activity_lock =
-        acquire_upload_activity_lock(app.upload_storage_root.as_deref(), uploads_enabled)?;
+        acquire_upload_activity_lock(app.upload_storage.as_ref(), uploads_enabled)?;
     let app = Arc::new(app);
     let active_connections = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
@@ -52,23 +52,20 @@ pub fn serve_app_listener(app: WebApp, listener: TcpListener) -> io::Result<()> 
 }
 
 fn acquire_upload_activity_lock(
-    storage_root: Option<&std::path::Path>,
+    storage: Option<&super::file_storage::UploadStorageConfig>,
     uploads_enabled: bool,
-) -> io::Result<Option<super::file_storage::StorageActivityLock>> {
+) -> io::Result<Option<Box<dyn super::file_storage::StorageActivityGuard>>> {
     if !uploads_enabled {
         return Ok(None);
     }
-    let root = storage_root.ok_or_else(|| {
+    let storage = storage.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "upload-enabled server has no private storage root",
         )
     })?;
-    let storage = super::file_storage::FileStorage::new(root)
-        .map_err(|error| io::Error::other(error.to_string()))?;
     storage
-        .acquire_server_lock()
-        .map(Some)
+        .acquire_server_guard()
         .map_err(|error| io::Error::other(error.to_string()))
 }
 
@@ -120,16 +117,17 @@ mod tests {
     fn server_lifetime_lock_blocks_maintenance_only_for_upload_apps() {
         let root = temporary_root();
         let storage = FileStorage::new(&root).expect("create private store");
+        let config = super::super::file_storage::UploadStorageConfig::LocalRoot(root.clone());
         let maintenance = storage
             .acquire_maintenance_lock()
             .expect("exclusive maintenance lock");
-        assert!(acquire_upload_activity_lock(Some(&root), true).is_err());
-        assert!(acquire_upload_activity_lock(Some(&root), false)
+        assert!(acquire_upload_activity_lock(Some(&config), true).is_err());
+        assert!(acquire_upload_activity_lock(Some(&config), false)
             .unwrap()
             .is_none());
         drop(maintenance);
 
-        let server = acquire_upload_activity_lock(Some(&root), true)
+        let server = acquire_upload_activity_lock(Some(&config), true)
             .unwrap()
             .expect("upload app holds shared lock");
         assert!(storage.acquire_maintenance_lock().is_err());
