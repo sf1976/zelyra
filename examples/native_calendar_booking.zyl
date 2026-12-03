@@ -328,16 +328,21 @@ fn reschedule_booking(tenant_id: TenantId, booking_id: Id, target_room_id: Id,
          Database(write: [booking_events, _zelyra_outbox]), Email
 {
     if ends_at <= starts_at { return Err("The booking interval must be non-empty") }
+    // Read the room hint before opening the write transaction. On MariaDB's
+    // default REPEATABLE READ isolation, taking this snapshot before waiting
+    // for a resource lock can make a later locking interval read fail with
+    // ERROR 1020 if a concurrent reservation commits first. The row is
+    // revalidated under lock below before any mutation.
+    candidate = sql_decode<BookingForReschedule[]>(sql<Int[]> {
+        SELECT room_id, starts_at, ends_at, units, customer_email, status FROM booking_events
+        WHERE tenant_id = :tenant_id AND id = :booking_id
+    })
+    if len(candidate) == 0 { return Err("The booking was not found") }
+    if candidate[0].status != "Confirmed" {
+        return Err("Only a confirmed booking can be rescheduled")
+    }
+    room_id = candidate[0].room_id
     transaction {
-        candidate = sql_decode<BookingForReschedule[]>(sql<Int[]> {
-            SELECT room_id, starts_at, ends_at, units, customer_email, status FROM booking_events
-            WHERE tenant_id = :tenant_id AND id = :booking_id
-        })
-        if len(candidate) == 0 { return Err("The booking was not found") }
-        if candidate[0].status != "Confirmed" {
-            return Err("Only a confirmed booking can be rescheduled")
-        }
-        room_id = candidate[0].room_id
         room_order = json_decode<Int>(json_encode(room_id))
         target_room_order = json_decode<Int>(json_encode(target_room_id))
         if room_id == target_room_id {
