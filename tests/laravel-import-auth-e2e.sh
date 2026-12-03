@@ -94,6 +94,10 @@ echo "[4/6] starting the generated authentication routes"
     >"${temporary}/server.log" 2>&1 &
 server_pid=$!
 for _ in $(seq 1 60); do
+    actual_url="$(sed -n 's/^Zelyra server listening on \(http:\/\/[^[:space:]]*\)$/\1/p' "${temporary}/server.log" | tail -n 1)"
+    if [[ -n "${actual_url}" ]]; then
+        base_url="${actual_url}"
+    fi
     status="$(curl --silent --output "${temporary}/login.html" --write-out '%{http_code}' "${base_url}/login" || true)"
     [[ "${status}" == "200" ]] && break
     if ! kill -0 "${server_pid}" 2>/dev/null; then

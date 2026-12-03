@@ -83,8 +83,37 @@ fn check_localizes_supported_names_and_preserves_structured_identity() {
     assert_eq!(english_diagnostic["span"], german_diagnostic["span"]);
     assert_eq!(english_diagnostic["file"], german_diagnostic["file"]);
 
+    let syntax_source = directory.join("syntax-error.zyl");
+    fs::write(
+        &syntax_source,
+        "fn main() { if true {} else if false print(\"x\") }\n",
+    )
+    .unwrap();
+    let syntax_path = syntax_source.to_str().unwrap();
+    let english = run(&["check", syntax_path, "--format=json"]);
+    let german = run(&["check", syntax_path, "--format=json", "--error-language=de"]);
+    assert!(!english.status.success());
+    assert!(!german.status.success());
+    let english: serde_json::Value = serde_json::from_slice(&english.stdout).unwrap();
+    let german: serde_json::Value = serde_json::from_slice(&german.stdout).unwrap();
+    let english_diagnostic = &english["diagnostics"][0];
+    let german_diagnostic = &german["diagnostics"][0];
+    assert_eq!(english_diagnostic["code"], "E-PARSE-001");
+    assert_eq!(german_diagnostic["code"], "E-PARSE-001");
+    assert_eq!(
+        english_diagnostic["message"],
+        "expected a block after `else if`; use `else if condition { ... }`"
+    );
+    assert_eq!(
+        german_diagnostic["message"],
+        "Nach `else if` wird ein Block erwartet; schreibe `else if Bedingung { ... }`"
+    );
+    assert_eq!(english_diagnostic["span"], german_diagnostic["span"]);
+    assert_eq!(english_diagnostic["file"], german_diagnostic["file"]);
+
     fs::remove_file(source).unwrap();
     fs::remove_file(typed_source).unwrap();
+    fs::remove_file(syntax_source).unwrap();
     fs::remove_dir(directory).unwrap();
 }
 
