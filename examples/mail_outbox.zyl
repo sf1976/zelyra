@@ -14,7 +14,9 @@ fn main() uses Email, Database(write) {
       "customer@example.test",
       "Your Zelyra order",
       "Your order has been recorded.",
-      "<p>Your order has been recorded.</p>"
+      "<p>Your order has been recorded.</p>",
+      "meeting.ics",
+      "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Zelyra//Outbox E2E//EN\r\nBEGIN:VEVENT\r\nUID:e2e-197@example.test\r\nDTSTAMP:20261203T120000Z\r\nDTSTART:20261204T120000Z\r\nDTEND:20261204T130000Z\r\nSUMMARY:Order follow-up\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
     )
   }
 }

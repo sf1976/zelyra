@@ -2833,8 +2833,9 @@ Datenbank-Backends. Ein ignorierter Live-CLI-Integrationstest und ein CI-Job
 prüfen explizites Setup, transaktionale Einreihung durch ein Zelyra-Programm
 und JSON-Inspektion in einer PostgreSQL-Wegwerfdatenbank. Der bestehende
 PostgreSQL-Outbox-Test deckt Worker-Wiederholung und Recovery ab; auch der
-vollständige lokale TLS-SMTP-Sink-Ablauf läuft jetzt gegen PostgreSQL. Das
-umfassendere E-Mail-Gate bleibt offen.
+vollständige lokale TLS-SMTP-Sink-Ablauf einschließlich zugestelltem `.ics`-
+Anhang läuft gegen MariaDB und PostgreSQL. Das umfassendere E-Mail-Gate bleibt
+offen.
 
 **1.9.7 öffentlicher HTTPS-Transport:** Der System-Connector bestand einen
 Live-Aufruf von `https://example.com/` mit geprüftem TLS und DNS-Pinning auf

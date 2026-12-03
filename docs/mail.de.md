@@ -175,15 +175,14 @@ Dadurch sind Duplikate möglich. Zelyra verwendet die stabile Outbox-Ereignis-ID
 als Nachrichten-ID. Das erleichtert die Diagnose, garantiert aber keine
 genau-einmalige Zustellung. Die Outbox ist keine allgemeine Queue-Plattform.
 
-Der lokale End-to-End-Test sendet nur an eine SMTP-Senke auf dem Loopback:
+Der SMTP-Ende-zu-Ende-Test sendet nur an eine Loopback-Senke und läuft in CI
+mit MariaDB und PostgreSQL. Er prüft Text/HTML, einen zugestellten `.ics`-
+Anhang, TLS-Ablehnung mit Retry, vertrauenswürdige Zustellung und Timeouts:
 
 ```sh
 DATABASE_URL=mariadb://user:password@127.0.0.1:3306/app \
   bash tests/mail-outbox-e2e.sh
 ```
-
-Der SMTP-Ende-zu-Ende-Test sendet ausschließlich an einen Loopback-Sink und
-wird in CI mit MariaDB und PostgreSQL ausgeführt.
 
 ## Serverseitige PDF-Dateien (1.0.7)
 

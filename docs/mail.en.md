@@ -165,8 +165,9 @@ duplicates are possible. Zelyra reuses the stable outbox event ID as the
 message ID; this helps diagnose duplicates but does not provide exactly-once
 delivery. The application must not treat the outbox as a general purpose queue.
 
-The local SMTP end-to-end test sends only to a loopback sink; CI runs it against
-both MariaDB and PostgreSQL:
+The SMTP end-to-end test sends only to a loopback sink and runs in CI against
+both MariaDB and PostgreSQL. It checks text/HTML, a delivered `.ics`
+attachment, TLS rejection/retry, trusted delivery, and timeout handling:
 
 ```sh
 DATABASE_URL=mariadb://user:password@127.0.0.1:3306/app \
