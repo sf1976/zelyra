@@ -281,7 +281,7 @@ impl<'program, 'services> Interpreter<'program, 'services> {
             // hide bookings committed while this call waited on the resource
             // row. READ COMMITTED gives the following locking read a fresh view.
             let isolation_query = zelyra_database::Query {
-                sql: "SHOW transaction_isolation".into(),
+                sql: "SELECT current_setting('transaction_isolation')".into(),
                 params: Vec::new(),
             };
             let isolation_result = self.execute_calendar_transaction_query(

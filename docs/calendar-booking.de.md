@@ -1,0 +1,93 @@
+# Beispiel für native Kalenderbuchungen (unveröffentlichter Zweig 1.9.7)
+
+Diese Anleitung beschreibt `examples/native_calendar_booking.zyl`. Das
+ausführbare, typisierte Beispiel verbindet die vorhandenen Kalenderbausteine
+zu einem Reservierungsablauf. Es ist noch keine allgemeine Kalender-API und
+noch nicht Bestandteil eines stabilen Releases.
+
+## Was das Beispiel zeigt
+
+- Explizite mandantengebundene Tabellen `booking_rooms`, `booking_windows` und
+  `booking_events`. Das Beispiel erzeugt kein verborgenes Schema.
+- Eine Buchung benötigt ein aktiviertes UTC-Zeitfenster, das den angefragten
+  Zeitraum vollständig enthält. Jedes Ereignis belegt eine Einheit der
+  persistierten positiven Raumkapazität.
+- `calendar_reserve_lock_intervals` sperrt den mandanteneigenen Raum und
+  überschneidende Ereignisse. Konfliktprüfung, Idempotenzsuche,
+  Kapazitätsprüfung und Einfügen laufen in derselben Transaktion. PostgreSQL
+  verwendet `READ COMMITTED`.
+- Der Anfrage-Schlüssel wird als SHA-256-Hash gespeichert, unterscheidet
+  Groß-/Kleinschreibung und ist auf 1–128 Zeichen begrenzt. Ein Payload-Hash
+  bindet ihn an Raum und UTC-Zeitraum. Derselbe Schlüssel mit derselben Anfrage
+  liefert erneut dieselbe ID; abweichende Eingaben werden abgelehnt. Ein Retry
+  einer stornierten Buchung liefert ihre ursprüngliche ID und aktiviert sie
+  nicht erneut.
+- `reserve_then_rollback` zeigt, dass ein Geschäftsfehler in einer äußeren
+  Transaktion auch Buchung und Idempotenzeintrag zurückrollt.
+- Mandantenabfragen und die Bindung an den Mandanten einer API-Sitzung werden
+  zur Laufzeit geprüft. Der Live-Abnahmetest prüft parallele Anfragen auf den
+  letzten Platz, Mandantenisolation, Wiederholungen, Stornierung und Rollback
+  mit MariaDB und PostgreSQL.
+
+Alle Pfade, die Buchungen anlegen, müssen dieselbe Ressourcensperre verwenden.
+Direkte SQL-Schreibzugriffe außerhalb dieser Anwendung nehmen nicht an dieser
+Koordination teil. Das Demo besitzt weder Authentifizierung noch HTTP-Endpunkt
+und darf nur mit einer Wegwerfdatenbank verwendet werden.
+
+## Mit einer Wegwerfdatenbank ausführen
+
+Verwende eine neue, leere Datenbank, die dir gehört. Diese Befehle dürfen nie
+auf Produktionsdaten zeigen. Die Datenbank wird über die bereits vorhandene
+CLI-Einstellung `ZELYRA_DATABASE_MAIN_URL` konfiguriert; für PostgreSQL ist die
+dokumentierte PostgreSQL-Engineoption zu setzen. Das Beispiel führt keine neue
+Umgebungsvariable ein.
+
+```sh
+cargo build --locked -p zelyra-cli
+export ZELYRA_DATABASE_MAIN_URL='mariadb://USER:PASSWORD@127.0.0.1:3306/EMPTY_DEMO_DB'
+./target/debug/zelyra check examples/native_calendar_booking.zyl
+./target/debug/zelyra db plan examples/native_calendar_booking.zyl
+```
+
+Prüfe den Plan für diese leere Demodatenbank. Wende ihn danach über den
+regulären Freigabeablauf für Migrationen an:
+
+```sh
+./target/debug/zelyra db apply examples/native_calendar_booking.zyl
+```
+
+Eine riskante Migrationsprüfung darf nicht umgangen werden. Die folgenden
+Befehle legen den synthetischen Mandanten `7`, Raum `11` und ein vierstündiges
+UTC-Zeitfenster am 01.01.2024 an. Doppelte Raum-IDs werden abgelehnt; führe die
+Befehle nur einmal in der Wegwerfdatenbank aus.
+
+```sh
+./target/debug/zelyra task run examples/native_calendar_booking.zyl prepare_demo --args '[7,11]'
+./target/debug/zelyra task run examples/native_calendar_booking.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request"]'
+./target/debug/zelyra task run examples/native_calendar_booking.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request"]'
+./target/debug/zelyra task run examples/native_calendar_booking.zyl occupied --args '[7,11,1704067200000,1704070800000]'
+```
+
+Beide `reserve`-Aufrufe geben dieselbe Buchungs-ID aus. Ein geänderter
+Zeitraum mit demselben Schlüssel erzeugt einen Fehler; ein anderer Schlüssel
+bei vollem Raum einen Kapazitätsfehler. Zeitstempel in den CLI-Argumenten sind
+Unix-Epoch-Millisekunden. Die Demo-Betreiberbefehle akzeptieren primitive
+JSON-Zahlen und konvertieren sie ausdrücklich in die nominalen Typen
+`TenantId`, `Id` und `Timestamp`. Anwendungsfunktionen behalten diese
+nominalen Typen bei; bei HTTP muss die Mandantenidentität aus der verifizierten
+Sitzung stammen.
+
+## Grenzen
+
+Der zustandsbehaftete Datenbank-Reservierungspfad wird mit der normalen
+AST-Runtime und echten MariaDB-/PostgreSQL-Treibern geprüft. Die deterministischen
+Datum-, Uhrzeit-, Dauer-, Zeitstempel-, Freifenster-, Kapazitäts-, Wochenfenster-
+und iCalendar-Helfer werden mit AST, MIR und Bytecode geprüft. Das ist keine
+Aussage, dass Datenbankeffekte auf MIR oder Bytecode laufen.
+
+Dieses Paket ist weiterhin teilweise umgesetzt. Das Beispiel enthält keine
+persistenten Wochenwiederholungen oder Datums-Ausnahmen, gewichteten Termine,
+Bestätigungs-/Umbuchungsabläufe, nativen Kalenderansichten, öffentlichen
+Buchungs-/Verwaltungs-Tokens, Benachrichtigungszustellung oder Synchronisierung
+mit externen Anbietern. Diese Punkte bleiben zusammen mit breiter Browser- und
+Upgrade-Abnahme Release-Gates.

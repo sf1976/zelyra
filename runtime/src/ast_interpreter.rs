@@ -81,7 +81,6 @@ pub(super) struct ProgramContext<'program> {
     pub(super) computed_column_functions: Vec<zelyra_ast::ComputedColumnFunction>,
     pub(super) view_definitions: HashMap<String, &'program ViewDef>,
     pub(super) storage_schema: Result<zelyra_database::Schema, Vec<zelyra_database::SchemaError>>,
-    pub(super) scoped_tables: Vec<String>,
     pub(super) tenant_requirements: Vec<zelyra_database::sql::TenantScopeRequirement>,
     pub(super) record_definitions: HashMap<String, &'program RecordDef>,
     pub(super) sql_record_definitions: HashMap<String, RecordDef>,
@@ -134,12 +133,6 @@ impl<'program> ProgramContext<'program> {
                 .map(|view| (view.name.clone(), view))
                 .collect(),
             storage_schema: zelyra_database::build_schema(program),
-            scoped_tables: program
-                .tables
-                .iter()
-                .filter(|table| table.tenant_scope.is_some())
-                .map(|table| table.name.clone())
-                .collect(),
             tenant_requirements: program
                 .tables
                 .iter()
@@ -190,7 +183,6 @@ impl<'program> ProgramContext<'program> {
                 database: None,
                 tables: Vec::new(),
             }),
-            scoped_tables: Vec::new(),
             tenant_requirements: Vec::new(),
             record_definitions,
             sql_record_definitions: HashMap::new(),

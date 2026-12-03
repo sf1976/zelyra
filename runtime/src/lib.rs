@@ -1427,22 +1427,7 @@ fn transaction_queries(
         };
         match &expression.kind {
             ExprKind::Sql { query, .. } => {
-                check_scoped_sql(query, &interpreter.program_context.scoped_tables).map_err(
-                    |message| RuntimeError {
-                        message,
-                        span: expression.span,
-                    },
-                )?;
-                let capability = sql_required_capability(query);
-                interpreter.require_runtime_capability(
-                    capability,
-                    "SQL access",
-                    expression.span,
-                )?;
-                queries.push(zelyra_database::Query {
-                    sql: query.clone(),
-                    params: query_parameters(query, env, expression.span)?,
-                });
+                queries.push(interpreter.prepare_checked_sql_query(query, env, expression.span)?);
             }
             ExprKind::Call { name, args, .. }
                 if name == "mail_queue_template" && allow_mail_queue =>

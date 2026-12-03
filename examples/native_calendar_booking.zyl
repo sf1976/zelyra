@@ -1,0 +1,183 @@
+// Native calendar primitives composed into one explicit database transaction.
+// This example creates no hidden schema and requires an operator-owned database.
+database main { engine: mariadb }
+type TenantId = Id
+
+table booking_rooms scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    capacity: Int required
+    enabled: Bool required default true
+    validate { capacity > 0: "Capacity must be positive" }
+}
+
+table booking_windows scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    room: booking_rooms required
+    starts_at: Timestamp required
+    ends_at: Timestamp required
+    enabled: Bool required default true
+    validate { ends_at > starts_at: "Availability must end after it starts" }
+}
+
+table booking_events scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    room: booking_rooms required
+    starts_at: Timestamp required
+    ends_at: Timestamp required
+    status: String(24) required default "Confirmed"
+    request_key_hash: String(64) required unique within tenant
+    request_hash: String(64) required
+    states status {
+        Confirmed -> Cancelled
+        Cancelled -> final
+    }
+    calendar RoomBookings {
+        resource: room
+        starts_at: starts_at
+        ends_at: ends_at
+        state: status
+        occupying_states: [Confirmed]
+    }
+    validate { ends_at > starts_at: "Booking must end after it starts" }
+}
+
+struct PriorBooking { id: Id request_hash: String }
+struct RoomCapacity { capacity: Int }
+struct BookingWindow { starts_at: Timestamp ends_at: Timestamp }
+
+fn reserve_booking(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
+                   ends_at: Timestamp, request_key: String) -> Result<Id, String>
+    uses Database(read: [booking_rooms, booking_windows, booking_events]),
+         Database(write: [booking_events])
+{
+    if len(request_key) == 0 || len(request_key) > 128 {
+        return Err("The idempotency key must contain 1 to 128 characters")
+    }
+    if ends_at <= starts_at { return Err("The booking interval must be non-empty") }
+    request_key_hash = hash_sha256(request_key)
+    request_hash = hash_sha256(json_encode((room_id, starts_at, ends_at)))
+    transaction {
+        busy = calendar_reserve_lock_intervals("RoomBookings", tenant_id, room_id, starts_at, ends_at)
+        prior = sql_decode<PriorBooking[]>(sql<Int[]> {
+            SELECT id, request_hash FROM booking_events
+            WHERE tenant_id = :tenant_id AND request_key_hash = :request_key_hash FOR UPDATE
+        })
+        if len(prior) > 0 {
+            if prior[0].request_hash != request_hash {
+                return Err("The idempotency key was already used for a different request")
+            }
+            return Ok(prior[0].id)
+        }
+        rooms = sql_decode<RoomCapacity[]>(sql<Int[]> {
+            SELECT capacity FROM booking_rooms
+            WHERE tenant_id = :tenant_id AND id = :room_id AND enabled = true FOR UPDATE
+        })
+        if len(rooms) != 1 { return Err("The resource is unavailable") }
+        windows = sql_decode<BookingWindow[]>(sql<Int[]> {
+            SELECT starts_at, ends_at FROM booking_windows
+            WHERE tenant_id = :tenant_id AND room_id = :room_id AND enabled = true
+              AND starts_at <= :starts_at AND ends_at >= :ends_at FOR UPDATE
+        })
+        if len(windows) == 0 { return Err("The interval is outside resource availability") }
+        match calendar_capacity_available_result(starts_at, ends_at, busy, rooms[0].capacity, 1) {
+            Ok(available) => {
+                if !available { return Err("The resource has no remaining capacity") }
+            }
+            Err(message) => { return Err(message) }
+        }
+        sql {
+            INSERT INTO booking_events (tenant_id, room_id, starts_at, ends_at, status, request_key_hash, request_hash)
+            VALUES (:tenant_id, :room_id, :starts_at, :ends_at, 'Confirmed', :request_key_hash, :request_hash)
+        }
+        booking_id = sql_decode<Id>(sql<Int> {
+            SELECT id FROM booking_events
+            WHERE tenant_id = :tenant_id AND request_key_hash = :request_key_hash
+        })
+        return Ok(booking_id)
+    }
+}
+
+// A caller may compose reservation with other business writes. Err rolls back
+// the outer transaction, including an otherwise successful nested reservation.
+fn reserve_then_rollback(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
+                         ends_at: Timestamp, request_key: String) -> Result<Id, String>
+    uses Database(read: [booking_rooms, booking_windows, booking_events]),
+         Database(write: [booking_events])
+{
+    transaction {
+        result = reserve_booking(tenant_id, room_id, starts_at, ends_at, request_key)
+        match result {
+            Ok(id) => { return Err("Business operation rejected after reservation") }
+            Err(message) => { return Err(message) }
+        }
+    }
+}
+
+fn occupied_bookings(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
+                     ends_at: Timestamp) -> Tuple<Timestamp, Timestamp>[]
+    uses Database(read: [booking_events])
+{
+    return calendar_occupied_intervals("RoomBookings", tenant_id, room_id, starts_at, ends_at)
+}
+
+fn main() {}
+
+// Operator CLI commands. prepare_demo inserts synthetic data and refuses
+// duplicate room IDs; run it only against an empty disposable demo database.
+command prepare_demo { handler: prepare_demo_cli }
+command reserve { handler: reserve_booking_cli }
+command occupied { handler: occupied_bookings_cli }
+
+fn prepare_demo(tenant_id: TenantId, room_id: Id)
+    uses Database(write: [booking_rooms, booking_windows])
+{
+    starts_at = json_decode<Timestamp>("1704067200000")
+    ends_at = json_decode<Timestamp>("1704081600000")
+    transaction {
+        sql {
+            INSERT INTO booking_rooms (id, tenant_id, capacity, enabled)
+            VALUES (:room_id, :tenant_id, 1, true)
+        }
+        sql {
+            INSERT INTO booking_windows (tenant_id, room_id, starts_at, ends_at, enabled)
+            VALUES (:tenant_id, :room_id, :starts_at, :ends_at, true)
+        }
+    }
+}
+
+// CLI JSON intentionally does not erase nominal Id types. These operator-only
+// adapters make the conversion explicit; HTTP handlers use verified tenants.
+fn prepare_demo_cli(tenant_number: Int, room_number: Int)
+    uses Database(write: [booking_rooms, booking_windows])
+{
+    tenant_id = json_decode<TenantId>(json_encode(tenant_number))
+    room_id = json_decode<Id>(json_encode(room_number))
+    prepare_demo(tenant_id, room_id)
+}
+
+fn reserve_booking_cli(tenant_number: Int, room_number: Int, start_millis: Int,
+                       end_millis: Int, request_key: String)
+    uses Database(read: [booking_rooms, booking_windows, booking_events]),
+         Database(write: [booking_events])
+{
+    tenant_id = json_decode<TenantId>(json_encode(tenant_number))
+    room_id = json_decode<Id>(json_encode(room_number))
+    starts_at = json_decode<Timestamp>(json_encode(start_millis))
+    ends_at = json_decode<Timestamp>(json_encode(end_millis))
+    result = reserve_booking(tenant_id, room_id, starts_at, ends_at, request_key)
+    assert_ok(result)
+    print(json_encode(result))
+}
+
+fn occupied_bookings_cli(tenant_number: Int, room_number: Int, start_millis: Int, end_millis: Int)
+    uses Database(read: [booking_events])
+{
+    tenant_id = json_decode<TenantId>(json_encode(tenant_number))
+    room_id = json_decode<Id>(json_encode(room_number))
+    starts_at = json_decode<Timestamp>(json_encode(start_millis))
+    ends_at = json_decode<Timestamp>(json_encode(end_millis))
+    print(json_encode(occupied_bookings(tenant_id, room_id, starts_at, ends_at)))
+}

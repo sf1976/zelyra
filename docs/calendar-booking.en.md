@@ -1,0 +1,87 @@
+# Native calendar booking example (unreleased 1.9.7 branch)
+
+This guide documents `examples/native_calendar_booking.zyl`. It is a runnable,
+typed example that composes the current calendar primitives into a reservation
+flow. It is not a general-purpose calendar API and is not included in a stable
+release yet.
+
+## What the example demonstrates
+
+- Explicit tenant-scoped `booking_rooms`, `booking_windows`, and
+  `booking_events` tables. The example creates no hidden tables.
+- A reservation requires one enabled UTC availability window to contain the
+  requested interval. Each event consumes one unit of the room's persisted
+  positive capacity.
+- `calendar_reserve_lock_intervals` locks the tenant-owned room and overlapping
+  events. The conflict check, idempotency lookup, capacity check, and insert run
+  in the same transaction. PostgreSQL uses `READ COMMITTED`.
+- A request key is stored as a SHA-256 hash, is case-sensitive, and is limited
+  to 1–128 characters. The request payload hash binds it to the room and UTC
+  interval. Repeating the same key and payload returns the original ID;
+  reusing it for different input fails. A retry of a cancelled booking returns
+  its original ID and does not reactivate it.
+- `reserve_then_rollback` demonstrates that an outer business error rolls back
+  the nested reservation and its idempotency record.
+- Tenant-scoped queries and API-session tenant binding are checked by the
+  runtime. The live acceptance test exercises concurrent last-slot requests,
+  tenant isolation, duplicate retries, cancellation, and rollback on MariaDB
+  and PostgreSQL.
+
+All code paths that create reservations must use the same resource-row lock.
+Writers that bypass this application and issue direct SQL are outside this
+coordination guarantee. The demo has no authentication or HTTP endpoint and
+must be used only with a disposable database.
+
+## Run against a disposable database
+
+Use a fresh, empty database that you own. Never point these commands at
+production data. Configure the database through the CLI's existing
+`ZELYRA_DATABASE_MAIN_URL` setting; use the documented PostgreSQL engine option
+when connecting to PostgreSQL. The example introduces no environment setting.
+
+```sh
+cargo build --locked -p zelyra-cli
+export ZELYRA_DATABASE_MAIN_URL='mariadb://USER:PASSWORD@127.0.0.1:3306/EMPTY_DEMO_DB'
+./target/debug/zelyra check examples/native_calendar_booking.zyl
+./target/debug/zelyra db plan examples/native_calendar_booking.zyl
+```
+
+Review the plan against that empty demo database, then apply it using the
+project's normal migration approval flow:
+
+```sh
+./target/debug/zelyra db apply examples/native_calendar_booking.zyl
+```
+
+Do not bypass a risky migration review. The following commands create synthetic
+tenant `7`, room `11`, and a four-hour UTC availability window on 2024-01-01.
+They refuse duplicate room IDs; run them only once in the disposable database.
+
+```sh
+./target/debug/zelyra task run examples/native_calendar_booking.zyl prepare_demo --args '[7,11]'
+./target/debug/zelyra task run examples/native_calendar_booking.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request"]'
+./target/debug/zelyra task run examples/native_calendar_booking.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request"]'
+./target/debug/zelyra task run examples/native_calendar_booking.zyl occupied --args '[7,11,1704067200000,1704070800000]'
+```
+
+The two `reserve` calls print the same booking ID. A changed interval with the
+same key returns an error; a different key for an already-full room returns a
+capacity error. Timestamps in the CLI arguments are Unix epoch milliseconds.
+The demo operator commands accept primitive JSON numbers and perform explicit
+conversions to the nominal `TenantId`, `Id`, and `Timestamp` types. Application
+functions keep those nominal types; HTTP tenant identity must come from the
+verified session.
+
+## Boundaries
+
+The example's effectful database reservation path is exercised through the
+normal AST runtime and real MariaDB/PostgreSQL drivers. The deterministic date,
+time, duration, timestamp, free-window, capacity, weekly-window, and iCalendar
+helpers are checked through AST, MIR, and bytecode. This does not claim that
+database effects run on MIR or bytecode.
+
+This package is still partial. The example does not provide persisted weekly
+recurrence or date exceptions, weighted events, confirmation/rescheduling
+workflows, native calendar views, public booking/management tokens, notification
+delivery, or external provider synchronization. Those remain release-gate
+requirements alongside broader browser and upgrade acceptance.

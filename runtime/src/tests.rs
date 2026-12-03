@@ -2394,7 +2394,7 @@ fn main() {}
             let queries = Arc::clone(&self.queries);
             let postgres_isolation = self.postgres_isolation.clone();
             let mut query_executor = move |query: &zelyra_database::Query| {
-                if query.sql == "SHOW transaction_isolation" {
+                if query.sql == "SELECT current_setting('transaction_isolation')" {
                     return Ok(zelyra_database::QueryResult {
                         columns: vec!["transaction_isolation".into()],
                         rows: vec![vec![postgres_isolation.clone()]],

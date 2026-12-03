@@ -122,6 +122,11 @@ pub fn is_pure_builtin(name: &str) -> bool {
             | "dedup"
             | "date_add_days"
             | "date_diff_days"
+            | "date"
+            | "time"
+            | "duration_ms"
+            | "timestamp_add_result"
+            | "timestamp_difference_result"
             | "resolve_local_datetime_result"
             | "calendar_free_windows_result"
             | "calendar_capacity_available_result"
@@ -164,6 +169,40 @@ pub fn execute_pure_builtin(
     span: Span,
 ) -> Result<Value, RuntimeError> {
     match name {
+        "date" | "time" | "duration_ms" => {
+            let [value] = arguments.as_slice() else {
+                return Err(builtin_error(span, format!("{name} expects exactly one argument")));
+            };
+            match (name, value) {
+                ("date", Value::String(value)) if valid_date(value) => Ok(Value::Date(value.clone())),
+                ("time", Value::String(value)) if valid_time(value) => Ok(Value::Time(value.clone())),
+                ("duration_ms", Value::Int(value)) => Ok(Value::Duration(*value)),
+                ("date" | "time", Value::String(value)) => Err(builtin_error(span, format!(
+                    "{name} received invalid value `{value}`; expected {}",
+                    if name == "date" { "YYYY-MM-DD" } else { "HH:MM:SS" }
+                ))),
+                _ => Err(builtin_error(span, format!("{name} expects {}, found {}",
+                    if name == "duration_ms" { "Int" } else { "String" }, value.ty()))),
+            }
+        }
+        "timestamp_add_result" | "timestamp_difference_result" => {
+            let [left, right] = arguments.as_slice() else {
+                return Err(builtin_error(span, format!("{name} expects two arguments and no type arguments")));
+            };
+            let result = match (name, left, right) {
+                ("timestamp_add_result", Value::Timestamp(timestamp), Value::Duration(duration)) => timestamp
+                    .checked_add(*duration)
+                    .filter(|value| timestamp_bounds_millis().is_some_and(|(min, max)| (min..=max).contains(value)))
+                    .map(Value::Timestamp)
+                    .ok_or_else(|| "timestamp arithmetic is outside years 0001 through 9999".to_owned()),
+                ("timestamp_difference_result", Value::Timestamp(end), Value::Timestamp(start)) => end
+                    .checked_sub(*start).map(Value::Duration).ok_or_else(|| "timestamp difference overflow".to_owned()),
+                ("timestamp_add_result", _, _) => Err("timestamp_add_result expects Timestamp and Duration".to_owned()),
+                _ => Err("timestamp_difference_result expects two Timestamps".to_owned()),
+            };
+            Ok(Value::Result(result.map(Box::new).map_err(|message| Box::new(Value::String(message)))))
+        }
+
         "calendar_free_windows_result" if arguments.len() == 5 => {
             let [Value::Timestamp(window_start), Value::Timestamp(window_end), Value::Array(busy), Value::Duration(buffer_before), Value::Duration(buffer_after)] = arguments.as_slice() else {
                 return Err(builtin_error(

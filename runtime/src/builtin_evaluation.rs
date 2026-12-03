@@ -60,7 +60,11 @@ impl<'program, 'services> Interpreter<'program, 'services> {
                 .iter()
                 .map(|argument| self.eval(argument, env))
                 .collect::<Result<Vec<_>, _>>()?;
-            return execute_pure_builtin(name, values, span);
+            let value_span = match (name, args) {
+                ("date" | "time" | "duration_ms", [argument]) => argument.span,
+                _ => span,
+            };
+            return execute_pure_builtin(name, values, value_span);
         }
         if matches!(
             name,
@@ -1377,43 +1381,6 @@ impl<'program, 'services> Interpreter<'program, 'services> {
                         .map(Value::Int)
                         .ok_or_else(|| "date difference overflow".to_owned()),
                     _ => Err("date_days_between_result expects two Dates".to_owned()),
-                }
-            };
-            Ok(Value::Result(
-                result
-                    .map(Box::new)
-                    .map_err(|message| Box::new(Value::String(message))),
-            ))
-        } else if matches!(name, "timestamp_add_result" | "timestamp_difference_result") {
-            if !type_args.is_empty() || args.len() != 2 {
-                return Err(self.runtime_error(
-                    span,
-                    format!("{name} expects two arguments and no type arguments"),
-                ));
-            }
-            let left = self.eval(&args[0], env)?;
-            let right = self.eval(&args[1], env)?;
-            let result = if name == "timestamp_add_result" {
-                match (left, right) {
-                    (Value::Timestamp(timestamp), Value::Duration(duration)) => timestamp
-                        .checked_add(duration)
-                        .filter(|value| {
-                            timestamp_bounds_millis()
-                                .is_some_and(|(min, max)| (min..=max).contains(value))
-                        })
-                        .map(Value::Timestamp)
-                        .ok_or_else(|| {
-                            "timestamp arithmetic is outside years 0001 through 9999".to_owned()
-                        }),
-                    _ => Err("timestamp_add_result expects Timestamp and Duration".to_owned()),
-                }
-            } else {
-                match (left, right) {
-                    (Value::Timestamp(end), Value::Timestamp(start)) => end
-                        .checked_sub(start)
-                        .map(Value::Duration)
-                        .ok_or_else(|| "timestamp difference overflow".to_owned()),
-                    _ => Err("timestamp_difference_result expects two Timestamps".to_owned()),
                 }
             };
             Ok(Value::Result(

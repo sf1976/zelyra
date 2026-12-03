@@ -214,7 +214,14 @@ isolation levels are rejected to prevent a stale snapshot. A pure
 capacity, with each event counting as one unit; persistent and weighted
 capacity data still need implementation. Persistent schedules, complete atomic
 booking with idempotency, views, public tokens, and provider adapters remain
-open. `calendar_icalendar_result` renders caller-authorized UTC event tuples
+open. The runnable typed example now composes persisted enabled UTC windows,
+positive room capacity, that lock, tenant checks and hashed idempotency into
+one transactional reservation. Live concurrency, same-key retry, cancellation
+and rollback cases pass on MariaDB/PostgreSQL. This example does not complete
+the calendar feature: persistent recurrence/exceptions, weighted capacity,
+confirmation/rescheduling, views, public tokens, notifications, provider
+adapters and browser acceptance remain open. `calendar_icalendar_result`
+renders caller-authorized UTC event tuples
 into bounded RFC 5545 text with escaped TEXT values and 75-octet UTF-8-safe
 folding; endpoint authorization and feed-token lifecycle remain open.
 

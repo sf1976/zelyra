@@ -232,7 +232,15 @@ Transaktionssnapshots abgewiesen. `calendar_capacity_available_result` prüft
 übergebene Intervalle gegen eine Kapazität, wobei jedes Ereignis eine Einheit
 zählt; persistierte und gewichtete Kapazitätsdaten fehlen noch. Persistente
 Wochenpläne/Ausnahmen, vollständige atomare Buchung mit Idempotenz, Ansichten,
-öffentliche Tokens und Provideradapter bleiben offen. `calendar_icalendar_result`
+öffentliche Tokens und Provideradapter bleiben offen. Das ausführbare
+typisierte Beispiel verbindet nun persistierte, aktivierte UTC-Zeitfenster,
+positive Raumkapazität, diese Sperre, Mandantenprüfung und gehashte Idempotenz
+in einer Transaktion. Live-Fälle zu Nebenläufigkeit, gleichem Retry-Schlüssel,
+Stornierung und Rollback bestehen auf MariaDB/PostgreSQL. Damit ist der
+Kalender noch nicht vollständig: persistente Wiederholungen/Ausnahmen,
+gewichtete Kapazität, Bestätigung/Umbuchung, Ansichten, öffentliche Tokens,
+Benachrichtigungen, Provideradapter und Browserabnahme bleiben offen.
+`calendar_icalendar_result`
 rendert autorisierte UTC-Ereignistupel als begrenzten RFC-5545-Text mit
 escaped TEXT-Werten und UTF-8-sicherer 75-Oktett-Faltung; API-Autorisierung und
 Feed-Token-Lebenszyklus fehlen weiterhin.

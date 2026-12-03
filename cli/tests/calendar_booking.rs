@@ -1,0 +1,543 @@
+//! Calendar compiler integration and real-backend reservation acceptance.
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::{Arc, Barrier},
+    thread,
+};
+use zelyra_database::QueryValue;
+use zelyra_runtime::{execute_api_function_with_capabilities_and_policies, RuntimeError, Value};
+
+fn binary() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_zelyra"))
+}
+fn run(arguments: &[&str]) -> Output {
+    Command::new(binary()).args(arguments).output().unwrap()
+}
+fn temporary_directory(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("zelyra-calendar-{}-{name}", std::process::id()))
+}
+
+#[test]
+fn native_calendar_builtins_reach_the_cli_and_pure_backends() {
+    let example = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../examples/native_calendar_booking.zyl"
+    );
+    let checked = run(&["check", example]);
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let directory = temporary_directory("calendar-cli-backends");
+    fs::create_dir_all(&directory).unwrap();
+    let entry = directory.join("main.zyl");
+    fs::write(&entry, r#"
+        fn day() -> Date {
+            return date("2024-01-01")
+        }
+        fn clock(text: String) -> Time {
+            return time(text)
+        }
+        fn stamp(text: String) -> Result<Timestamp, String> {
+            return resolve_local_datetime_result(day(), clock(text), "UTC", "reject")
+        }
+        fn verify(start: Timestamp, end: Timestamp) {
+            zero = duration_ms(0)
+            assert_eq(timestamp_difference_result(end, start), Ok(duration_ms(3600000)))
+            assert_eq(timestamp_add_result(start, duration_ms(3600000)), Ok(end))
+            busy: List<Tuple<Timestamp, Timestamp>> = []
+            rules: List<Tuple<Int, Time, Time>> = [(1, clock("00:00:00"), clock("01:00:00"))]
+            exceptions: List<Tuple<Date, List<Tuple<Time, Time>>>> = []
+            events: List<Tuple<String, Timestamp, Timestamp, String, String>> = [("one@example.test", start, end, "Appointment", "Details")]
+            print(is_ok(resolve_local_datetime_result(day(), clock("00:00:00"), "UTC", "reject")))
+            print(is_ok(calendar_free_windows_result(start, end, busy, zero, zero)))
+            print(is_ok(calendar_capacity_available_result(start, end, busy, 1, 1)))
+            print(is_ok(calendar_weekly_windows_result(start, end, "UTC", rules, exceptions, "reject")))
+            print(is_ok(calendar_icalendar_result(events, start)))
+        }
+        fn main() {
+            match stamp("00:00:00") {
+                Ok(start) => {
+                    match stamp("01:00:00") {
+                        Ok(end) => { verify(start, end) }
+                        Err(reason) => { print(reason) }
+                    }
+                }
+                Err(reason) => { print(reason) }
+            }
+        }
+    "#).unwrap();
+    for backend in ["ast", "mir", "bytecode"] {
+        let result = run(&["run", entry.to_str().unwrap(), "--backend", backend]);
+        assert!(
+            result.status.success(),
+            "{backend}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&result.stdout),
+            "true\ntrue\ntrue\ntrue\ntrue\n",
+            "{backend}"
+        );
+    }
+    for (constructor, ty, invalid) in [("date", "Date", "2024-02-30"), ("time", "Time", "24:00:00")]
+    {
+        fs::write(&entry, format!("fn make(value: String) -> {ty} {{ return {constructor}(value) }}\nfn main() {{ print(make(\"{invalid}\")) }}\n")).unwrap();
+        for backend in ["ast", "mir", "bytecode"] {
+            let result = run(&["run", entry.to_str().unwrap(), "--backend", backend]);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(!result.status.success(), "{constructor} on {backend}");
+            assert!(
+                stderr.contains("E-RUNTIME-001") && stderr.contains("received invalid value"),
+                "{backend}: {stderr}"
+            );
+        }
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+struct CalendarFixture {
+    url: String,
+    program: Arc<zelyra_ast::Program>,
+    postgres: bool,
+}
+
+impl CalendarFixture {
+    fn open() -> Self {
+        let url = std::env::var("ZELYRA_TEST_DATABASE_URL")
+            .expect("set disposable calendar database URL");
+        let parsed = url::Url::parse(&url).unwrap();
+        assert_eq!(
+            parsed.path(),
+            "/zelyra_calendar197_test",
+            "refuse a non-test database"
+        );
+        assert!(matches!(
+            parsed.scheme(),
+            "mariadb" | "mysql" | "postgres" | "postgresql"
+        ));
+        let postgres = zelyra_database::is_postgres_url(&url);
+        let source = include_str!("../../examples/native_calendar_booking.zyl");
+        let source = if postgres {
+            source.replace("engine: mariadb", "engine: postgres")
+        } else {
+            source.to_owned()
+        };
+        let source = source
+            + r#"
+            fn batch_tenants(first: TenantId, second: TenantId) uses Database(write: [booking_rooms]) {
+                transaction {
+                    sql { INSERT INTO booking_rooms (id, tenant_id, capacity, enabled) VALUES (20, :first, 1, true) }
+                    sql { INSERT INTO booking_rooms (id, tenant_id, capacity, enabled) VALUES (21, :second, 1, true) }
+                }
+            }
+        "#;
+        let program = zelyra_parser::parse(&zelyra_lexer::lex(&source).unwrap()).unwrap();
+        zelyra_runtime::check(&program).unwrap();
+        zelyra_runtime::check_capabilities(&program).unwrap();
+        let fixture = Self {
+            url,
+            program: Arc::new(program),
+            postgres,
+        };
+        fixture.cleanup();
+        fixture.apply(
+            &zelyra_database::build_schema(&fixture.program)
+                .unwrap()
+                .create_sql(),
+        );
+        fixture.apply("INSERT INTO booking_rooms (id, tenant_id, capacity, enabled) VALUES (11, 7, 1, true), (12, 7, 1, true), (13, 7, 1, true), (14, 7, 2, true), (15, 7, 1, true), (16, 7, 1, true), (99, 9, 1, true)");
+        for (room, tenant) in [
+            (11, 7),
+            (12, 7),
+            (13, 7),
+            (14, 7),
+            (15, 7),
+            (16, 7),
+            (99, 9),
+        ] {
+            fixture.query("INSERT INTO booking_windows (tenant_id, room_id, starts_at, ends_at, enabled) VALUES (:tenant, :room, :start, :end, true)", vec![
+                ("tenant".into(), QueryValue::Int(tenant)), ("room".into(), QueryValue::Int(room)),
+                ("start".into(), QueryValue::Timestamp(START)), ("end".into(), QueryValue::Timestamp(START + 4 * HOUR)),
+            ]);
+        }
+        fixture
+    }
+
+    fn apply(&self, sql: &str) {
+        if self.postgres {
+            zelyra_database::apply_postgres(&self.url, sql).unwrap();
+        } else {
+            zelyra_database::apply_mariadb(&self.url, sql).unwrap();
+        }
+    }
+    fn query(&self, sql: &str, params: Vec<(String, QueryValue)>) -> zelyra_database::QueryResult {
+        zelyra_database::execute_query(&self.url, sql, params).unwrap()
+    }
+    fn cleanup(&self) {
+        self.apply("DROP TABLE IF EXISTS booking_events; DROP TABLE IF EXISTS booking_windows; DROP TABLE IF EXISTS booking_rooms;");
+    }
+    fn count(&self, room: i64) -> i64 {
+        self.query(
+            "SELECT COUNT(*) FROM booking_events WHERE room_id = :room",
+            vec![("room".into(), QueryValue::Int(room))],
+        )
+        .rows[0][0]
+            .parse()
+            .unwrap()
+    }
+    fn call(
+        &self,
+        name: &str,
+        tenant: i64,
+        room: i64,
+        range: (i64, i64),
+        key: &str,
+        session: Option<i64>,
+    ) -> Result<Value, RuntimeError> {
+        execute_api_function_with_capabilities_and_policies(
+            &self.program,
+            name,
+            vec![
+                Value::Int(tenant),
+                Value::Int(room),
+                Value::Timestamp(range.0),
+                Value::Timestamp(range.1),
+                Value::String(key.into()),
+            ],
+            Some(&self.url),
+            None,
+            None,
+            session,
+        )
+    }
+    fn reserve(&self, room: i64, key: &str) -> Value {
+        self.call(
+            "reserve_booking",
+            7,
+            room,
+            (START, START + HOUR),
+            key,
+            Some(7),
+        )
+        .unwrap()
+    }
+    fn race(&self, room: i64, same_key: bool) -> Vec<Value> {
+        let gate = Arc::new(Barrier::new(6));
+        thread::scope(|scope| {
+            let handles = (0..6)
+                .map(|index| {
+                    let gate = Arc::clone(&gate);
+                    scope.spawn(move || {
+                        gate.wait();
+                        let key = if same_key {
+                            "same-request".into()
+                        } else {
+                            format!("race-{room}-{index}")
+                        };
+                        self.reserve(room, &key)
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        })
+    }
+}
+
+impl Drop for CalendarFixture {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            self.cleanup();
+        }
+    }
+}
+
+const START: i64 = 1_704_067_200_000;
+const HOUR: i64 = 3_600_000;
+fn booking_id(value: &Value) -> Option<i64> {
+    match value {
+        Value::Result(Ok(id)) => match **id {
+            Value::Int(id) => Some(id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+fn assert_denied(value: Value) {
+    assert!(matches!(value, Value::Result(Err(_))), "{value:?}");
+}
+
+#[test]
+#[ignore = "requires disposable MariaDB/PostgreSQL database zelyra_calendar197_test"]
+fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
+    let fixture = CalendarFixture::open();
+    let first = fixture.reserve(11, "first");
+    assert!(booking_id(&first).is_some(), "{first:?}");
+    assert_eq!(fixture.reserve(11, "first"), first);
+    assert_eq!(fixture.count(11), 1);
+    assert_denied(
+        fixture
+            .call(
+                "reserve_booking",
+                7,
+                11,
+                (START, START + HOUR / 2),
+                "first",
+                Some(7),
+            )
+            .unwrap(),
+    );
+    assert_denied(fixture.reserve(11, "full"));
+    assert_eq!(fixture.count(11), 1);
+    for session in [None, Some(9)] {
+        assert!(fixture
+            .call(
+                "reserve_booking",
+                7,
+                11,
+                (START, START + HOUR),
+                "forged",
+                session
+            )
+            .is_err());
+    }
+    assert!(fixture
+        .call(
+            "reserve_booking",
+            7,
+            99,
+            (START, START + HOUR),
+            "foreign-room",
+            Some(7)
+        )
+        .is_err());
+    assert_eq!(fixture.count(99), 0);
+    assert_denied(
+        fixture
+            .call(
+                "reserve_booking",
+                7,
+                12,
+                (START - HOUR, START),
+                "outside",
+                Some(7),
+            )
+            .unwrap(),
+    );
+    fixture.apply("UPDATE booking_rooms SET enabled = false WHERE id = 12");
+    assert_denied(fixture.reserve(12, "disabled"));
+    fixture.apply("UPDATE booking_rooms SET enabled = true WHERE id = 12");
+    assert_denied(
+        fixture
+            .call(
+                "reserve_then_rollback",
+                7,
+                12,
+                (START, START + HOUR),
+                "rollback",
+                Some(7),
+            )
+            .unwrap(),
+    );
+    assert_eq!(fixture.count(12), 0);
+    assert!(booking_id(&fixture.reserve(12, "rollback")).is_some());
+    assert_eq!(fixture.count(12), 1);
+
+    let last_slot = fixture.race(13, false);
+    assert_eq!(
+        last_slot
+            .iter()
+            .filter(|value| booking_id(value).is_some())
+            .count(),
+        1,
+        "{last_slot:?}"
+    );
+    assert_eq!(fixture.count(13), 1);
+    let capacity_two = fixture.race(14, false);
+    assert_eq!(
+        capacity_two
+            .iter()
+            .filter(|value| booking_id(value).is_some())
+            .count(),
+        2,
+        "{capacity_two:?}"
+    );
+    assert_eq!(fixture.count(14), 2);
+    let repeated = fixture.race(15, true);
+    assert!(booking_id(&repeated[0]).is_some(), "{repeated:?}");
+    assert!(
+        repeated.iter().all(|value| value == &repeated[0]),
+        "{repeated:?}"
+    );
+    assert_eq!(fixture.count(15), 1);
+    assert!(booking_id(
+        &fixture
+            .call(
+                "reserve_booking",
+                7,
+                13,
+                (START + HOUR, START + 2 * HOUR),
+                "adjacent",
+                Some(7)
+            )
+            .unwrap()
+    )
+    .is_some());
+    fixture.apply(
+        "UPDATE booking_events SET status = 'Cancelled' WHERE tenant_id = 7 AND room_id = 11",
+    );
+    assert!(booking_id(&fixture.reserve(11, "after-cancel")).is_some());
+    assert_eq!(fixture.count(11), 2);
+    let upper = fixture
+        .call(
+            "reserve_booking",
+            7,
+            14,
+            (START + HOUR, START + 2 * HOUR),
+            "CASE",
+            Some(7),
+        )
+        .unwrap();
+    let lower = fixture
+        .call(
+            "reserve_booking",
+            7,
+            14,
+            (START + HOUR, START + 2 * HOUR),
+            "case",
+            Some(7),
+        )
+        .unwrap();
+    assert!(booking_id(&upper).is_some() && booking_id(&lower).is_some());
+    assert_ne!(
+        upper, lower,
+        "Opaque request keys retain their case-sensitive identity"
+    );
+
+    let batch = |second| {
+        execute_api_function_with_capabilities_and_policies(
+            &fixture.program,
+            "batch_tenants",
+            vec![Value::Int(7), Value::Int(second)],
+            Some(&fixture.url),
+            None,
+            None,
+            Some(7),
+        )
+    };
+    assert!(
+        batch(9).is_err(),
+        "A batch cannot write for a different verified tenant"
+    );
+    assert_eq!(
+        fixture
+            .query(
+                "SELECT COUNT(*) FROM booking_rooms WHERE id IN (20, 21)",
+                vec![]
+            )
+            .rows[0][0],
+        "0",
+        "A rejected later statement must leave no earlier write"
+    );
+    batch(7).unwrap();
+    assert_eq!(
+        fixture
+            .query(
+                "SELECT COUNT(*) FROM booking_rooms WHERE id IN (20, 21) AND tenant_id = 7",
+                vec![]
+            )
+            .rows[0][0],
+        "2"
+    );
+    let directory = temporary_directory("calendar-live-cli");
+    fs::create_dir_all(&directory).unwrap();
+    let entry = directory.join("main.zyl");
+    let source = include_str!("../../examples/native_calendar_booking.zyl");
+    let source = if fixture.postgres {
+        source.replace("engine: mariadb", "engine: postgres")
+    } else {
+        source.to_owned()
+    };
+    let source = source.replace("fn main() {}", r#"
+        fn main() uses Database(read: [booking_rooms, booking_windows, booking_events]), Database(write: [booking_events]) {
+            tenant = json_decode<TenantId>("7")
+            room_id = json_decode<Id>("16")
+            start = json_decode<Timestamp>("1704067200000")
+            end = json_decode<Timestamp>("1704070800000")
+            first = reserve_booking(tenant, room_id, start, end, "cli-request")
+            assert_ok(first)
+            assert_eq(first, reserve_booking(tenant, room_id, start, end, "cli-request"))
+            print("PASS native calendar CLI reservation")
+        }
+    "#);
+    fs::write(&entry, source).unwrap();
+    let result = Command::new(binary())
+        .args(["run", entry.to_str().unwrap()])
+        .env("ZELYRA_DATABASE_MAIN_URL", &fixture.url)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&result.stdout).contains("PASS native calendar CLI reservation")
+    );
+    assert_eq!(fixture.count(16), 1);
+    let source = include_str!("../../examples/native_calendar_booking.zyl");
+    let source = if fixture.postgres {
+        source.replace("engine: mariadb", "engine: postgres")
+    } else {
+        source.to_owned()
+    };
+    fs::write(&entry, source).unwrap();
+    let arguments = "[7,17]";
+    let prepared = Command::new(binary())
+        .args([
+            "task",
+            "run",
+            entry.to_str().unwrap(),
+            "prepare_demo",
+            "--args",
+            arguments,
+        ])
+        .env("ZELYRA_DATABASE_MAIN_URL", &fixture.url)
+        .output()
+        .unwrap();
+    assert!(
+        prepared.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prepared.stderr)
+    );
+    let arguments = "[7,17,1704067200000,1704070800000,\"task-request\"]";
+    for _ in 0..2 {
+        let reserved = Command::new(binary())
+            .args([
+                "task",
+                "run",
+                entry.to_str().unwrap(),
+                "reserve",
+                "--args",
+                arguments,
+            ])
+            .env("ZELYRA_DATABASE_MAIN_URL", &fixture.url)
+            .output()
+            .unwrap();
+        assert!(
+            reserved.status.success(),
+            "{}",
+            String::from_utf8_lossy(&reserved.stderr)
+        );
+    }
+    assert_eq!(fixture.count(17), 1);
+    fs::remove_dir_all(directory).unwrap();
+    // A retry never reactivates a cancelled original booking.
+    assert_eq!(fixture.reserve(11, "first"), first);
+}

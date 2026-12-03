@@ -254,6 +254,16 @@ jobs:
             cargo test --locked -p zelyra-cli --test machine_interfaces scoped_sql_reads_and_writes_preserve_tenant_boundaries_on_live_databases -- --ignored --exact
           ZELYRA_TEST_DATABASE_URL=postgresql://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_tenant_sql_ci \
             cargo test --locked -p zelyra-cli --test machine_interfaces scoped_sql_reads_and_writes_preserve_tenant_boundaries_on_live_databases -- --ignored --exact
+      - name: Verify native calendar reservations on MariaDB and PostgreSQL
+        run: |
+          MYSQL_PWD=root mariadb --host=127.0.0.1 --user=root --execute='CREATE DATABASE zelyra_calendar197_test'
+          PGPASSWORD=zelyra_ci psql --host=127.0.0.1 --username=zelyra_ci --dbname=zelyra_ci --command='CREATE DATABASE zelyra_calendar197_test'
+          for zelyra_calendar_test_url in \
+            mariadb://root:root@127.0.0.1:3306/zelyra_calendar197_test \
+            postgresql://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_calendar197_test; do
+            ZELYRA_TEST_DATABASE_URL="$zelyra_calendar_test_url" \
+              cargo test --locked -p zelyra-cli --test calendar_booking native_calendar_booking_serializes_capacity_retries_and_rollback -- --ignored --exact
+          done
       - name: Verify idempotent Inbox processing on MariaDB and PostgreSQL
         run: |
           ZELYRA_TEST_DATABASE_URL=mariadb://root:root@127.0.0.1:3306/zelyra_ci \
