@@ -49,9 +49,9 @@ struct RoomCapacity { capacity: Int }
 struct BookingWindow { starts_at: Timestamp ends_at: Timestamp }
 
 fn reserve_booking(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
-                   ends_at: Timestamp, request_key: String) -> Result<Id, String>
+                   ends_at: Timestamp, request_key: String, customer_email: String) -> Result<Id, String>
     uses Database(read: [booking_rooms, booking_windows, booking_events]),
-         Database(write: [booking_events])
+         Database(write: [booking_events, _zelyra_outbox]), Email
 {
     if len(request_key) == 0 || len(request_key) > 128 {
         return Err("The idempotency key must contain 1 to 128 characters")
@@ -96,6 +96,7 @@ fn reserve_booking(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
             SELECT id FROM booking_events
             WHERE tenant_id = :tenant_id AND request_key_hash = :request_key_hash
         })
+        mail_queue(customer_email, "Booking confirmed", "Your room booking is confirmed.")
         return Ok(booking_id)
     }
 }
@@ -103,12 +104,12 @@ fn reserve_booking(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
 // A caller may compose reservation with other business writes. Err rolls back
 // the outer transaction, including an otherwise successful nested reservation.
 fn reserve_then_rollback(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
-                         ends_at: Timestamp, request_key: String) -> Result<Id, String>
+                         ends_at: Timestamp, request_key: String, customer_email: String) -> Result<Id, String>
     uses Database(read: [booking_rooms, booking_windows, booking_events]),
-         Database(write: [booking_events])
+         Database(write: [booking_events, _zelyra_outbox]), Email
 {
     transaction {
-        result = reserve_booking(tenant_id, room_id, starts_at, ends_at, request_key)
+        result = reserve_booking(tenant_id, room_id, starts_at, ends_at, request_key, customer_email)
         match result {
             Ok(id) => { return Err("Business operation rejected after reservation") }
             Err(message) => { return Err(message) }
@@ -159,15 +160,15 @@ fn prepare_demo_cli(tenant_number: Int, room_number: Int)
 }
 
 fn reserve_booking_cli(tenant_number: Int, room_number: Int, start_millis: Int,
-                       end_millis: Int, request_key: String)
+                       end_millis: Int, request_key: String, customer_email: String)
     uses Database(read: [booking_rooms, booking_windows, booking_events]),
-         Database(write: [booking_events])
+         Database(write: [booking_events, _zelyra_outbox]), Email
 {
     tenant_id = json_decode<TenantId>(json_encode(tenant_number))
     room_id = json_decode<Id>(json_encode(room_number))
     starts_at = json_decode<Timestamp>(json_encode(start_millis))
     ends_at = json_decode<Timestamp>(json_encode(end_millis))
-    result = reserve_booking(tenant_id, room_id, starts_at, ends_at, request_key)
+    result = reserve_booking(tenant_id, room_id, starts_at, ends_at, request_key, customer_email)
     assert_ok(result)
     print(json_encode(result))
 }

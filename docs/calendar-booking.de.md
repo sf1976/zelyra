@@ -40,20 +40,34 @@ Verwende eine neue, leere Datenbank, die dir gehört. Diese Befehle dürfen nie
 auf Produktionsdaten zeigen. Die Datenbank wird über die bereits vorhandene
 CLI-Einstellung `ZELYRA_DATABASE_MAIN_URL` konfiguriert; für PostgreSQL ist die
 dokumentierte PostgreSQL-Engineoption zu setzen. Das Beispiel führt keine neue
-Umgebungsvariable ein.
+Umgebungsvariable ein. Kopiere das Beispiel in ein Projektverzeichnis und
+aktiviere die benötigten Effekte in der danebenliegenden `zelyra.toml`:
 
 ```sh
 cargo build --locked -p zelyra-cli
+mkdir -p /tmp/zelyra-calendar-demo
+cp examples/native_calendar_booking.zyl /tmp/zelyra-calendar-demo/main.zyl
+```
+
+```toml
+[capabilities]
+database = true
+email = true
+```
+
+Speichere diese TOML-Datei als `/tmp/zelyra-calendar-demo/zelyra.toml`. Danach:
+
+```sh
 export ZELYRA_DATABASE_MAIN_URL='mariadb://USER:PASSWORD@127.0.0.1:3306/EMPTY_DEMO_DB'
-./target/debug/zelyra check examples/native_calendar_booking.zyl
-./target/debug/zelyra db plan examples/native_calendar_booking.zyl
+./target/debug/zelyra check /tmp/zelyra-calendar-demo/main.zyl
+./target/debug/zelyra db plan /tmp/zelyra-calendar-demo/main.zyl
 ```
 
 Prüfe den Plan für diese leere Demodatenbank. Wende ihn danach über den
 regulären Freigabeablauf für Migrationen an:
 
 ```sh
-./target/debug/zelyra db apply examples/native_calendar_booking.zyl
+./target/debug/zelyra db apply /tmp/zelyra-calendar-demo/main.zyl
 ```
 
 Eine riskante Migrationsprüfung darf nicht umgangen werden. Die folgenden
@@ -61,11 +75,16 @@ Befehle legen den synthetischen Mandanten `7`, Raum `11` und ein vierstündiges
 UTC-Zeitfenster am 01.01.2024 an. Doppelte Raum-IDs werden abgelehnt; führe die
 Befehle nur einmal in der Wegwerfdatenbank aus.
 
+Die Reservierung reiht eine Bestätigungsmail an die angegebene Adresse in
+derselben Transaktion ein. Das Beispiel verwendet die reservierte `.test`-
+Domain. Für den SMTP-Versand sind serverseitige Mail-Einstellungen und ein
+ausdrücklich gestarteter Outbox-Worker erforderlich.
+
 ```sh
-./target/debug/zelyra task run examples/native_calendar_booking.zyl prepare_demo --args '[7,11]'
-./target/debug/zelyra task run examples/native_calendar_booking.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request"]'
-./target/debug/zelyra task run examples/native_calendar_booking.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request"]'
-./target/debug/zelyra task run examples/native_calendar_booking.zyl occupied --args '[7,11,1704067200000,1704070800000]'
+./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl prepare_demo --args '[7,11]'
+./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request","customer@example.test"]'
+./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request","customer@example.test"]'
+./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl occupied --args '[7,11,1704067200000,1704070800000]'
 ```
 
 Beide `reserve`-Aufrufe geben dieselbe Buchungs-ID aus. Ein geänderter
@@ -85,9 +104,11 @@ Datum-, Uhrzeit-, Dauer-, Zeitstempel-, Freifenster-, Kapazitäts-, Wochenfenste
 und iCalendar-Helfer werden mit AST, MIR und Bytecode geprüft. Das ist keine
 Aussage, dass Datenbankeffekte auf MIR oder Bytecode laufen.
 
-Dieses Paket ist weiterhin teilweise umgesetzt. Das Beispiel enthält keine
-persistenten Wochenwiederholungen oder Datums-Ausnahmen, gewichteten Termine,
-Bestätigungs-/Umbuchungsabläufe, nativen Kalenderansichten, öffentlichen
-Buchungs-/Verwaltungs-Tokens, Benachrichtigungszustellung oder Synchronisierung
-mit externen Anbietern. Diese Punkte bleiben zusammen mit breiter Browser- und
-Upgrade-Abnahme Release-Gates.
+Dieses Paket ist weiterhin teilweise umgesetzt. Eine erfolgreiche Buchung reiht
+eine Bestätigungsmail in derselben Transaktion ein; ein Idempotenz-Retry erzeugt
+keine zweite Mail, und Rollback entfernt sie. Storno-/Erinnerungsmails und ihre
+Vorlagen sind nicht umgesetzt. Außerdem fehlen persistente Wochenwiederholungen
+und Datums-Ausnahmen, gewichtete Termine, Umbuchungsabläufe, native
+Kalenderansichten, öffentliche Buchungs-/Verwaltungs-Tokens und die
+Synchronisierung mit externen Anbietern. Diese Punkte bleiben zusammen mit
+breiter Browser- und Upgrade-Abnahme Release-Gates.

@@ -25,12 +25,22 @@ fn native_calendar_builtins_reach_the_cli_and_pure_backends() {
         env!("CARGO_MANIFEST_DIR"),
         "/../examples/native_calendar_booking.zyl"
     );
-    let checked = run(&["check", example]);
+    let check_directory = temporary_directory("calendar-check");
+    fs::create_dir_all(&check_directory).unwrap();
+    let checked_source = check_directory.join("main.zyl");
+    fs::copy(example, &checked_source).unwrap();
+    fs::write(
+        check_directory.join("zelyra.toml"),
+        "[capabilities]\ndatabase = true\nemail = true\n",
+    )
+    .unwrap();
+    let checked = run(&["check", checked_source.to_str().unwrap()]);
     assert!(
         checked.status.success(),
         "{}",
         String::from_utf8_lossy(&checked.stderr)
     );
+    fs::remove_dir_all(check_directory).unwrap();
     let directory = temporary_directory("calendar-cli-backends");
     fs::create_dir_all(&directory).unwrap();
     let entry = directory.join("main.zyl");
@@ -144,6 +154,8 @@ impl CalendarFixture {
             postgres,
         };
         fixture.cleanup();
+        zelyra_database::outbox::ensure_outbox(&fixture.url).unwrap();
+        fixture.apply("DELETE FROM _zelyra_outbox");
         fixture.apply(
             &zelyra_database::build_schema(&fixture.program)
                 .unwrap()
@@ -189,6 +201,15 @@ impl CalendarFixture {
             .parse()
             .unwrap()
     }
+    fn outbox_count(&self) -> i64 {
+        self.query(
+            "SELECT COUNT(*) FROM _zelyra_outbox WHERE event_type = 'zelyra.mail.send'",
+            vec![],
+        )
+        .rows[0][0]
+            .parse()
+            .unwrap()
+    }
     fn call(
         &self,
         name: &str,
@@ -207,6 +228,7 @@ impl CalendarFixture {
                 Value::Timestamp(range.0),
                 Value::Timestamp(range.1),
                 Value::String(key.into()),
+                Value::String("customer@example.test".into()),
             ],
             Some(&self.url),
             None,
@@ -281,6 +303,11 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     assert!(booking_id(&first).is_some(), "{first:?}");
     assert_eq!(fixture.reserve(11, "first"), first);
     assert_eq!(fixture.count(11), 1);
+    assert_eq!(
+        fixture.outbox_count(),
+        1,
+        "idempotent retry must not duplicate mail"
+    );
     assert_denied(
         fixture
             .call(
@@ -346,8 +373,14 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
             .unwrap(),
     );
     assert_eq!(fixture.count(12), 0);
+    assert_eq!(
+        fixture.outbox_count(),
+        1,
+        "outer rollback must discard queued mail"
+    );
     assert!(booking_id(&fixture.reserve(12, "rollback")).is_some());
     assert_eq!(fixture.count(12), 1);
+    assert_eq!(fixture.outbox_count(), 2);
 
     let last_slot = fixture.race(13, false);
     assert_eq!(
@@ -394,6 +427,12 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     );
     assert!(booking_id(&fixture.reserve(11, "after-cancel")).is_some());
     assert_eq!(fixture.count(11), 2);
+    let booked = fixture
+        .query("SELECT COUNT(*) FROM booking_events", vec![])
+        .rows[0][0]
+        .parse::<i64>()
+        .unwrap();
+    assert_eq!(fixture.outbox_count(), booked);
     let upper = fixture
         .call(
             "reserve_booking",
@@ -465,18 +504,23 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         source.to_owned()
     };
     let source = source.replace("fn main() {}", r#"
-        fn main() uses Database(read: [booking_rooms, booking_windows, booking_events]), Database(write: [booking_events]) {
+        fn main() uses Email, Database(read: [booking_rooms, booking_windows, booking_events]), Database(write: [booking_events, _zelyra_outbox]) {
             tenant = json_decode<TenantId>("7")
             room_id = json_decode<Id>("16")
             start = json_decode<Timestamp>("1704067200000")
             end = json_decode<Timestamp>("1704070800000")
-            first = reserve_booking(tenant, room_id, start, end, "cli-request")
+            first = reserve_booking(tenant, room_id, start, end, "cli-request", "customer@example.test")
             assert_ok(first)
-            assert_eq(first, reserve_booking(tenant, room_id, start, end, "cli-request"))
+            assert_eq(first, reserve_booking(tenant, room_id, start, end, "cli-request", "customer@example.test"))
             print("PASS native calendar CLI reservation")
         }
     "#);
     fs::write(&entry, source).unwrap();
+    fs::write(
+        directory.join("zelyra.toml"),
+        "[capabilities]\ndatabase = true\nemail = true\n",
+    )
+    .unwrap();
     let result = Command::new(binary())
         .args(["run", entry.to_str().unwrap()])
         .env("ZELYRA_DATABASE_MAIN_URL", &fixture.url)
@@ -516,7 +560,7 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         "{}",
         String::from_utf8_lossy(&prepared.stderr)
     );
-    let arguments = "[7,17,1704067200000,1704070800000,\"task-request\"]";
+    let arguments = "[7,17,1704067200000,1704070800000,\"task-request\",\"customer@example.test\"]";
     for _ in 0..2 {
         let reserved = Command::new(binary())
             .args([

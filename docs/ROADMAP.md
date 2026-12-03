@@ -2734,3 +2734,10 @@ The broader shared-email gate remains open.
 resolver. CI runs the same integration test; deterministic negative tests
 cover unsafe URL forms, DNS answers, address ranges, and redirects. The
 network release gate is checked.
+
+**1.9.7 calendar booking notification slice:** The runnable booking example
+now queues one shared-module confirmation email in the same transaction as
+the reservation. Live MariaDB and PostgreSQL acceptance verifies one message
+per committed booking, no duplicate on idempotent retry, and rollback of the
+outbox row with the business transaction. Cancellation/reminder mail and the
+rest of the calendar gate remain open.

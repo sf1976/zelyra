@@ -2841,3 +2841,11 @@ Live-Aufruf von `https://example.com/` mit geprüftem TLS und DNS-Pinning auf
 öffentliche Adressen. CI führt denselben Integrationstest aus; deterministische
 Negativtests decken unsichere URL-Formen, DNS-Antworten, Adressbereiche und
 Redirects ab. Das Netzwerk-Release-Gate ist abgehakt.
+
+**1.9.7 Kalender-Benachrichtigung (Teilumfang):** Das ausführbare
+Buchungsbeispiel reiht nun eine Bestätigungsmail über das gemeinsame E-Mail-
+Modul in derselben Transaktion wie die Reservierung ein. Live-Abnahmen auf
+MariaDB und PostgreSQL prüfen genau eine Mail pro bestätigter Buchung, keine
+Duplikat-Mail beim Idempotenz-Retry und Rollback des Outbox-Eintrags zusammen
+mit der Fachtransaktion. Storno-/Erinnerungsmails und das restliche
+Kalender-Gate bleiben offen.

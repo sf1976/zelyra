@@ -38,30 +38,50 @@ Use a fresh, empty database that you own. Never point these commands at
 production data. Configure the database through the CLI's existing
 `ZELYRA_DATABASE_MAIN_URL` setting; use the documented PostgreSQL engine option
 when connecting to PostgreSQL. The example introduces no environment setting.
+Copy the example into a project directory and enable its required effects in
+the adjacent `zelyra.toml`:
 
 ```sh
 cargo build --locked -p zelyra-cli
+mkdir -p /tmp/zelyra-calendar-demo
+cp examples/native_calendar_booking.zyl /tmp/zelyra-calendar-demo/main.zyl
+```
+
+```toml
+[capabilities]
+database = true
+email = true
+```
+
+Save that TOML as `/tmp/zelyra-calendar-demo/zelyra.toml`, then run:
+
+```sh
 export ZELYRA_DATABASE_MAIN_URL='mariadb://USER:PASSWORD@127.0.0.1:3306/EMPTY_DEMO_DB'
-./target/debug/zelyra check examples/native_calendar_booking.zyl
-./target/debug/zelyra db plan examples/native_calendar_booking.zyl
+./target/debug/zelyra check /tmp/zelyra-calendar-demo/main.zyl
+./target/debug/zelyra db plan /tmp/zelyra-calendar-demo/main.zyl
 ```
 
 Review the plan against that empty demo database, then apply it using the
 project's normal migration approval flow:
 
 ```sh
-./target/debug/zelyra db apply examples/native_calendar_booking.zyl
+./target/debug/zelyra db apply /tmp/zelyra-calendar-demo/main.zyl
 ```
 
 Do not bypass a risky migration review. The following commands create synthetic
 tenant `7`, room `11`, and a four-hour UTC availability window on 2024-01-01.
 They refuse duplicate room IDs; run them only once in the disposable database.
 
+Reservation transactionally queues a confirmation email to the supplied
+address. This example uses the reserved `.test` domain; actual SMTP delivery
+requires server-side mail configuration and an explicitly started outbox
+worker.
+
 ```sh
-./target/debug/zelyra task run examples/native_calendar_booking.zyl prepare_demo --args '[7,11]'
-./target/debug/zelyra task run examples/native_calendar_booking.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request"]'
-./target/debug/zelyra task run examples/native_calendar_booking.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request"]'
-./target/debug/zelyra task run examples/native_calendar_booking.zyl occupied --args '[7,11,1704067200000,1704070800000]'
+./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl prepare_demo --args '[7,11]'
+./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request","customer@example.test"]'
+./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request","customer@example.test"]'
+./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl occupied --args '[7,11,1704067200000,1704070800000]'
 ```
 
 The two `reserve` calls print the same booking ID. A changed interval with the
@@ -80,8 +100,11 @@ time, duration, timestamp, free-window, capacity, weekly-window, and iCalendar
 helpers are checked through AST, MIR, and bytecode. This does not claim that
 database effects run on MIR or bytecode.
 
-This package is still partial. The example does not provide persisted weekly
-recurrence or date exceptions, weighted events, confirmation/rescheduling
-workflows, native calendar views, public booking/management tokens, notification
-delivery, or external provider synchronization. Those remain release-gate
-requirements alongside broader browser and upgrade acceptance.
+This package is still partial. A successful booking queues one confirmation
+email in the same transaction; an idempotent retry does not duplicate it, and
+rollback removes it. Cancellation/reminder notifications and their templates
+are not implemented. The example also lacks persisted weekly recurrence or
+date exceptions, weighted events, rescheduling workflows, native calendar
+views, public booking/management tokens, and external provider synchronization.
+Those remain release-gate requirements alongside broader browser and upgrade
+acceptance.
