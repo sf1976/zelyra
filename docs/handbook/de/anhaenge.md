@@ -2556,8 +2556,8 @@ fn finalize_order(order_id: Id, recipient_mail: String) uses Database {
 ```
 
 **Erklärung:**
-- `mail_queue` schreibt die Nachricht in die MariaDB-Tabelle `mail_queue` innerhalb der laufenden Transaktion.
-- Bricht die Transaktion ab (Rollback), wird auch der E-Mail-Auftrag verworfen. Erst wenn der Commit erfolgreich ist, greift der Hintergrund-Worker die Mail auf.
+- `mail_queue` reiht die Nachricht in der Outbox der konfigurierten Datenbank ein (MariaDB, MySQL oder PostgreSQL). Die Outbox muss zuvor mit `zelyra outbox setup` angelegt werden.
+- Bricht die Transaktion ab (Rollback), wird auch der E-Mail-Auftrag verworfen. Erst nach erfolgreichem Commit kann der ausdrücklich gestartete Outbox-Worker die Mail übernehmen.
 
 ---
 

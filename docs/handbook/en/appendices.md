@@ -1075,7 +1075,8 @@ fn finalize_order(order_id: Id, recipient_mail: String) uses Database {
 ```
 
 **Explanation:**
-- `mail_queue` enqueues the message directly into MariaDB's `mail_queue` table inside the active transaction. If the transaction rolls back, no email is sent.
+- `mail_queue` enqueues the message into the configured database outbox (MariaDB, MySQL, or PostgreSQL) inside the active transaction. Create the outbox first with `zelyra outbox setup`.
+- If the transaction rolls back, the queued email is discarded. The explicitly started outbox worker can pick it up only after a successful commit.
 
 ---
 

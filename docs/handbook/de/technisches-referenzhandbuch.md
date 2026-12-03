@@ -2447,7 +2447,7 @@ ausführbare Spracheigenschaft ausgegeben.
 | Berechtigungen | selbst entworfene Typen und Middleware | `requires auth`, `permits` und CRUD-Aktionsrechte | deklarative Regeln werden serverseitig geprüft | 🧪 |
 | Contracts | manuell oder über Bibliotheken | native `requires {}` und `ensures {}` plus `verify` | Contract-Syntax gehört zu Zelyra | ✅ |
 | Capabilities | APIs und Bibliotheken regeln Effekte | `uses Database`, `uses Network` usw. | sichtbare Effektdeklaration ist Sprachbestandteil | ✅ |
-| E-Mails | externe SMTP-/Mail-Crates | `mail_queue`, `mail_deliver`, `uses Email` | MariaDB-Outbox, TLS, Hostfreigabe und ausdrücklich gestarteter Worker | 🧪 |
+| E-Mails | externe SMTP-/Mail-Crates | `mail_queue`, `mail_deliver`, `uses Email` | MariaDB-/MySQL-/PostgreSQL-Outbox, TLS, Hostfreigabe und ausdrücklich gestarteter Worker | 🧪 |
 | Jobs | externe Job-/Queue-Systeme | kein Hintergrundjob-Konstrukt | keine stabile Job-Syntax | ❌ |
 | Audit | externe Logs oder Audit-Crates | Audit-Tabelle, CLI-Auswertung und optionale Hash-Kette | an Auth/CRUD gebunden und noch experimentell | 🧪 |
 | Deployment | Cargo, Container, CI und Infrastruktur frei wählbar | generierte Docker-/Compose-Vorlage vorhanden | Vorlage ist Entwicklungsstart, keine Produktionsplattform | 🧪 |

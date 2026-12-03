@@ -2283,7 +2283,7 @@ feature.
 | Permissions | user-designed types and middleware | `requires auth`, `permits`, and CRUD action permissions | declarative rules are checked server-side | 🧪 |
 | Contracts | manual or library-based | native `requires {}` and `ensures {}` plus `verify` | contract syntax belongs to Zelyra | ✅ |
 | Capabilities | APIs and libraries regulate effects | `uses Database`, `uses Network`, and more | effect declarations are language syntax | ✅ |
-| Email | external SMTP/mail crates | `mail_queue`, `mail_deliver`, `uses Email` | MariaDB outbox, TLS, host permission, and an explicitly started worker | 🧪 |
+| Email | external SMTP/mail crates | `mail_queue`, `mail_deliver`, `uses Email` | MariaDB/MySQL/PostgreSQL outbox, TLS, host permission, and an explicitly started worker | 🧪 |
 | Jobs | external job/queue systems | no background-job construct | no stable job syntax | ❌ |
 | Audit | external logging/audit crates | audit table, CLI inspection, and optional hash chain | tied to auth/CRUD and still experimental | 🧪 |
 | Deployment | Cargo, containers, CI, and infrastructure are free choices | generated Docker/Compose template exists | template is a development start, not a production platform | 🧪 |
