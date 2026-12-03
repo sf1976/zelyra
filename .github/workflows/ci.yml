@@ -217,6 +217,8 @@ jobs:
         env:
           ZELYRA_DB_TIMEOUT_TEST_URL: mariadb://root:root@127.0.0.1:3306/zelyra_ci
         run: cargo test --workspace
+      - name: Verify public HTTPS TLS connector and DNS pinning
+        run: cargo test --locked -p zelyra-runtime --lib host::public_ip_tests::live_public_https_system_transport_verifies_tls_and_pins_public_resolution -- --ignored --exact
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Verify tenant permission resolution and revocation on MariaDB

@@ -917,8 +917,21 @@ pub fn is_public_ip(address: std::net::IpAddr) -> bool {
 
 #[cfg(test)]
 mod public_ip_tests {
-    use super::{is_public_ip, reject_public_https_redirect, validate_public_addresses};
+    use super::{
+        is_public_ip, reject_public_https_redirect, validate_public_addresses, HostServices,
+        SystemHostServices,
+    };
     use std::net::{IpAddr, SocketAddr};
+
+    #[test]
+    #[ignore = "requires outbound public HTTPS to example.com"]
+    fn live_public_https_system_transport_verifies_tls_and_pins_public_resolution() {
+        let response = SystemHostServices
+            .http_request_public("GET", "https://example.com/", &[], None, 10_000, 16_384)
+            .expect("public HTTPS request should complete with verified TLS");
+        assert_eq!(response.status, 200);
+        assert!(String::from_utf8_lossy(&response.body).contains("Example Domain"));
+    }
 
     #[test]
     fn public_https_dns_validation_rejects_mixed_public_and_private_answers() {

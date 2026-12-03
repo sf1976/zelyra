@@ -2835,3 +2835,9 @@ und JSON-Inspektion in einer PostgreSQL-Wegwerfdatenbank. Der bestehende
 PostgreSQL-Outbox-Test deckt Worker-Wiederholung und Recovery ab; auch der
 vollständige lokale TLS-SMTP-Sink-Ablauf läuft jetzt gegen PostgreSQL. Das
 umfassendere E-Mail-Gate bleibt offen.
+
+**1.9.7 öffentlicher HTTPS-Transport:** Der System-Connector bestand einen
+Live-Aufruf von `https://example.com/` mit geprüftem TLS und DNS-Pinning auf
+öffentliche Adressen. CI führt denselben Integrationstest aus; deterministische
+Negativtests decken unsichere URL-Formen, DNS-Antworten, Adressbereiche und
+Redirects ab. Das Netzwerk-Release-Gate ist abgehakt.

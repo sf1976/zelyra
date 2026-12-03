@@ -2728,3 +2728,9 @@ transactional enqueue, and JSON inspection on a disposable PostgreSQL
 database. The existing PostgreSQL outbox test covers worker retry/recovery;
 the complete local TLS SMTP sink scenario now also runs against PostgreSQL.
 The broader shared-email gate remains open.
+
+**1.9.7 public HTTPS transport:** The system connector passed a live request to
+`https://example.com/` with verified TLS and its public-only DNS-pinned
+resolver. CI runs the same integration test; deterministic negative tests
+cover unsafe URL forms, DNS answers, address ranges, and redirects. The
+network release gate is checked.
