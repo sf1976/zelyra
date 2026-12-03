@@ -536,6 +536,14 @@ jobs:
           PGPASSWORD=zelyra_ci psql --host=127.0.0.1 --username=zelyra_ci --dbname=zelyra_ci --command='CREATE DATABASE zelyra_mail197_test'
           ZELYRA_TEST_DATABASE_URL=postgresql://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_mail197_test \
             cargo test --locked -p zelyra-cli --test postgres_mail_outbox postgres_mail_queue_and_operator_outbox_use_the_native_backend -- --ignored --exact
+      - name: Verify PostgreSQL outbox delivery through the local SMTP sink
+        env:
+          DATABASE_URL: postgres://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_mail197_test
+          ZELYRA_BIN: target/debug/zelyra
+        run: |
+          PGPASSWORD=zelyra_ci psql --host=127.0.0.1 --username=zelyra_ci --dbname=zelyra_ci --command='DROP DATABASE zelyra_mail197_test WITH (FORCE)'
+          PGPASSWORD=zelyra_ci psql --host=127.0.0.1 --username=zelyra_ci --dbname=zelyra_ci --command='CREATE DATABASE zelyra_mail197_test'
+          bash ./tests/mail-outbox-e2e.sh
       - name: Verify reviewed zero-downtime migration phases on PostgreSQL
         env:
           ZELYRA_TEST_DATABASE_URL: postgres://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_ci

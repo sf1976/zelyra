@@ -2832,5 +2832,6 @@ Operator-Outbox-CLI verwenden jetzt den PostgreSQL-Pfad des gemeinsamen
 Datenbank-Backends. Ein ignorierter Live-CLI-Integrationstest und ein CI-Job
 prüfen explizites Setup, transaktionale Einreihung durch ein Zelyra-Programm
 und JSON-Inspektion in einer PostgreSQL-Wegwerfdatenbank. Der bestehende
-PostgreSQL-Outbox-Test deckt Worker-Wiederholung und Recovery ab. SMTP-Versand
-mit diesem Worker und das umfassendere E-Mail-Gate bleiben offen.
+PostgreSQL-Outbox-Test deckt Worker-Wiederholung und Recovery ab; auch der
+vollständige lokale TLS-SMTP-Sink-Ablauf läuft jetzt gegen PostgreSQL. Das
+umfassendere E-Mail-Gate bleibt offen.

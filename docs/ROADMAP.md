@@ -2726,5 +2726,5 @@ operator outbox CLI now use the database backend's PostgreSQL dispatch. An
 ignored live CLI integration test and CI job cover explicit setup, a Zelyra
 transactional enqueue, and JSON inspection on a disposable PostgreSQL
 database. The existing PostgreSQL outbox test covers worker retry/recovery;
-SMTP delivery through that worker and the broader shared-email gate remain
-open.
+the complete local TLS SMTP sink scenario now also runs against PostgreSQL.
+The broader shared-email gate remains open.

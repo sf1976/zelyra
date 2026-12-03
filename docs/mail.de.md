@@ -182,8 +182,8 @@ DATABASE_URL=mariadb://user:password@127.0.0.1:3306/app \
   bash tests/mail-outbox-e2e.sh
 ```
 
-Dieser vorhandene SMTP-Ende-zu-Ende-Test verwendet MariaDB; die PostgreSQL-
-Outbox-Parität wird separat mit PostgreSQL-Live-Tests geprüft.
+Der SMTP-Ende-zu-Ende-Test sendet ausschließlich an einen Loopback-Sink und
+wird in CI mit MariaDB und PostgreSQL ausgeführt.
 
 ## Serverseitige PDF-Dateien (1.0.7)
 

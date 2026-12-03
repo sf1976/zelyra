@@ -23,7 +23,6 @@ trap cleanup EXIT
 
 [[ -n "${database_url}" ]] || { echo "error: DATABASE_URL is required" >&2; exit 1; }
 [[ -x "${zelyra_bin}" ]] || { echo "error: Zelyra binary not found at ${zelyra_bin}" >&2; exit 1; }
-command -v mariadb >/dev/null
 command -v python3 >/dev/null
 command -v openssl >/dev/null
 
