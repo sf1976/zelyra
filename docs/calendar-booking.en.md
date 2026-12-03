@@ -26,6 +26,12 @@ release yet.
   `Cancelled` in a transaction, and returns `false` on a repeated cancellation.
   A foreign tenant or missing authenticated session is rejected. The operator
   task `cancel` accepts `[tenant_id, booking_id]` on a disposable demo database.
+- `queue_booking_reminders` locks up to 100 confirmed tenant bookings in a UTC
+  start-time range, sets a persisted queued marker, and queues one generic
+  reminder per booking in the same transaction. Concurrent or repeated runs
+  do not enqueue duplicates. The operator task `remind` accepts
+  `[tenant_id, from_millis, until_millis]`; an external scheduler must invoke
+  it. Reminder templates and automatic scheduling are not included.
 - `reschedule_booking` moves a confirmed booking to a target resource and time.
   It locks the old and target resources in ascending ID order, rechecks target
   availability and weighted capacity, then updates both resource and interval
@@ -124,8 +130,8 @@ email in the same transaction; an idempotent retry does not duplicate it, and
 rollback removes it. The first cancellation transactionally queues one
 cancellation email; an idempotent retry does not duplicate it. Same-resource
 same or changed-resource rescheduling checks capacity and availability
-transactionally but sends no
-notification. Reminder notifications and their templates are not implemented.
+transactionally but sends no notification. Reminder queueing is transactional
+and idempotent, but uses a generic message and requires an external scheduler.
 The example also lacks persisted weekly recurrence or date exceptions,
 native calendar views, public booking/management tokens, and external provider
 synchronization.

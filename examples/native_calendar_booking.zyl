@@ -29,6 +29,7 @@ table booking_events scoped by tenant_id: TenantId {
     ends_at: Timestamp required
     units: Int required
     customer_email: String(320) required
+    reminder_queued: Bool required default false
     status: String(24) required default "Confirmed"
     request_key_hash: String(64) required unique within tenant
     request_hash: String(64) required
@@ -49,6 +50,7 @@ table booking_events scoped by tenant_id: TenantId {
 struct PriorBooking { id: Id request_hash: String }
 struct BookingStatus { status: String }
 struct BookingForCancellation { status: String customer_email: String }
+struct BookingForReminder { id: Id customer_email: String }
 struct BookingForReschedule { room_id: Id starts_at: Timestamp ends_at: Timestamp units: Int status: String }
 struct RoomCapacity { capacity: Int }
 struct BookingWindow { starts_at: Timestamp ends_at: Timestamp }
@@ -140,6 +142,35 @@ fn cancel_booking(tenant_id: TenantId, booking_id: Id) -> Result<Bool, String>
         }
         mail_queue(customer_email, "Booking cancelled", "Your room booking has been cancelled.")
         return Ok(true)
+    }
+}
+
+// Queue one reminder per confirmed booking. The row lock and marker share the
+// outbox transaction, so concurrent task runs cannot send duplicate reminders.
+fn queue_booking_reminders(tenant_id: TenantId, from: Timestamp,
+                           until: Timestamp) -> Result<Int, String>
+    uses Database(read: [booking_events]),
+         Database(write: [booking_events, _zelyra_outbox]), Email
+{
+    if until <= from { return Err("The reminder interval must be non-empty") }
+    transaction {
+        rows = sql_decode<BookingForReminder[]>(sql<Int[]> {
+            SELECT id, customer_email FROM booking_events
+            WHERE tenant_id = :tenant_id AND status = 'Confirmed'
+              AND reminder_queued = false AND starts_at >= :from AND starts_at < :until
+            ORDER BY starts_at, id LIMIT 100 FOR UPDATE
+        })
+        for booking in rows {
+            customer_email = booking.customer_email
+            booking_id = booking.id
+            sql {
+                UPDATE booking_events SET reminder_queued = true
+                WHERE tenant_id = :tenant_id AND id = :booking_id
+                  AND status = 'Confirmed' AND reminder_queued = false
+            }
+            mail_queue(customer_email, "Booking reminder", "Your confirmed room booking is coming up.")
+        }
+        return Ok(len(rows))
     }
 }
 
@@ -251,6 +282,7 @@ fn main() {}
 command prepare_demo { handler: prepare_demo_cli }
 command reserve { handler: reserve_booking_cli }
 command cancel { handler: cancel_booking_cli }
+command remind { handler: queue_booking_reminders_cli }
 command reschedule { handler: reschedule_booking_cli }
 command occupied { handler: occupied_bookings_cli }
 
@@ -302,6 +334,18 @@ fn cancel_booking_cli(tenant_number: Int, booking_number: Int)
     tenant_id = json_decode<TenantId>(json_encode(tenant_number))
     booking_id = json_decode<Id>(json_encode(booking_number))
     result = cancel_booking(tenant_id, booking_id)
+    assert_ok(result)
+    print(json_encode(result))
+}
+
+fn queue_booking_reminders_cli(tenant_number: Int, from_millis: Int, until_millis: Int)
+    uses Database(read: [booking_events]),
+         Database(write: [booking_events, _zelyra_outbox]), Email
+{
+    tenant_id = json_decode<TenantId>(json_encode(tenant_number))
+    from = json_decode<Timestamp>(json_encode(from_millis))
+    until = json_decode<Timestamp>(json_encode(until_millis))
+    result = queue_booking_reminders(tenant_id, from, until)
     assert_ok(result)
     print(json_encode(result))
 }

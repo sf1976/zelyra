@@ -305,6 +305,26 @@ impl CalendarFixture {
             session,
         )
     }
+    fn queue_reminders(
+        &self,
+        tenant: i64,
+        range: (i64, i64),
+        session: Option<i64>,
+    ) -> Result<Value, RuntimeError> {
+        execute_api_function_with_capabilities_and_policies(
+            &self.program,
+            "queue_booking_reminders",
+            vec![
+                Value::Int(tenant),
+                Value::Timestamp(range.0),
+                Value::Timestamp(range.1),
+            ],
+            Some(&self.url),
+            None,
+            None,
+            session,
+        )
+    }
     fn reschedule(
         &self,
         tenant: i64,
@@ -403,6 +423,26 @@ impl CalendarFixture {
             (moved.join().unwrap(), reserved.join().unwrap())
         })
     }
+    fn race_reminder_workers(
+        &self,
+        range: (i64, i64),
+    ) -> (Result<Value, RuntimeError>, Result<Value, RuntimeError>) {
+        let gate = Arc::new(Barrier::new(3));
+        thread::scope(|scope| {
+            let first_gate = Arc::clone(&gate);
+            let first = scope.spawn(move || {
+                first_gate.wait();
+                self.queue_reminders(7, range, Some(7))
+            });
+            let second_gate = Arc::clone(&gate);
+            let second = scope.spawn(move || {
+                second_gate.wait();
+                self.queue_reminders(7, range, Some(7))
+            });
+            gate.wait();
+            (first.join().unwrap(), second.join().unwrap())
+        })
+    }
     fn race(&self, room: i64, same_key: bool) -> Vec<Value> {
         let gate = Arc::new(Barrier::new(6));
         thread::scope(|scope| {
@@ -461,6 +501,15 @@ fn booking_id(value: &Value) -> Option<i64> {
     match value {
         Value::Result(Ok(id)) => match **id {
             Value::Int(id) => Some(id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+fn result_int(value: &Value) -> Option<i64> {
+    match value {
+        Value::Result(Ok(result)) => match **result {
+            Value::Int(count) => Some(count),
             _ => None,
         },
         _ => None,
@@ -1088,6 +1137,55 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
             )
             .rows[0][0],
         "Cancelled"
+    );
+    let reminder_range = (START - HOUR, START + 4 * HOUR);
+    assert!(fixture.queue_reminders(9, reminder_range, Some(7)).is_err());
+    assert!(fixture.queue_reminders(7, reminder_range, None).is_err());
+    assert_denied(
+        fixture
+            .queue_reminders(7, (START + HOUR, START), Some(7))
+            .unwrap(),
+    );
+    let reminder_candidates = fixture
+        .query(
+            "SELECT COUNT(*) FROM booking_events WHERE tenant_id = 7 AND status = 'Confirmed' AND starts_at >= :from AND starts_at < :until",
+            vec![
+                ("from".into(), QueryValue::Timestamp(reminder_range.0)),
+                ("until".into(), QueryValue::Timestamp(reminder_range.1)),
+            ],
+        )
+        .rows[0][0]
+        .parse::<i64>()
+        .unwrap();
+    let outbox_before_reminders = fixture.outbox_count();
+    let (first_reminder_run, second_reminder_run) = fixture.race_reminder_workers(reminder_range);
+    let first_reminder_run = first_reminder_run.unwrap();
+    let second_reminder_run = second_reminder_run.unwrap();
+    let queued =
+        result_int(&first_reminder_run).unwrap() + result_int(&second_reminder_run).unwrap();
+    assert_eq!(queued, reminder_candidates);
+    assert_eq!(fixture.outbox_count(), outbox_before_reminders + queued);
+    assert_eq!(
+        result_int(&fixture.queue_reminders(7, reminder_range, Some(7)).unwrap()),
+        Some(0),
+        "reminder retries do not queue duplicates"
+    );
+    let reminder_cli = Command::new(binary())
+        .args([
+            "task",
+            "run",
+            entry.to_str().unwrap(),
+            "remind",
+            "--args",
+            "[7,1704063600000,1704081600000]",
+        ])
+        .env("ZELYRA_DATABASE_MAIN_URL", &fixture.url)
+        .output()
+        .unwrap();
+    assert!(
+        reminder_cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reminder_cli.stderr)
     );
     fs::remove_dir_all(directory).unwrap();
     // A retry never reactivates a cancelled original booking.
