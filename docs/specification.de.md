@@ -885,3 +885,24 @@ den [Datums- und Zeitregeln](dates.de.md). Verfügbarkeitsabfragen, atomare
 Buchungen, Kalenderansichten, iCalendar-Erzeugung, öffentliche Tokens und
 Provideradapter sind noch in Arbeit; die Deklaration allein stellt diese
 Operationen nicht bereit und legt keine Datenbanktabellen an.
+
+## Implementierte Set-Abfragen mit isolierten Zweigen
+
+Der 1.9.7-Arbeitszweig akzeptiert Top-Level-`UNION` und `UNION ALL` in
+SELECT-Abfragen und nichtrekursiven CTE-Rümpfen. Jeder Zweig wird für jedes
+Vorkommen einer Tenant-Tabelle separat geprüft; alle gebundenen Zweige und
+CTEs müssen denselben nominal typisierten Tenant-Parameter verwenden.
+Fehlende Filter, falsche Tenant-Typen, OR-Aufweichungen, ungeschützte Joins
+und abweichende Parameter werden abgewiesen. Jeder Zweig hat außerdem einen
+eigenen Spalten-/Alias- und Parametertyp-Namensraum; eine Spalte in einem
+anderen Zweig kann keine unbekannte Spalte verdecken. Tableview-Record-
+Projektionen prüfen Typen und NULL-Zulässigkeit in jedem Zweig; jeder Zweig
+muss die deklarierten Ausgabealiase verwenden. SQL verwendet die
+Ausgabespaltennamen des ersten Zweigs.
+
+Parenthesierte Set-Ausdrücke, Unterabfragen, `INTERSECT`, `EXCEPT` und
+explizites `UNION DISTINCT` bleiben ununterstützt. Für eindeutige Zeilen
+`UNION` verwenden. Öffentliche Datensatz-Token-Seiten weisen weiterhin alle
+Set-Operationen zurück: Ein Tenant-Nachweis allein belegt nicht die
+Datensatzbindung des Tokens in jedem Zweig. Es gibt keine Datenbankmigration
+und keinen neuen Konfigurationsschalter.

@@ -875,3 +875,21 @@ in [date and time rules](dates.en.md). Availability queries, atomic booking,
 calendar views, iCalendar generation, public tokens, and provider adapters are
 still under development; this declaration alone does not provide those
 operations or add database tables.
+
+## Implemented branch-isolated set queries
+
+The 1.9.7 working branch accepts top-level `UNION` and `UNION ALL` in
+SELECT queries and non-recursive CTE bodies. Every branch is independently
+checked for every tenant-table occurrence; all scoped branches and CTEs must
+bind the same nominal tenant parameter. Missing filters, wrong tenant types,
+OR-weakened filters, unscoped joins and parameter mismatches fail closed.
+Each branch also has its own column/alias and parameter-type namespace, so a
+column in another branch cannot hide an unknown column. Tableview record
+projections check types and nullability in every branch; each branch must use
+the declared output aliases. SQL uses the first branch's output column names.
+
+Parenthesized set expressions, subqueries, `INTERSECT`, `EXCEPT`, and explicit
+`UNION DISTINCT` remain unsupported. Use `UNION` for distinct rows. Public
+record-token page queries still reject all set operations: a tenant proof
+alone does not establish the token's record restriction on every branch.
+No database migration or configuration setting is added.

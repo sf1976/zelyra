@@ -2814,3 +2814,5 @@ Windows-Artefakte, SHA-256-Dateien, SPDX-SBOMs und Attestierungen.
 - 🧪 Lokale unveröffentlichte Korrektur: Typisierte CRUD-Guards übernehmen explizite Aktions-Capabilities; Regression prüft deklarierte und fehlende Datenbank-Leserechte. HTTP-Suite mit temporärer MariaDB für inaktive/archivierte Artikel bestanden (409, unveränderte Summen).
 
 **1.9.7 Lieferprüfung:** Der festgelegte Umfang hat jetzt verbindliche zweisprachige Release-Gates. Bestehende grüne CI belegt keinen Abschluss von Speicher, E-Mail, Kalender, SQL oder Diagnosen. Die Release-Prüfung weist fehlende, offene oder erlassene Umfangs-Gates zurück.
+
+**1.9.7 SQL-Set-Abfragen:** Top-Level-`UNION`/`UNION ALL` einschließlich nichtrekursiver CTEs prüfen Tenant-Filter und nominale Parameteridentität jetzt separat in jedem Zweig. Spaltenaliase, Parametertypen und Tableview-Projektionsprüfungen bleiben je Zweig getrennt. Öffentliche Datensatz-Token-Abfragen weisen Set-Operationen weiter zurück; parenthesierte Sets, Unterabfragen und `INTERSECT`/`EXCEPT` bleiben ununterstützt.

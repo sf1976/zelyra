@@ -2709,3 +2709,5 @@ This file must be updated whenever a milestone changes status or a design
 decision creates a new required or optional work item.
 
 **1.9.7 delivery audit:** The frozen scope now has mandatory bilingual release gates. Existing green CI does not establish completion of storage, email, calendar, SQL or diagnostics. The release guard rejects missing, unchecked or waived scope gates.
+
+**1.9.7 SQL set queries:** Top-level `UNION`/`UNION ALL`, including non-recursive CTEs, now verify tenant predicates and nominal parameter identity independently in every branch. Column aliases, parameter types and tableview projection checks remain branch-local. Public record-token queries still reject set operations; parenthesized sets, subqueries and `INTERSECT`/`EXCEPT` remain unsupported.

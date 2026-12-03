@@ -8327,6 +8327,42 @@ fn user_functions_and_function_values_shadow_builtin_names_on_all_backends() {
 }
 
 #[test]
+fn scoped_sql_union_checks_each_branch_and_preserves_diagnostic_codes() {
+    let directory = temporary_directory("tenant-union-check");
+    fs::create_dir_all(&directory).unwrap();
+    let entry = directory.join("main.zyl");
+    let left = "SELECT id FROM customers WHERE tenant_id = :tid";
+    for (query, expected) in [
+        (format!("{left} UNION ALL SELECT id FROM visits WHERE tenant_id = :tid"), None),
+        (format!("WITH items AS ({left} UNION SELECT id FROM visits WHERE tenant_id = :tid) SELECT id FROM items"), None),
+        (format!("{left} UNION ALL SELECT id FROM visits"), Some("E-TENANT-003")),
+        (format!("{left} UNION ALL SELECT id FROM visits WHERE tenant_id = :other"), Some("E-TENANT-003")),
+        (format!("{left} UNION ALL SELECT missing FROM visits WHERE tenant_id = :tid"), Some("E-SQL-004")),
+    ] {
+        let source = format!(r#"
+            type TenantId = Id
+            table customers scoped by tenant_id: TenantId {{ id: Id primary auto tenant_id: TenantId required }}
+            table visits scoped by tenant_id: TenantId {{ id: Id primary auto tenant_id: TenantId required }}
+            fn rows(tid: TenantId, other: TenantId) -> Int[] uses Database(read: [customers, visits]) {{
+                return sql_decode<Int[]>(sql<Int[]> {{ {query} }})
+            }}
+            fn main() {{}}
+        "#);
+        fs::write(&entry, source).unwrap();
+        let result = run(&["check", entry.to_str().unwrap()]);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        match expected {
+            None => assert!(result.status.success(), "{query}: {stderr}"),
+            Some(code) => {
+                assert!(!result.status.success(), "{query}");
+                assert!(stderr.contains(code), "{query}: {stderr}");
+            }
+        }
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 #[ignore = "requires ZELYRA_TEST_DATABASE_URL pointing to a disposable MariaDB or PostgreSQL database"]
 fn scoped_sql_reads_and_writes_preserve_tenant_boundaries_on_live_databases() {
     use zelyra_runtime::{execute_api_function_with_capabilities_and_policies, Value};
@@ -8362,6 +8398,28 @@ fn count_matches(tid: TenantId, label: String, expected: Int) -> Int uses Databa
     }})
 }}
 
+fn count_union(tid: TenantId) -> Int uses Database(read: [{table}]) {{
+    return sql_decode<Int>(sql<Int> {{
+        WITH entries AS (
+            SELECT id FROM {table} WHERE tenant_id = :tid
+            UNION ALL
+            SELECT id FROM {table} WHERE tenant_id = :tid
+        )
+        SELECT COUNT(*) FROM entries
+    }})
+}}
+
+fn count_union_distinct(tid: TenantId) -> Int uses Database(read: [{table}]) {{
+    return sql_decode<Int>(sql<Int> {{
+        WITH entries AS (
+            SELECT id FROM {table} WHERE tenant_id = :tid
+            UNION
+            SELECT id FROM {table} WHERE tenant_id = :tid
+        )
+        SELECT COUNT(*) FROM entries
+    }})
+}}
+
 fn rename(tid: TenantId) uses Database(write: [{table}]) {{
     sql {{ UPDATE {table} SET label = 'renamed' WHERE tenant_id = :tid AND label = 'shared' }}
 }}
@@ -8375,7 +8433,7 @@ fn count_all(tid: TenantId) -> Int uses Database(read: [{table}]) {{
 }}
 
 fn count_for_api(tid: TenantId) -> Int uses Database(read: [{table}]) {{
-    return count_all(tid)
+    return count_union(tid)
 }}
 
 fn main() uses Database(read: [{table}]), Database(write: [{table}]) {{
@@ -8383,6 +8441,10 @@ fn main() uses Database(read: [{table}]), Database(write: [{table}]) {{
     second = json_decode<TenantId>("2")
     seed(first, "shared", "first only")
     seed(second, "shared", "second only")
+    assert_eq(count_union(first), 4)
+    assert_eq(count_union(second), 4)
+    assert_eq(count_union_distinct(first), 2)
+    assert_eq(count_union_distinct(second), 2)
     assert_eq(count_matches(first, "shared", 1), 1)
     rename(first)
     assert_eq(count_matches(first, "renamed", 1), 1)
@@ -8424,8 +8486,8 @@ fn main() uses Database(read: [{table}]), Database(write: [{table}]) {{
             session_tenant,
         )
     };
-    assert_eq!(call_api(1, Some(1)).unwrap(), Value::Int(1));
-    assert_eq!(call_api(2, Some(2)).unwrap(), Value::Int(2));
+    assert_eq!(call_api(1, Some(1)).unwrap(), Value::Int(2));
+    assert_eq!(call_api(2, Some(2)).unwrap(), Value::Int(4));
     for session in [None, Some(2)] {
         assert_eq!(
             call_api(1, session).unwrap_err().message,

@@ -167,6 +167,16 @@ pub fn analyze_table_access(
         Ok(split) => split,
         Err(_) => return (None, Vec::new()),
     };
+    // A non-recursive CTE may read a physical table with its own name. Do
+    // not erase that access when excluding virtual CTE names below: reject
+    // the ambiguous name before capabilities or tenant checks can skip it.
+    if ctes.iter().any(|(name, _)| {
+        known_tables
+            .iter()
+            .any(|table| table.eq_ignore_ascii_case(name))
+    }) {
+        return (None, Vec::new());
+    }
     let Some(SqlToken::Word(command)) = main_tokens.first() else {
         return (None, Vec::new());
     };
@@ -2090,13 +2100,22 @@ fn check_query(
     environment: &HashMap<String, Type>,
     span: Span,
 ) -> Vec<SqlError> {
-    let tokens = tokenize(query);
+    check_query_tokens(&tokenize(query), result_type, schema, environment, span)
+}
+
+fn check_query_tokens(
+    tokens: &[SqlToken],
+    result_type: &Type,
+    schema: &Schema,
+    environment: &HashMap<String, Type>,
+    span: Span,
+) -> Vec<SqlError> {
     let mut errors = Vec::new();
     let Some(SqlToken::Word(first_cmd)) = tokens.first() else {
         return vec![sql_error(span, "SQL query must not be empty")];
     };
     let (ctes, main_tokens) = if first_cmd.eq_ignore_ascii_case("WITH") {
-        match split_with_ctes(&tokens) {
+        match split_with_ctes(tokens) {
             Ok(split) => split,
             Err(message) => {
                 errors.push(sql_error(span, message));
@@ -2104,7 +2123,7 @@ fn check_query(
             }
         }
     } else {
-        (Vec::new(), tokens.as_slice())
+        (Vec::new(), tokens)
     };
     let Some(SqlToken::Word(command)) = main_tokens.first() else {
         return vec![sql_error(span, "SQL query must not be empty")];
@@ -2128,16 +2147,36 @@ fn check_query(
 
     let mut cte_table_maps = Vec::with_capacity(ctes.len());
     for (cte_name, cte_tokens) in &ctes {
-        let cte_tables = query_tables(
-            cte_tokens,
-            &extended_schema,
-            &active_table_names,
-            span,
-            &mut errors,
-        );
-        check_select_columns(cte_tokens, &cte_tables, &extended_schema, span, &mut errors);
-        cte_table_maps.push(cte_tables.clone());
-        let raw_projections = select_projections(cte_tokens).unwrap_or_default();
+        if real_table_names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(cte_name))
+        {
+            return vec![sql_error(
+                span,
+                format!("CTE `{cte_name}` shadows a declared table; use a distinct CTE name"),
+            )];
+        }
+        let branches = match split_top_level_union(cte_tokens) {
+            Ok(branches) => branches,
+            Err(message) => return vec![sql_error(span, message)],
+        };
+        let mut branch_maps = Vec::new();
+        for branch in &branches {
+            let tables = query_tables(
+                branch,
+                &extended_schema,
+                &active_table_names,
+                span,
+                &mut errors,
+            );
+            check_select_columns(branch, &tables, &extended_schema, span, &mut errors);
+            branch_maps.push(tables);
+        }
+        // A UNION exposes the first SELECT's column names, never a merged
+        // namespace from unrelated branches or aliases.
+        let cte_tables = branch_maps[0].clone();
+        cte_table_maps.extend(branches.iter().copied().zip(branch_maps));
+        let raw_projections = select_projections(branches[0]).unwrap_or_default();
         let has_star = raw_projections.iter().any(|proj| {
             matches!(proj.as_slice(), [SqlToken::Star])
                 || matches!(
@@ -2178,6 +2217,46 @@ fn check_query(
         });
     }
 
+    if command == "SELECT" {
+        let branches = match split_top_level_union(main_tokens) {
+            Ok(branches) => branches,
+            Err(message) => return vec![sql_error(span, message)],
+        };
+        if branches.len() > 1 {
+            for branch in branches {
+                errors.extend(check_query_tokens(
+                    branch,
+                    result_type,
+                    &extended_schema,
+                    environment,
+                    span,
+                ));
+            }
+            // Validate CTE parameters too; main SELECT recursion sees only the
+            // already checked virtual CTE schema.
+            for (branch, tables) in &cte_table_maps {
+                check_parameter_types(
+                    branch,
+                    tables,
+                    &extended_schema,
+                    environment,
+                    span,
+                    &mut errors,
+                );
+            }
+            for token in tokens {
+                if let SqlToken::Parameter(name) = token {
+                    if !environment.contains_key(name) {
+                        errors.push(sql_error(
+                            span,
+                            format!("SQL parameter `:{name}` is not available in this scope"),
+                        ));
+                    }
+                }
+            }
+            return errors;
+        }
+    }
     let tables = query_tables(
         main_tokens,
         &extended_schema,
@@ -2185,7 +2264,7 @@ fn check_query(
         span,
         &mut errors,
     );
-    for token in &tokens {
+    for token in tokens {
         let SqlToken::Parameter(name) = token else {
             continue;
         };
@@ -2196,49 +2275,23 @@ fn check_query(
             ));
         }
     }
-    for (index, token) in main_tokens.iter().enumerate() {
-        let SqlToken::Parameter(name) = token else {
-            continue;
-        };
-        let Some(actual) = environment.get(name) else {
-            continue;
-        };
-        let Some((column_name, expected)) =
-            parameter_column_type(main_tokens, index, &tables, &extended_schema)
-        else {
-            continue;
-        };
-        if !sql_types_compatible(&expected, actual) {
-            errors.push(sql_error(
-                span,
-                format!(
-                    "SQL parameter `:{name}` has type `{actual}`, but column `{column_name}` expects `{expected}`"
-                ),
-            ));
-        }
-    }
-    for ((_, cte_tokens), cte_tables) in ctes.iter().zip(cte_table_maps.iter()) {
-        for (index, token) in cte_tokens.iter().enumerate() {
-            let SqlToken::Parameter(name) = token else {
-                continue;
-            };
-            let Some(actual) = environment.get(name) else {
-                continue;
-            };
-            let Some((column_name, expected)) =
-                parameter_column_type(cte_tokens, index, cte_tables, &extended_schema)
-            else {
-                continue;
-            };
-            if !sql_types_compatible(&expected, actual) {
-                errors.push(sql_error(
-                    span,
-                    format!(
-                        "SQL parameter `:{name}` has type `{actual}`, but column `{column_name}` expects `{expected}`"
-                    ),
-                ));
-            }
-        }
+    check_parameter_types(
+        main_tokens,
+        &tables,
+        &extended_schema,
+        environment,
+        span,
+        &mut errors,
+    );
+    for (branch, tables) in &cte_table_maps {
+        check_parameter_types(
+            branch,
+            tables,
+            &extended_schema,
+            environment,
+            span,
+            &mut errors,
+        );
     }
 
     if command == "SELECT" {
@@ -2256,6 +2309,33 @@ fn check_query(
         }
     }
     errors
+}
+
+fn check_parameter_types(
+    tokens: &[SqlToken],
+    tables: &HashMap<String, String>,
+    schema: &Schema,
+    environment: &HashMap<String, Type>,
+    span: Span,
+    errors: &mut Vec<SqlError>,
+) {
+    for (index, token) in tokens.iter().enumerate() {
+        let SqlToken::Parameter(name) = token else {
+            continue;
+        };
+        let Some(actual) = environment.get(name) else {
+            continue;
+        };
+        let Some((column_name, expected)) = parameter_column_type(tokens, index, tables, schema)
+        else {
+            continue;
+        };
+        if !sql_types_compatible(&expected, actual) {
+            errors.push(sql_error(span, format!(
+                "SQL parameter `:{name}` has type `{actual}`, but column `{column_name}` expects `{expected}`"
+            )));
+        }
+    }
 }
 
 struct TableViewProjection<'a> {
@@ -2314,9 +2394,31 @@ fn check_record_projection(
     schema: &Schema,
     span: Span,
 ) -> Vec<SqlError> {
-    let tokens = tokenize(query);
+    check_record_projection_tokens(&tokenize(query), record, columns, row_fields, schema, span)
+}
+
+fn check_record_projection_tokens(
+    tokens: &[SqlToken],
+    record: &zelyra_ast::RecordDef,
+    columns: &[String],
+    row_fields: &[String],
+    schema: &Schema,
+    span: Span,
+) -> Vec<SqlError> {
     let mut errors = Vec::new();
-    let Some(projections) = select_projections(&tokens) else {
+    let branches = match split_top_level_union(tokens) {
+        Ok(branches) => branches,
+        Err(message) => return vec![sql_error(span, message)],
+    };
+    if branches.len() > 1 {
+        for branch in branches {
+            errors.extend(check_record_projection_tokens(
+                branch, record, columns, row_fields, schema, span,
+            ));
+        }
+        return errors;
+    }
+    let Some(projections) = select_projections(tokens) else {
         errors.push(sql_error(
             span,
             "tableview struct results require an explicit SELECT projection",
@@ -2329,7 +2431,7 @@ fn check_record_projection(
         .map(|table| table.name.clone())
         .collect::<HashSet<_>>();
     let mut table_errors = Vec::new();
-    let tables = query_tables(&tokens, schema, &table_names, span, &mut table_errors);
+    let tables = query_tables(tokens, schema, &table_names, span, &mut table_errors);
     let mut names = HashSet::new();
     for projection in projections {
         let Some(name) = projection_name(&projection) else {
@@ -3473,7 +3575,8 @@ struct TenantTableRef {
 /// Returns:
 /// - `Ok(None)` if the query does not reference any table in `tenant_tables`.
 /// - `Ok(Some(param_name))` if the query is a verified tenant-isolated `SELECT`.
-/// - `Err(reason)` fail-closed on any write, subquery, CTE, set operation,
+/// - `Err(reason)` fail-closed on any write, subquery, recursive CTE,
+///   parenthesized set operation, `INTERSECT`/`EXCEPT`,
 ///   quoted/schema-qualified table, unsupported join, missing/`OR`-weakened
 ///   predicate, multi-tenant parameter mismatch, or wrong nominal type.
 pub fn verify_tenant_scoped_select(
@@ -3494,6 +3597,12 @@ pub fn verify_public_token_page_select(
     target_id_column: &str,
     param_types: &HashMap<String, Type>,
 ) -> Result<(), String> {
+    if tokenize(query).iter().any(|token| {
+        matches!(token, SqlToken::Word(word)
+        if matches!(word.to_ascii_uppercase().as_str(), "UNION" | "INTERSECT" | "EXCEPT"))
+    }) {
+        return Err("set operations are not supported in public token page queries".into());
+    }
     let bound_tenant = verify_tenant_scoped_select(query, tenant_tables, Some(param_types))?;
     if bound_tenant.as_deref() != Some("public_tenant_id") {
         return Err(
@@ -3554,7 +3663,8 @@ pub fn verify_public_token_page_select(
 ///
 /// Accepts:
 /// - `SELECT` and non-recursive `WITH` CTEs with `INNER`/`LEFT [OUTER] JOIN`,
-///   `GROUP BY`, and `HAVING` (rejects `WITH RECURSIVE`, subqueries, `UNION`,
+///   `GROUP BY`, `HAVING`, and top-level `UNION`/`UNION ALL` with a separate
+///   isolation proof for each branch (rejects `WITH RECURSIVE`, subqueries,
 ///   `RIGHT`/`FULL`/`CROSS` joins, quoted/schema-qualified identifiers).
 /// - Single-table tenant-safe `UPDATE`, `DELETE`, and single- or multi-row
 ///   `VALUES` `INSERT` in `program.functions` bound to a matching nominal
@@ -3928,7 +4038,76 @@ fn reject_nested_subqueries_or_set_ops(
     Ok(())
 }
 
+/// Split only the set algebra whose isolation proof we support. Never strip
+/// parentheses: that would erase subquery/precedence boundaries. Individual
+/// branches still pass through the existing fail-closed SELECT verifier.
+fn split_top_level_union(tokens: &[SqlToken]) -> Result<Vec<&[SqlToken]>, String> {
+    let mut branches = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index < tokens.len() {
+        match &tokens[index] {
+            SqlToken::OpenParen => depth += 1,
+            SqlToken::CloseParen => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or("unbalanced parentheses in SQL")?;
+            }
+            SqlToken::Word(word) if word.eq_ignore_ascii_case("UNION") => {
+                if depth != 0 {
+                    return Err(
+                        "parenthesized set operations are not supported in checked SQL".into(),
+                    );
+                }
+                branches.push(&tokens[start..index]);
+                index += 1;
+                if matches!(tokens.get(index), Some(SqlToken::Word(word)) if word.eq_ignore_ascii_case("ALL"))
+                {
+                    index += 1;
+                }
+                start = index;
+                continue;
+            }
+            SqlToken::Word(word)
+                if word.eq_ignore_ascii_case("INTERSECT")
+                    || word.eq_ignore_ascii_case("EXCEPT") =>
+            {
+                return Err(format!(
+                    "`{word}` is not supported in checked SQL set operations"
+                ));
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if depth != 0 {
+        return Err("unbalanced parentheses in SQL".into());
+    }
+    branches.push(&tokens[start..]);
+    if branches.len() > 1 && branches.iter().any(|branch|
+        !matches!(branch.first(), Some(SqlToken::Word(word)) if word.eq_ignore_ascii_case("SELECT"))) {
+        return Err("each UNION branch must be an unparenthesized SELECT; only UNION and UNION ALL are supported".into());
+    }
+    Ok(branches)
+}
+
 fn verify_tenant_select_tokens(
+    tokens: &[SqlToken],
+    tenant_tables: &[TenantScopeRequirement],
+    param_types: Option<&HashMap<String, Type>>,
+    allowed_ctes: &HashSet<String>,
+) -> Result<Option<String>, String> {
+    let mut bound = None;
+    for branch in split_top_level_union(tokens)? {
+        let incoming =
+            verify_tenant_single_select_tokens(branch, tenant_tables, param_types, allowed_ctes)?;
+        merge_bound_tenant_param(&mut bound, incoming)?;
+    }
+    Ok(bound)
+}
+
+fn verify_tenant_single_select_tokens(
     tokens: &[SqlToken],
     tenant_tables: &[TenantScopeRequirement],
     param_types: Option<&HashMap<String, Type>>,
@@ -5129,6 +5308,16 @@ mod tests {
             verify_public_token_page_select(valid, &requirements, "quotes", "id", &params,).is_ok()
         );
 
+        let union_escape = format!("{valid} UNION ALL SELECT quotes.id FROM quotes WHERE quotes.tenant_id = :public_tenant_id");
+        assert!(verify_public_token_page_select(
+            &union_escape,
+            &requirements,
+            "quotes",
+            "id",
+            &params
+        )
+        .is_err());
+
         let missing_record_scope =
             "SELECT quotes.id FROM quotes WHERE quotes.tenant_id = :public_tenant_id";
         assert!(verify_public_token_page_select(
@@ -5559,6 +5748,156 @@ mod tests {
                 .any(|error| error.message.contains("default value `unknown`")),
             "errors: {errors:?}"
         );
+    }
+
+    #[test]
+    fn union_tableview_projection_checks_every_branch_type_and_nullability() {
+        let source = r#"
+            table customers { id: Id primary auto name: String(100)? }
+            struct IdRow { id: Id }
+            tableview Ids {
+                source sql<IdRow[]> {
+                    SELECT id FROM customers
+                    UNION ALL SELECT id FROM customers
+                }
+                columns { id }
+            }
+        "#;
+        let program = parse(&lex(source).unwrap()).unwrap();
+        let schema = build_schema(&program).unwrap();
+        assert!(check_program(&program, &schema).is_ok());
+        let invalid = source.replace("UNION ALL SELECT id", "UNION ALL SELECT name AS id");
+        let program = parse(&lex(&invalid).unwrap()).unwrap();
+        let errors = check_program(&program, &schema).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("SQL produces `String`")),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.message.contains("may be NULL")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn cte_names_cannot_hide_declared_table_access_or_tenant_requirements() {
+        let requirement = TenantScopeRequirement {
+            table: "customers".into(),
+            column: "tenant_id".into(),
+            tenant_type: Type::Named("TenantId".into()),
+        };
+        let query =
+            "WITH customers AS (SELECT id, tenant_id FROM customers) SELECT id FROM customers";
+        assert!(verify_tenant_scoped_select(query, &[requirement], None).is_err());
+        assert_eq!(analyze_table_access(query, &["customers".into()]).0, None);
+        let errors = check_query(
+            query,
+            &Type::Int,
+            &source_schema(),
+            &HashMap::new(),
+            Span::default(),
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("shadows a declared table")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn unions_verify_each_branch_and_share_one_nominal_tenant_parameter() {
+        let ty = Type::Named("TenantId".into());
+        let requirements = ["customers", "visits"].map(|table| TenantScopeRequirement {
+            table: table.into(),
+            column: "tenant_id".into(),
+            tenant_type: ty.clone(),
+        });
+        let params = HashMap::from([
+            ("tid".into(), ty.clone()),
+            ("other".into(), ty),
+            ("raw".into(), Type::Int),
+        ]);
+        let left = "SELECT id FROM customers WHERE tenant_id = :tid";
+        let right = "SELECT id FROM visits WHERE tenant_id = :tid";
+        for query in [
+            format!("{left} UNION {right}"),
+            format!("{left} UNION ALL {right} UNION {left}"),
+            format!("WITH items AS ({left} UNION ALL {right}) SELECT id FROM items"),
+            format!("WITH items AS ({left}) SELECT id FROM items UNION ALL {right}"),
+            format!("{left} AND 'UNION SELECT' = 'UNION SELECT' UNION ALL {right}"),
+        ] {
+            assert_eq!(
+                verify_tenant_scoped_sql(&query, &requirements, Some(&params)),
+                Ok(Some("tid".into())),
+                "{query}"
+            );
+            assert_eq!(
+                verify_tenant_scoped_select(&query, &requirements, Some(&params)),
+                Ok(Some("tid".into())),
+                "{query}"
+            );
+        }
+        for branch in [
+            "SELECT id FROM visits",
+            "SELECT id FROM visits WHERE tenant_id = :other",
+            "SELECT id FROM visits WHERE tenant_id = :raw",
+            "SELECT id FROM visits WHERE tenant_id = :tid OR 1 = 1",
+            "SELECT v.id FROM visits v LEFT JOIN customers c ON c.id = v.id WHERE v.tenant_id = :tid",
+            "SELECT id FROM visits WHERE tenant_id = :tid AND id IN (SELECT id FROM customers)",
+        ] {
+            for query in [format!("{left} UNION ALL {branch}"), format!("WITH items AS ({left} UNION {branch}) SELECT id FROM items")] {
+                assert!(verify_tenant_scoped_sql(&query, &requirements, Some(&params)).is_err(), "{query}");
+            }
+        }
+        for query in [
+            format!("{left} INTERSECT {right}"),
+            format!("{left} EXCEPT {right}"),
+            format!("{left} UNION ({right})"),
+            format!("({left}) UNION {right}"),
+            format!("{left} UNION ALL"),
+            format!("{left} UNION DISTINCT {right}"),
+            format!("{left} UNION ALL DELETE FROM visits WHERE tenant_id = :tid"),
+            format!("{left}; {right}"),
+        ] {
+            assert!(
+                verify_tenant_scoped_sql(&query, &requirements, Some(&params)).is_err(),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn union_schema_and_parameter_checks_keep_branch_aliases_separate() {
+        let program = parse(&lex(r#"
+            table customers { id: Id primary auto tenant_id: Int required email: String(100) required }
+            table visits { id: Id primary auto tenant_id: Int required started: Timestamp required }
+            fn main() {}
+        "#).unwrap()).unwrap();
+        let schema = build_schema(&program).unwrap();
+        let params = HashMap::from([("tid".into(), Type::Int), ("wrong".into(), Type::String)]);
+        let check = |sql: &str| check_query(sql, &Type::Int, &schema, &params, Span::default());
+        for sql in [
+            "SELECT r.id FROM customers r WHERE r.tenant_id = :tid UNION ALL SELECT r.id FROM visits r WHERE r.tenant_id = :tid",
+            "WITH items AS (SELECT r.id FROM customers r WHERE r.tenant_id = :tid UNION ALL SELECT r.id FROM visits r WHERE r.tenant_id = :tid) SELECT id FROM items",
+        ] {
+            assert!(check(sql).is_empty(), "{sql}: {:?}", check(sql));
+        }
+        for sql in [
+            "SELECT r.email FROM customers r WHERE r.tenant_id = :tid UNION ALL SELECT r.email FROM visits r WHERE r.tenant_id = :tid",
+            "SELECT r.started FROM customers r WHERE r.tenant_id = :tid UNION ALL SELECT r.started FROM visits r WHERE r.tenant_id = :tid",
+            "WITH items AS (SELECT r.id FROM customers r WHERE r.tenant_id = :tid UNION ALL SELECT r.missing FROM visits r WHERE r.tenant_id = :tid) SELECT id FROM items",
+        ] {
+            assert!(check(sql).iter().any(|e| e.message.contains("does not exist")), "{sql}: {:?}", check(sql));
+        }
+        for sql in [
+            "SELECT r.id FROM customers r WHERE r.tenant_id = :wrong UNION ALL SELECT r.id FROM visits r WHERE r.tenant_id = :tid",
+            "WITH items AS (SELECT r.id FROM customers r WHERE r.tenant_id = :tid UNION ALL SELECT r.id FROM visits r WHERE r.tenant_id = :wrong) SELECT id FROM items UNION SELECT id FROM customers WHERE tenant_id = :tid",
+        ] {
+            assert!(check(sql).iter().any(|e| e.message.contains("expects `Int`")), "{sql}: {:?}", check(sql));
+        }
     }
 
     #[test]
