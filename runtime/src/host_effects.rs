@@ -395,7 +395,7 @@ impl<'program, 'services> Interpreter<'program, 'services> {
         {
             return Err(self.runtime_error(
                 span,
-                "mail_queue_template requires a MariaDB or MySQL outbox",
+                "mail_queue_template requires a MariaDB, MySQL, or PostgreSQL outbox",
             ));
         }
         if ![recipient, subject, data]

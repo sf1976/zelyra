@@ -6131,6 +6131,18 @@ fn main() {}
         .contains("<p>&lt;receipt&gt;</p>"));
     drop(batches);
 
+    execute_function_with_host_services_and_capabilities_and_policies(
+        &program,
+        "enqueue_template",
+        Vec::new(),
+        Some("postgresql://user:secret@127.0.0.1:5432/outbox_test"),
+        Some(&approved),
+        None,
+        host.clone(),
+    )
+    .unwrap();
+    assert_eq!(host.calls.load(Ordering::Relaxed), 4);
+
     let unapproved = source.replace(
         "Email(templates: [\"ReceiptMail\"])",
         "Email(templates: [\"OtherMail\"])",
@@ -6152,7 +6164,7 @@ fn main() {}
     )
     .unwrap_err();
     assert!(error.message.contains("Email(templates: [ReceiptMail])"));
-    assert_eq!(host.calls.load(Ordering::Relaxed), 3);
+    assert_eq!(host.calls.load(Ordering::Relaxed), 4);
 }
 
 #[test]
