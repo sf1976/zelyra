@@ -6411,7 +6411,7 @@ fn mail_outbox_database_support_is_explicit() {
     assert!(supports_mail_outbox_database(
         "mysql://user:secret@127.0.0.1:3306/app"
     ));
-    assert!(!supports_mail_outbox_database(
+    assert!(supports_mail_outbox_database(
         "postgres://user:secret@127.0.0.1:5432/app"
     ));
     assert!(!supports_mail_outbox_database("sqlite:///tmp/app.db"));

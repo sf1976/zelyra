@@ -531,6 +531,11 @@ jobs:
         env:
           ZELYRA_TEST_DATABASE_URL: postgres://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_ci
         run: cargo test --locked -p zelyra-database --lib postgres_outbox_transactions_retries_and_crash_recovery -- --ignored --nocapture
+      - name: Verify PostgreSQL transactional email queue and operator CLI
+        run: |
+          PGPASSWORD=zelyra_ci psql --host=127.0.0.1 --username=zelyra_ci --dbname=zelyra_ci --command='CREATE DATABASE zelyra_mail197_test'
+          ZELYRA_TEST_DATABASE_URL=postgresql://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_mail197_test \
+            cargo test --locked -p zelyra-cli --test postgres_mail_outbox postgres_mail_queue_and_operator_outbox_use_the_native_backend -- --ignored --exact
       - name: Verify reviewed zero-downtime migration phases on PostgreSQL
         env:
           ZELYRA_TEST_DATABASE_URL: postgres://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_ci

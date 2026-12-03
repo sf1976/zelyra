@@ -1,9 +1,10 @@
 # Anwendungs-E-Mail (seit 0.9.5, PDF-Anhänge in 1.0.7)
 
 Zelyras eigene E-Mail-API reiht Nachrichten über die transaktionale
-MariaDB-Outbox ein. Das Einreihen geschieht in derselben Transaktion wie die
-Geschäftsänderung. Ein separater, ausdrücklich gestarteter Outbox-Worker
-übernimmt den SMTP-Versand; eine Webanfrage wartet daher nicht auf das Relay.
+MariaDB- oder PostgreSQL-Outbox ein. Das Einreihen geschieht in derselben
+Transaktion wie die Geschäftsänderung. Ein separater, ausdrücklich gestarteter
+Outbox-Worker übernimmt den SMTP-Versand; eine Webanfrage wartet daher nicht
+auf das Relay.
 
 ## Projekt konfigurieren
 
@@ -163,8 +164,11 @@ zelyra outbox setup main.zyl
 zelyra outbox run main.zyl --handler zelyra.mail.send=deliver_mail --once
 ```
 
-Das Einreihen und Zustellen von Anwendungs-E-Mails verwendet derzeit die
-MariaDB-Outbox. Fehlgeschlagene Zustellungen werden wiederholt; die Zustellung
+Die Outbox-CLI verwendet die im Projekt deklarierte Datenbank und unterstützt
+MariaDB, MySQL und PostgreSQL. `zelyra outbox setup` legt die passende Tabelle
+ausdrücklich an. Einreihung von PostgreSQL-Mail, Worker-Wiederholung/-Recovery
+und CLI-Inspektion werden in CI mit einer echten Wegwerfdatenbank geprüft.
+Fehlgeschlagene Zustellungen werden wiederholt; die Zustellung
 erfolgt mindestens einmal. Ein Worker kann ausfallen, nachdem das Relay die
 Nachricht angenommen hat, aber bevor die Outbox die Quittierung speichert.
 Dadurch sind Duplikate möglich. Zelyra verwendet die stabile Outbox-Ereignis-ID
@@ -177,6 +181,9 @@ Der lokale End-to-End-Test sendet nur an eine SMTP-Senke auf dem Loopback:
 DATABASE_URL=mariadb://user:password@127.0.0.1:3306/app \
   bash tests/mail-outbox-e2e.sh
 ```
+
+Dieser vorhandene SMTP-Ende-zu-Ende-Test verwendet MariaDB; die PostgreSQL-
+Outbox-Parität wird separat mit PostgreSQL-Live-Tests geprüft.
 
 ## Serverseitige PDF-Dateien (1.0.7)
 
@@ -205,7 +212,8 @@ Empfänger, Betreff, Text und Dateiname plus Inhalt. `Bytes` muss ein durch
 HTML-Alternative sind es sechs Argumente; der HTML-Text steht an vierter
 Stelle. Je Nachricht ist höchstens ein PDF oder iCalendar-Anhang mit maximal
 2 MiB erlaubt. Dateinamen dürfen keine Pfade enthalten. Die Outbox-Payload ist
-auf 3 MiB begrenzt. Der Versand bleibt eine MariaDB-Transaktion und erfolgt
+auf 3 MiB begrenzt. Der Versand bleibt eine Transaktion der gewählten
+MariaDB-/PostgreSQL-Datenbank und erfolgt
 über den vorhandenen, ausdrücklich gestarteten Worker:
 
 ```zelyra

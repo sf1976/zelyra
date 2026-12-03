@@ -237,8 +237,9 @@ automatically.
 
 The Zelyra email API uses the same SMTP variables as password recovery. Set
 `[capabilities].email = true` as well, and add the exact SMTP host to
-`[network].allowed_hosts`. The 0.9.5 mail outbox supports MariaDB and must be
-created explicitly with `zelyra outbox setup main.zyl`.
+`[network].allowed_hosts`. The 0.9.5 mail outbox supports MariaDB, MySQL, and
+PostgreSQL and must be created explicitly with
+`zelyra outbox setup main.zyl`.
 `ZELYRA_MAIL_ACCOUNTS_FILE` applies only to application email; password
 recovery continues to use the individual SMTP variables.
 

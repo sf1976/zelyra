@@ -2720,3 +2720,11 @@ decision creates a new required or optional work item.
 **1.9.7 SQL set queries:** Top-level `UNION`/`UNION ALL`, including non-recursive CTEs, now verify tenant predicates and nominal parameter identity independently in every branch. Column aliases, parameter types and tableview projection checks remain branch-local. Public record-token queries still reject set operations; parenthesized sets, subqueries and `INTERSECT`/`EXCEPT` remain unsupported.
 
 **1.9.7 diagnostic language slice:** The CLI accepts global `--error-language en|de`; invalid or repeated selection fails with `E-CLI-002`. `E-NAME-001` unresolved function/variable messages have a German catalog entry, and JSON code/source spans remain stable. Other diagnostics still use their source text; the German catalog, remedy quality and proposed four-eyes `E-BUSINESS-014` acceptance remain open.
+
+**1.9.7 PostgreSQL email outbox follow-up:** Runtime `mail_queue` and the
+operator outbox CLI now use the database backend's PostgreSQL dispatch. An
+ignored live CLI integration test and CI job cover explicit setup, a Zelyra
+transactional enqueue, and JSON inspection on a disposable PostgreSQL
+database. The existing PostgreSQL outbox test covers worker retry/recovery;
+SMTP delivery through that worker and the broader shared-email gate remain
+open.

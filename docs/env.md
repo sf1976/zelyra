@@ -257,8 +257,8 @@ Passwortwiederherstellung. Zusätzlich muss `[capabilities].email = true`
 gesetzt sein. Der SMTP-Host muss exakt in `[network].allowed_hosts` stehen.
 `ZELYRA_MAIL_ACCOUNTS_FILE` betrifft nur Anwendungs-E-Mail; die
 Passwortwiederherstellung verwendet weiterhin die einzelnen SMTP-Variablen.
-Die Mail-Outbox unterstützt in 0.9.5 MariaDB und wird separat mit
-`zelyra outbox setup main.zyl` eingerichtet.
+Die Mail-Outbox unterstützt in 0.9.5 MariaDB, MySQL und PostgreSQL und wird
+separat mit `zelyra outbox setup main.zyl` eingerichtet.
 
 | Variable | Standard | Verwendung und Sicherheit |
 |---|---:|---|

@@ -117,8 +117,8 @@ pub(super) fn outbox_command(mut args: impl Iterator<Item = String>) -> ExitCode
         Ok(schema) => schema,
         Err(()) => return ExitCode::from(1),
     };
-    if schema.backend() != Backend::MariaDb {
-        eprintln!("error[E-OUTBOX-002]: the local outbox currently supports MariaDB projects only");
+    if schema.backend() == Backend::Sqlite {
+        eprintln!("error[E-OUTBOX-002]: the local outbox supports MariaDB, MySQL, and PostgreSQL projects only");
         return ExitCode::from(1);
     }
     let database_url = match project_outbox_database_url(&path, &schema) {
@@ -129,7 +129,7 @@ pub(super) fn outbox_command(mut args: impl Iterator<Item = String>) -> ExitCode
         }
     };
     let Some(database_url) = database_url else {
-        eprintln!("error[E-OUTBOX-003]: a MariaDB database URL is required for outbox {action}");
+        eprintln!("error[E-OUTBOX-003]: a MariaDB, MySQL, or PostgreSQL database URL is required for outbox {action}");
         eprintln!(
             "hint: set DATABASE_URL in the project .env file or export it in the environment; credentials are never copied into source"
         );
@@ -139,7 +139,7 @@ pub(super) fn outbox_command(mut args: impl Iterator<Item = String>) -> ExitCode
     match action.as_str() {
         "setup" => match zelyra_database::outbox::ensure_outbox(&database_url) {
             Ok(()) => {
-                println!("MariaDB outbox is ready");
+                println!("Database outbox is ready");
                 ExitCode::SUCCESS
             }
             Err(error) => {
@@ -186,7 +186,7 @@ pub(super) fn describe_outbox_inspection_error(error: &str, source_path: &str) -
     if error.contains("1146") && error.contains("_zelyra_outbox") {
         let source_path = shell_command_argument(source_path);
         format!(
-            "error[E-OUTBOX-005]: the MariaDB outbox table is missing\nhint: from the project directory, run `zelyra outbox setup {source_path}` once, then retry `zelyra outbox list`"
+            "error[E-OUTBOX-005]: the database outbox table is missing\nhint: from the project directory, run `zelyra outbox setup {source_path}` once, then retry `zelyra outbox list`"
         )
     } else {
         format!("error[E-OUTBOX-005]: {error}")

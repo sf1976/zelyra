@@ -1611,13 +1611,13 @@ impl<'program, 'services> Interpreter<'program, 'services> {
                 let database_url = self.database_url.as_deref().ok_or_else(|| {
                     self.runtime_error(
                         span,
-                        "mail_queue requires a MariaDB or MySQL database runtime",
+                        "mail_queue requires a MariaDB, MySQL, or PostgreSQL database runtime",
                     )
                 })?;
                 if !supports_mail_outbox_database(database_url) {
                     return Err(self.runtime_error(
                         span,
-                        "mail_queue currently requires MariaDB or MySQL; PostgreSQL outbox support is not available",
+                        "mail_queue requires a MariaDB, MySQL, or PostgreSQL outbox",
                     ));
                 }
                 let mut evaluated = Vec::with_capacity(args.len());

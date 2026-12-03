@@ -2099,7 +2099,7 @@ fn outbox_list_explains_how_to_create_a_missing_internal_table() {
         "MySqlError { ERROR 1146 (42S02): Table 'zelyra_app._zelyra_outbox' doesn't exist }",
         "main.zyl",
     );
-    assert!(missing.contains("error[E-OUTBOX-005]: the MariaDB outbox table is missing"));
+    assert!(missing.contains("error[E-OUTBOX-005]: the database outbox table is missing"));
     assert!(missing.contains("zelyra outbox setup main.zyl"));
     assert!(!missing.contains("MySqlError"));
 

@@ -5,7 +5,9 @@ use zelyra_mail::{MailAttachment, MailMessage, SmtpClient, SmtpConfig, SmtpSecur
 type DecodedAttachment = (String, String, Vec<u8>);
 
 pub fn supports_mail_outbox_database(database_url: &str) -> bool {
-    database_url.starts_with("mariadb://") || database_url.starts_with("mysql://")
+    database_url.starts_with("mariadb://")
+        || database_url.starts_with("mysql://")
+        || zelyra_database::is_postgres_url(database_url)
 }
 
 /// Build the transactional outbox INSERT for an already evaluated

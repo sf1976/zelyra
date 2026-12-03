@@ -1469,13 +1469,13 @@ fn transaction_queries(
                 let database_url = interpreter.database_url.as_deref().ok_or_else(|| {
                     interpreter.runtime_error(
                         expression.span,
-                        "mail_queue requires a MariaDB or MySQL database runtime",
+                        "mail_queue requires a MariaDB, MySQL, or PostgreSQL database runtime",
                     )
                 })?;
                 if !supports_mail_outbox_database(database_url) {
                     return Err(interpreter.runtime_error(
                         expression.span,
-                        "mail_queue currently requires MariaDB or MySQL; PostgreSQL outbox support is not available",
+                        "mail_queue requires a MariaDB, MySQL, or PostgreSQL outbox",
                     ));
                 }
                 let mut evaluated = Vec::with_capacity(args.len());

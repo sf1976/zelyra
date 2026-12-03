@@ -1,9 +1,9 @@
 # Application email (since 0.9.5, PDF attachments in 1.0.7)
 
 Zelyra's first-party email API queues messages through the transactional
-MariaDB outbox. Enqueueing happens in the same transaction as the business
-write. A separate, explicit outbox worker performs SMTP delivery, so a web
-request never waits for the relay.
+MariaDB or PostgreSQL outbox. Enqueueing happens in the same transaction as the
+business write. A separate, explicit outbox worker performs SMTP delivery, so
+a web request never waits for the relay.
 
 ## Configure a project
 
@@ -155,14 +155,17 @@ zelyra outbox setup main.zyl
 zelyra outbox run main.zyl --handler zelyra.mail.send=deliver_mail --once
 ```
 
-Mail queuing and dispatch currently use the MariaDB outbox. The worker retries
+The outbox CLI uses the database declared by the project and supports MariaDB,
+MySQL, and PostgreSQL. `zelyra outbox setup` creates the backend-specific table
+explicitly. PostgreSQL queue insertion, worker retry/recovery, and operator CLI
+inspection are exercised against a disposable live database in CI. The worker retries
 failed deliveries and delivery is at least once. A worker can fail after the
 relay accepted a message but before the outbox acknowledgement was stored, so
 duplicates are possible. Zelyra reuses the stable outbox event ID as the
 message ID; this helps diagnose duplicates but does not provide exactly-once
 delivery. The application must not treat the outbox as a general purpose queue.
 
-The local end-to-end test sends only to a loopback SMTP sink:
+The local SMTP end-to-end test sends only to a loopback sink (MariaDB):
 
 ```sh
 DATABASE_URL=mariadb://user:password@127.0.0.1:3306/app \
@@ -194,8 +197,8 @@ subject, text, filename, and content. `Bytes` must be a PDF produced by
 validated as `text/calendar`. With an HTML alternative it takes six arguments;
 the HTML body is fourth. Each message can contain at most one PDF or iCalendar
 attachment up to 2 MiB. Filenames cannot include paths. The outbox payload
-limit is 3 MiB. Queueing remains part of a MariaDB transaction and delivery
-uses the existing explicitly started worker:
+limit is 3 MiB. Queueing remains part of the selected MariaDB/PostgreSQL
+transaction and delivery uses the existing explicitly started worker:
 
 ```zelyra
 transaction {
