@@ -63,6 +63,7 @@ mod command_dispatch;
 mod console;
 mod database_cli;
 mod decision_cli;
+mod diagnostic_language;
 mod diff_verify;
 mod docs;
 mod edit;
@@ -213,6 +214,7 @@ Token- und Konfigurationsreferenz: https://github.com/sf1976/zelyra/blob/main/do
 "#;
 
 fn usage() {
+    eprintln!("  global: [--error-language en|de] selects supported diagnostic text (default: en)");
     eprintln!(
         "  zelyra uninstall [--yes] [--dry-run] removes the active installation after confirmation"
     );
@@ -269,6 +271,8 @@ fn version_command() -> ExitCode {
 
 const MACHINE_SCHEMA_VERSION: &str = "1";
 
+use diagnostic_language::ErrorLanguage;
+
 struct JsonDiagnosticCollector {
     path: String,
     source: String,
@@ -279,6 +283,11 @@ thread_local! {
     static JSON_DIAGNOSTICS: RefCell<Option<JsonDiagnosticCollector>> = const { RefCell::new(None) };
     static PROJECT_SOURCES: RefCell<Vec<project::ProjectSource>> = const { RefCell::new(Vec::new()) };
     static PROJECT_MODULES: RefCell<Vec<project::ProjectModule>> = const { RefCell::new(Vec::new()) };
+    static ERROR_LANGUAGE: std::cell::Cell<ErrorLanguage> = const { std::cell::Cell::new(ErrorLanguage::English) };
+}
+
+fn set_error_language(language: ErrorLanguage) {
+    ERROR_LANGUAGE.with(|selected| selected.set(language));
 }
 
 fn database_usage() {
@@ -1471,6 +1480,9 @@ fn span_value(source: &str, span: zelyra_ast::Span) -> Value {
 }
 
 fn diagnostic_with_span(path: &str, code: &str, message: &str, span: zelyra_ast::Span) {
+    let localized = ERROR_LANGUAGE
+        .with(|language| diagnostic_language::translate(language.get(), code, message));
+    let message = localized.as_ref();
     let source =
         PROJECT_SOURCES.with(|sources| sources.borrow().get(span.source_id as usize).cloned());
     let captured = JSON_DIAGNOSTICS.with(|collector| {

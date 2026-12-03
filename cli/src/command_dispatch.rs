@@ -355,7 +355,43 @@ pub(super) fn run() -> ExitCode {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
 
-    let mut args = env::args().skip(1);
+    let raw_arguments = env::args().skip(1).collect::<Vec<_>>();
+    let mut language = ErrorLanguage::English;
+    let mut language_seen = false;
+    let mut arguments = Vec::with_capacity(raw_arguments.len());
+    let mut index = 0;
+    while index < raw_arguments.len() {
+        let argument = &raw_arguments[index];
+        let value = if argument == "--error-language" {
+            index += 1;
+            raw_arguments.get(index).map(String::as_str)
+        } else if let Some(value) = argument.strip_prefix("--error-language=") {
+            Some(value)
+        } else {
+            arguments.push(argument.clone());
+            index += 1;
+            continue;
+        };
+        if language_seen {
+            eprintln!("error[E-CLI-002]: `--error-language` may be specified only once");
+            return ExitCode::from(2);
+        }
+        let Some(value) = value else {
+            eprintln!("error[E-CLI-002]: `--error-language` requires `en` or `de`");
+            return ExitCode::from(2);
+        };
+        let Some(parsed) = ErrorLanguage::parse(value) else {
+            eprintln!(
+                "error[E-CLI-002]: unsupported error language `{value}`; expected `en` or `de`"
+            );
+            return ExitCode::from(2);
+        };
+        language = parsed;
+        language_seen = true;
+        index += 1;
+    }
+    set_error_language(language);
+    let mut args = arguments.into_iter();
     let Some(command) = args.next() else {
         usage();
         return ExitCode::from(2);
