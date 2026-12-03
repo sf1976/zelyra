@@ -163,7 +163,7 @@ impl CalendarFixture {
                 .unwrap()
                 .create_sql(),
         );
-        fixture.apply("INSERT INTO booking_rooms (id, tenant_id, capacity, enabled) VALUES (11, 7, 1, true), (12, 7, 1, true), (13, 7, 1, true), (14, 7, 2, true), (15, 7, 1, true), (16, 7, 1, true), (18, 7, 1, true), (23, 7, 3, true), (24, 7, 3, true), (99, 9, 1, true)");
+        fixture.apply("INSERT INTO booking_rooms (id, tenant_id, capacity, enabled) VALUES (11, 7, 1, true), (12, 7, 1, true), (13, 7, 1, true), (14, 7, 2, true), (15, 7, 1, true), (16, 7, 1, true), (18, 7, 1, true), (23, 7, 3, true), (24, 7, 3, true), (25, 7, 1, true), (26, 7, 2, true), (99, 9, 1, true)");
         for (room, tenant) in [
             (11, 7),
             (12, 7),
@@ -174,6 +174,8 @@ impl CalendarFixture {
             (18, 7),
             (23, 7),
             (24, 7),
+            (25, 7),
+            (26, 7),
             (99, 9),
         ] {
             fixture.query("INSERT INTO booking_windows (tenant_id, room_id, starts_at, ends_at, enabled) VALUES (:tenant, :room, :start, :end, true)", vec![
@@ -310,12 +312,31 @@ impl CalendarFixture {
         range: (i64, i64),
         session: Option<i64>,
     ) -> Result<Value, RuntimeError> {
+        let current_room = self
+            .query(
+                "SELECT room_id FROM booking_events WHERE id = :id",
+                vec![("id".into(), QueryValue::Int(booking))],
+            )
+            .rows[0][0]
+            .parse::<i64>()
+            .unwrap();
+        self.reschedule_to(tenant, booking, current_room, range, session)
+    }
+    fn reschedule_to(
+        &self,
+        tenant: i64,
+        booking: i64,
+        target_room: i64,
+        range: (i64, i64),
+        session: Option<i64>,
+    ) -> Result<Value, RuntimeError> {
         execute_api_function_with_capabilities_and_policies(
             &self.program,
             "reschedule_booking",
             vec![
                 Value::Int(tenant),
                 Value::Int(booking),
+                Value::Int(target_room),
                 Value::Timestamp(range.0),
                 Value::Timestamp(range.1),
             ],
@@ -351,6 +372,35 @@ impl CalendarFixture {
             });
             gate.wait();
             (reschedule.join().unwrap(), reserve.join().unwrap())
+        })
+    }
+    fn race_cross_resource_move_and_reserve(
+        &self,
+        booking: i64,
+        target_room: i64,
+        range: (i64, i64),
+    ) -> (Result<Value, RuntimeError>, Result<Value, RuntimeError>) {
+        let gate = Arc::new(Barrier::new(3));
+        thread::scope(|scope| {
+            let move_gate = Arc::clone(&gate);
+            let moved = scope.spawn(move || {
+                move_gate.wait();
+                self.reschedule_to(7, booking, target_room, range, Some(7))
+            });
+            let reserve_gate = Arc::clone(&gate);
+            let reserved = scope.spawn(move || {
+                reserve_gate.wait();
+                self.call(
+                    "reserve_booking",
+                    7,
+                    target_room,
+                    range,
+                    "cross-resource-race",
+                    Some(7),
+                )
+            });
+            gate.wait();
+            (moved.join().unwrap(), reserved.join().unwrap())
         })
     }
     fn race(&self, room: i64, same_key: bool) -> Vec<Value> {
@@ -651,6 +701,80 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         "1",
         "concurrent reschedule and reservation must not exceed capacity"
     );
+    let cross_resource = booking_id(&fixture.reserve(16, "cross-resource-first")).unwrap();
+    let cross_range = (START + 2 * HOUR, START + 3 * HOUR);
+    assert_eq!(
+        fixture
+            .reschedule_to(7, cross_resource, 12, cross_range, Some(7))
+            .unwrap(),
+        Value::Result(Ok(Box::new(Value::Bool(true))))
+    );
+    assert_eq!(
+        fixture
+            .reschedule_to(7, cross_resource, 12, cross_range, Some(7))
+            .unwrap(),
+        Value::Result(Ok(Box::new(Value::Bool(false))))
+    );
+    assert_denied(
+        fixture
+            .call(
+                "reserve_booking",
+                7,
+                12,
+                cross_range,
+                "moved-capacity",
+                Some(7),
+            )
+            .unwrap(),
+    );
+    assert!(booking_id(
+        &fixture
+            .call(
+                "reserve_booking",
+                7,
+                16,
+                cross_range,
+                "old-resource-freed",
+                Some(7)
+            )
+            .unwrap()
+    )
+    .is_some());
+    let moved_room = fixture.query(
+        "SELECT room_id FROM booking_events WHERE tenant_id = 7 AND id = :id",
+        vec![("id".into(), QueryValue::Int(cross_resource))],
+    );
+    assert_eq!(moved_room.rows[0][0], "12");
+    assert!(fixture
+        .reschedule_to(7, cross_resource, 99, cross_range, Some(7))
+        .is_err());
+    let racing_booking = fixture.reserve(26, "cross-resource-race-booking");
+    let racing_move = booking_id(&racing_booking).unwrap_or_else(|| panic!("{racing_booking:?}"));
+    let (move_result, reserve_result) =
+        fixture.race_cross_resource_move_and_reserve(racing_move, 25, cross_range);
+    let moved = move_result.unwrap();
+    let reserved = reserve_result.unwrap();
+    let move_succeeded =
+        matches!(&moved, Value::Result(Ok(result)) if **result == Value::Bool(true));
+    let reserve_succeeded = booking_id(&reserved).is_some();
+    assert_eq!(
+        move_succeeded as u8 + reserve_succeeded as u8,
+        1,
+        "exactly one cross-resource move or reservation should claim the last slot: move={moved:?}, reserve={reserved:?}"
+    );
+    assert_eq!(
+        fixture
+            .query(
+                "SELECT COUNT(*) FROM booking_events WHERE tenant_id = 7 AND room_id = 25 AND status = 'Confirmed' AND starts_at < :end AND ends_at > :start",
+                vec![
+                    ("start".into(), QueryValue::Timestamp(cross_range.0)),
+                    ("end".into(), QueryValue::Timestamp(cross_range.1)),
+                ],
+            )
+            .rows[0][0],
+        "1",
+        "a cross-resource move and a reservation must not exceed target capacity"
+    );
     assert!(booking_id(&fixture.reserve(11, "after-cancel")).is_some());
     assert_eq!(fixture.count(11), 2);
     let booked = fixture
@@ -866,7 +990,7 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     assert!(
         String::from_utf8_lossy(&result.stdout).contains("PASS native calendar CLI reservation")
     );
-    assert_eq!(fixture.count(16), 1);
+    assert_eq!(fixture.count(16), 2);
     let source = include_str!("../../examples/native_calendar_booking.zyl");
     let source = if fixture.postgres {
         source.replace("engine: mariadb", "engine: postgres")
@@ -929,7 +1053,7 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
             entry.to_str().unwrap(),
             "reschedule",
             "--args",
-            &format!("[7,{task_booking_id},1704070800000,1704074400000]"),
+            &format!("[7,{task_booking_id},17,1704070800000,1704074400000]"),
         ])
         .env("ZELYRA_DATABASE_MAIN_URL", &fixture.url)
         .output()

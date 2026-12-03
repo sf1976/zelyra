@@ -143,9 +143,9 @@ fn cancel_booking(tenant_id: TenantId, booking_id: Id) -> Result<Bool, String>
     }
 }
 
-// Rescheduling is limited to the booking's existing resource. Lock the resource
-// before locking event rows, matching the reservation lock order.
-fn reschedule_booking(tenant_id: TenantId, booking_id: Id,
+// Lock old and target resources in ascending ID order to serialize moves
+// without introducing a lock-order cycle with another resource move.
+fn reschedule_booking(tenant_id: TenantId, booking_id: Id, target_room_id: Id,
                       starts_at: Timestamp, ends_at: Timestamp) -> Result<Bool, String>
     uses Database(read: [booking_rooms, booking_windows, booking_events]),
          Database(write: [booking_events])
@@ -160,12 +160,18 @@ fn reschedule_booking(tenant_id: TenantId, booking_id: Id,
         if candidate[0].status != "Confirmed" {
             return Err("Only a confirmed booking can be rescheduled")
         }
-        if candidate[0].starts_at == starts_at && candidate[0].ends_at == ends_at {
-            return Ok(false)
-        }
-
         room_id = candidate[0].room_id
-        _busy = calendar_reserve_lock_intervals("RoomBookings", tenant_id, room_id, starts_at, ends_at)
+        room_order = json_decode<Int>(json_encode(room_id))
+        target_room_order = json_decode<Int>(json_encode(target_room_id))
+        if room_id == target_room_id {
+            _busy = calendar_reserve_lock_intervals("RoomBookings", tenant_id, room_id, starts_at, ends_at)
+        } else if room_order < target_room_order {
+            _old_busy = calendar_reserve_lock_intervals("RoomBookings", tenant_id, room_id, starts_at, ends_at)
+            _target_busy = calendar_reserve_lock_intervals("RoomBookings", tenant_id, target_room_id, starts_at, ends_at)
+        } else {
+            _target_busy = calendar_reserve_lock_intervals("RoomBookings", tenant_id, target_room_id, starts_at, ends_at)
+            _old_busy = calendar_reserve_lock_intervals("RoomBookings", tenant_id, room_id, starts_at, ends_at)
+        }
         current = sql_decode<BookingForReschedule[]>(sql<Int[]> {
             SELECT room_id, starts_at, ends_at, units, status FROM booking_events
             WHERE tenant_id = :tenant_id AND id = :booking_id FOR UPDATE
@@ -176,20 +182,24 @@ fn reschedule_booking(tenant_id: TenantId, booking_id: Id,
         if current[0].status != "Confirmed" {
             return Err("Only a confirmed booking can be rescheduled")
         }
+        if current[0].room_id == target_room_id
+            && current[0].starts_at == starts_at && current[0].ends_at == ends_at {
+            return Ok(false)
+        }
         rooms = sql_decode<RoomCapacity[]>(sql<Int[]> {
             SELECT capacity FROM booking_rooms
-            WHERE tenant_id = :tenant_id AND id = :room_id AND enabled = true FOR UPDATE
+            WHERE tenant_id = :tenant_id AND id = :target_room_id AND enabled = true FOR UPDATE
         })
         if len(rooms) != 1 { return Err("The resource is unavailable") }
         windows = sql_decode<BookingWindow[]>(sql<Int[]> {
             SELECT starts_at, ends_at FROM booking_windows
-            WHERE tenant_id = :tenant_id AND room_id = :room_id AND enabled = true
+            WHERE tenant_id = :tenant_id AND room_id = :target_room_id AND enabled = true
               AND starts_at <= :starts_at AND ends_at >= :ends_at FOR UPDATE
         })
         if len(windows) == 0 { return Err("The interval is outside resource availability") }
         occupied_rows = sql_decode<BookingCapacityEvent[]>(sql<Int[]> {
             SELECT starts_at, ends_at, units FROM booking_events
-            WHERE tenant_id = :tenant_id AND room_id = :room_id AND id <> :booking_id
+            WHERE tenant_id = :tenant_id AND room_id = :target_room_id AND id <> :booking_id
               AND status = 'Confirmed' AND starts_at < :ends_at AND ends_at > :starts_at
             FOR UPDATE
         })
@@ -204,7 +214,7 @@ fn reschedule_booking(tenant_id: TenantId, booking_id: Id,
             Err(message) => { return Err(message) }
         }
         sql {
-            UPDATE booking_events SET starts_at = :starts_at, ends_at = :ends_at
+            UPDATE booking_events SET room_id = :target_room_id, starts_at = :starts_at, ends_at = :ends_at
             WHERE tenant_id = :tenant_id AND id = :booking_id AND status = 'Confirmed'
         }
         return Ok(true)
@@ -296,16 +306,17 @@ fn cancel_booking_cli(tenant_number: Int, booking_number: Int)
     print(json_encode(result))
 }
 
-fn reschedule_booking_cli(tenant_number: Int, booking_number: Int,
+fn reschedule_booking_cli(tenant_number: Int, booking_number: Int, target_room_number: Int,
                           start_millis: Int, end_millis: Int)
     uses Database(read: [booking_rooms, booking_windows, booking_events]),
          Database(write: [booking_events])
 {
     tenant_id = json_decode<TenantId>(json_encode(tenant_number))
     booking_id = json_decode<Id>(json_encode(booking_number))
+    target_room_id = json_decode<Id>(json_encode(target_room_number))
     starts_at = json_decode<Timestamp>(json_encode(start_millis))
     ends_at = json_decode<Timestamp>(json_encode(end_millis))
-    result = reschedule_booking(tenant_id, booking_id, starts_at, ends_at)
+    result = reschedule_booking(tenant_id, booking_id, target_room_id, starts_at, ends_at)
     assert_ok(result)
     print(json_encode(result))
 }

@@ -26,12 +26,13 @@ release yet.
   `Cancelled` in a transaction, and returns `false` on a repeated cancellation.
   A foreign tenant or missing authenticated session is rejected. The operator
   task `cancel` accepts `[tenant_id, booking_id]` on a disposable demo database.
-- `reschedule_booking` moves a confirmed booking within the same resource. It
-  locks that resource before overlapping events, rechecks availability and
-  capacity, then updates the booking in one transaction. Repeating the same
-  target returns `false`; resource changes and reschedule notifications are not
-  implemented. The operator task `reschedule` accepts
-  `[tenant_id, booking_id, start_millis, end_millis]`.
+- `reschedule_booking` moves a confirmed booking to a target resource and time.
+  It locks the old and target resources in ascending ID order, rechecks target
+  availability and weighted capacity, then updates both resource and interval
+  in one transaction. Repeating the same target returns `false`; a foreign or
+  disabled target is rejected. Reschedule notifications are not implemented.
+  The operator task `reschedule` accepts
+  `[tenant_id, booking_id, target_room_id, start_millis, end_millis]`.
 - `reserve_booking` persists a positive `units` weight for each event and
   checks the sum of overlapping weights against the room capacity. A same-
   resource reschedule keeps that weight and includes it in the target check.
@@ -96,7 +97,7 @@ worker.
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request","customer@example.test",1]'
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl occupied --args '[7,11,1704067200000,1704070800000]'
 # Use the booking ID returned by reserve to move it by one hour:
-./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reschedule --args '[7,BOOKING_ID,1704070800000,1704074400000]'
+./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reschedule --args '[7,BOOKING_ID,ROOM_ID,1704070800000,1704074400000]'
 # Use the same booking ID to cancel it:
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl cancel --args '[7,BOOKING_ID]'
 ```
@@ -122,10 +123,10 @@ This package is still partial. A successful booking queues one confirmation
 email in the same transaction; an idempotent retry does not duplicate it, and
 rollback removes it. The first cancellation transactionally queues one
 cancellation email; an idempotent retry does not duplicate it. Same-resource
-rescheduling checks capacity and availability transactionally but sends no
+same or changed-resource rescheduling checks capacity and availability
+transactionally but sends no
 notification. Reminder notifications and their templates are not implemented.
-The example also lacks persisted weekly
-recurrence or date exceptions, resource-changing rescheduling,
+The example also lacks persisted weekly recurrence or date exceptions,
 native calendar views, public booking/management tokens, and external provider
 synchronization.
 Those remain release-gate requirements alongside broader browser and upgrade
