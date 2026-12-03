@@ -61,15 +61,20 @@ fn check_localizes_supported_names_and_preserves_structured_identity() {
 
 #[test]
 fn unsupported_or_ambiguous_language_selection_fails_closed() {
-    let unsupported = run(&["--error-language", "fr", "--version"]);
+    let unsupported = run(&["--error-language", "fr\u{001b}[31m", "--version"]);
     assert_eq!(unsupported.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&unsupported.stderr);
     assert!(stderr.contains("E-CLI-002"), "{stderr}");
     assert!(stderr.contains("expected `en` or `de`"));
+    assert!(
+        !stderr.contains("fr\u{001b}"),
+        "invalid user input must not be echoed: {stderr}"
+    );
 
     let missing = run(&["--version", "--error-language"]);
     assert_eq!(missing.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("requires `en` or `de`"));
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("requires `en` or `de`"), "{stderr}");
 
     let duplicate = run(&[
         "check",
@@ -79,4 +84,9 @@ fn unsupported_or_ambiguous_language_selection_fails_closed() {
     ]);
     assert_eq!(duplicate.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("specified only once"));
+
+    let duplicate_after_german = run(&["--error-language=de", "--error-language=en", "--version"]);
+    assert_eq!(duplicate_after_german.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&duplicate_after_german.stderr)
+        .contains("darf nur einmal angegeben werden"));
 }

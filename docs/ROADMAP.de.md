@@ -2829,7 +2829,7 @@ Windows-Artefakte, SHA-256-Dateien, SPDX-SBOMs und Attestierungen.
 
 **1.9.7 SQL-Set-Abfragen:** Top-Level-`UNION`/`UNION ALL` einschließlich nichtrekursiver CTEs prüfen Tenant-Filter und nominale Parameteridentität jetzt separat in jedem Zweig. Spaltenaliase, Parametertypen und Tableview-Projektionsprüfungen bleiben je Zweig getrennt. Öffentliche Datensatz-Token-Abfragen weisen Set-Operationen weiter zurück; parenthesierte Sets, Unterabfragen und `INTERSECT`/`EXCEPT` bleiben ununterstützt.
 
-**1.9.7 Diagnosesprache (Teilumfang):** Die CLI akzeptiert global `--error-language en|de`; ungültige oder mehrfache Angaben werden mit `E-CLI-002` abgewiesen. Für nicht auflösbare Funktions-/Variablennamen (`E-NAME-001`) gibt es deutsche Meldungen; JSON-Code und Quellspanne bleiben stabil. Andere Diagnosen verwenden weiterhin ihren Ursprungstext. Übersetzungskatalog, Lösungshinweise und das vorgeschlagene Vier-Augen-Muster `E-BUSINESS-014` bleiben offen.
+**1.9.7 Diagnosesprache (Teilumfang):** Die CLI akzeptiert global `--error-language en|de`; ungültige oder mehrfache Angaben werden mit `E-CLI-002` abgewiesen. Für nicht auflösbare Funktions-/Variablennamen (`E-NAME-001`) gibt es deutsche Meldungen. Ein doppelter Schalter nach deutscher Sprachwahl wird übersetzt; ungültige Eingaben werden nicht ins Terminal gespiegelt. JSON-Code und Quellspanne bleiben stabil. Andere Diagnosen verwenden weiterhin ihren Ursprungstext. Übersetzungskatalog, Lösungshinweise und das vorgeschlagene Vier-Augen-Muster `E-BUSINESS-014` bleiben offen.
 
 **1.9.7 PostgreSQL-Mail-Outbox (Folgeänderung):** Laufzeit-`mail_queue` und
 Operator-Outbox-CLI verwenden jetzt den PostgreSQL-Pfad des gemeinsamen

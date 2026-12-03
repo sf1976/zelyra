@@ -30,6 +30,15 @@ pub(super) fn translate<'a>(language: ErrorLanguage, code: &str, message: &'a st
             let name = &text["unknown variable `".len()..text.len() - 1];
             Cow::Owned(format!("unbekannte Variable `{name}`"))
         }
+        ("E-CLI-002", "`--error-language` may be specified only once") => {
+            Cow::Borrowed("`--error-language` darf nur einmal angegeben werden")
+        }
+        ("E-CLI-002", "`--error-language` requires `en` or `de`") => {
+            Cow::Borrowed("`--error-language` benötigt `en` oder `de`")
+        }
+        ("E-CLI-002", "unsupported error language; expected `en` or `de`") => {
+            Cow::Borrowed("Nicht unterstützte Diagnosesprache; erwartet `en` oder `de`")
+        }
         _ => Cow::Borrowed(message),
     }
 }
@@ -72,6 +81,22 @@ mod tests {
         assert_eq!(
             translate(ErrorLanguage::German, "E-TYPE-001", "type mismatch"),
             "type mismatch"
+        );
+        assert_eq!(
+            translate(
+                ErrorLanguage::German,
+                "E-CLI-002",
+                "`--error-language` requires `en` or `de`"
+            ),
+            "`--error-language` benötigt `en` oder `de`"
+        );
+        assert_eq!(
+            translate(
+                ErrorLanguage::German,
+                "E-CLI-002",
+                "unsupported error language; expected `en` or `de`"
+            ),
+            "Nicht unterstützte Diagnosesprache; erwartet `en` oder `de`"
         );
     }
 }

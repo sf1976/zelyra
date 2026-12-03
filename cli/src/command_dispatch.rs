@@ -349,6 +349,11 @@ fn entry_argument_value(
     }
 }
 
+fn report_error_language_selection_failure(language: ErrorLanguage, message: &str) {
+    let message = diagnostic_language::translate(language, "E-CLI-002", message);
+    eprintln!("error[E-CLI-002]: {message}");
+}
+
 pub(super) fn run() -> ExitCode {
     #[cfg(unix)]
     unsafe {
@@ -373,16 +378,23 @@ pub(super) fn run() -> ExitCode {
             continue;
         };
         if language_seen {
-            eprintln!("error[E-CLI-002]: `--error-language` may be specified only once");
+            report_error_language_selection_failure(
+                language,
+                "`--error-language` may be specified only once",
+            );
             return ExitCode::from(2);
         }
         let Some(value) = value else {
-            eprintln!("error[E-CLI-002]: `--error-language` requires `en` or `de`");
+            report_error_language_selection_failure(
+                language,
+                "`--error-language` requires `en` or `de`",
+            );
             return ExitCode::from(2);
         };
         let Some(parsed) = ErrorLanguage::parse(value) else {
-            eprintln!(
-                "error[E-CLI-002]: unsupported error language `{value}`; expected `en` or `de`"
+            report_error_language_selection_failure(
+                language,
+                "unsupported error language; expected `en` or `de`",
             );
             return ExitCode::from(2);
         };
