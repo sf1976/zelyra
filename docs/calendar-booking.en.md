@@ -16,8 +16,8 @@ release yet.
   events. The conflict check, idempotency lookup, capacity check, and insert run
   in the same transaction. PostgreSQL uses `READ COMMITTED`.
 - A request key is stored as a SHA-256 hash, is case-sensitive, and is limited
-  to 1–128 characters. The request payload hash binds it to the room and UTC
-  interval. Repeating the same key and payload returns the original ID;
+  to 1–128 characters. The request payload hash binds it to the room, UTC
+  interval, and requested capacity units. Repeating the same key and payload returns the original ID;
   reusing it for different input fails. A retry of a cancelled booking returns
   its original ID and does not reactivate it.
 - `reserve_then_rollback` demonstrates that an outer business error rolls back
@@ -32,10 +32,13 @@ release yet.
   target returns `false`; resource changes and reschedule notifications are not
   implemented. The operator task `reschedule` accepts
   `[tenant_id, booking_id, start_millis, end_millis]`.
+- `reserve_booking` persists a positive `units` weight for each event and
+  checks the sum of overlapping weights against the room capacity. A same-
+  resource reschedule keeps that weight and includes it in the target check.
 - Tenant-scoped queries and API-session tenant binding are checked by the
   runtime. The live acceptance test exercises concurrent last-slot requests,
-  tenant isolation, duplicate retries, cancellation, and rollback on MariaDB
-  and PostgreSQL.
+  tenant isolation, duplicate retries, cancellation, weighted-capacity
+  contention, rescheduling, and rollback on MariaDB and PostgreSQL.
 
 All code paths that create reservations must use the same resource-row lock.
 Writers that bypass this application and issue direct SQL are outside this
@@ -89,8 +92,8 @@ worker.
 
 ```sh
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl prepare_demo --args '[7,11]'
-./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request","customer@example.test"]'
-./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request","customer@example.test"]'
+./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request","customer@example.test",1]'
+./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request","customer@example.test",1]'
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl occupied --args '[7,11,1704067200000,1704070800000]'
 # Use the booking ID returned by reserve to move it by one hour:
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reschedule --args '[7,BOOKING_ID,1704070800000,1704074400000]'
@@ -98,6 +101,7 @@ worker.
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl cancel --args '[7,BOOKING_ID]'
 ```
 
+The last argument is the requested number of capacity units; this example requests one.
 The two `reserve` calls print the same booking ID. A changed interval with the
 same key returns an error; a different key for an already-full room returns a
 capacity error. Timestamps in the CLI arguments are Unix epoch milliseconds.
@@ -120,7 +124,7 @@ rollback removes it. Cancellation changes the booking state but sends no email.
 Same-resource rescheduling checks capacity and availability transactionally but
 sends no notification. Reminder and cancellation notifications and their
 templates are not implemented. The example also lacks persisted weekly
-recurrence or date exceptions, weighted events, resource-changing rescheduling,
+recurrence or date exceptions, resource-changing rescheduling,
 native calendar views, public booking/management tokens, and external provider
 synchronization.
 Those remain release-gate requirements alongside broader browser and upgrade

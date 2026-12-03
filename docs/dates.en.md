@@ -98,6 +98,14 @@ pure builtin accepts at most 100,000 valid UTC intervals, does not query the
 database, and does not enforce permissions. Load capacity and events first
 from an authorized tenant and resource context.
 
+`calendar_weighted_capacity_available_result(start, end, occupied_events,
+capacity, requested_units) -> Result<Bool, String>` accepts preloaded
+`(start, end, units)` tuples. Each event's positive `units` value contributes
+to capacity while it overlaps the request. It uses the same interval and
+100,000-event limits and does not load or authorize records. The runnable
+booking example persists these weights and includes them in both reservation
+and rescheduling checks.
+
 `calendar_icalendar_result(events, generated_at) -> Result<String, String>`
 builds a read-only UTC feed from prechecked `(uid, start, end, summary,
 description)` tuples. UIDs must be unique; TEXT values are escaped and UTF-8

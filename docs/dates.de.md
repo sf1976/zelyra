@@ -107,6 +107,14 @@ belegen nicht gleichzeitig Kapazität. Das pure Builtin akzeptiert höchstens
 Rechte. Kapazität und Termine müssen zuvor aus dem autorisierten Mandanten- und
 Ressourcenkontext geladen worden sein.
 
+`calendar_weighted_capacity_available_result(start, ende, belegte_ereignisse,
+kapazitaet, angeforderte_einheiten) -> Result<Bool, String>` verarbeitet
+vorgeladene Tupel `(start, ende, einheiten)`. Der positive Wert `einheiten`
+zählt während der Überschneidung zur Kapazität. Intervall- und Limit von
+100.000 Ereignissen entsprechen dem ungewichteten Builtin; Datensätze werden
+nicht geladen oder autorisiert. Das ausführbare Buchungsbeispiel speichert die
+Gewichte und prüft sie bei Reservierung und Umbuchung.
+
 `calendar_icalendar_result(ereignisse, generiert_am) -> Result<String, String>`
 erstellt einen reinen Lese-Feed mit UTC-Zeiten aus vorgeprüften Tupeln
 `(uid, start, ende, titel, beschreibung)`. UIDs müssen eindeutig sein;

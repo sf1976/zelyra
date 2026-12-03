@@ -27,6 +27,7 @@ table booking_events scoped by tenant_id: TenantId {
     room: booking_rooms required
     starts_at: Timestamp required
     ends_at: Timestamp required
+    units: Int required
     status: String(24) required default "Confirmed"
     request_key_hash: String(64) required unique within tenant
     request_hash: String(64) required
@@ -41,17 +42,19 @@ table booking_events scoped by tenant_id: TenantId {
         state: status
         occupying_states: [Confirmed]
     }
-    validate { ends_at > starts_at: "Booking must end after it starts" }
+    validate { ends_at > starts_at && units > 0: "Booking interval and units must be positive" }
 }
 
 struct PriorBooking { id: Id request_hash: String }
 struct BookingStatus { status: String }
-struct BookingForReschedule { room_id: Id starts_at: Timestamp ends_at: Timestamp status: String }
+struct BookingForReschedule { room_id: Id starts_at: Timestamp ends_at: Timestamp units: Int status: String }
 struct RoomCapacity { capacity: Int }
 struct BookingWindow { starts_at: Timestamp ends_at: Timestamp }
+struct BookingCapacityEvent { starts_at: Timestamp ends_at: Timestamp units: Int }
 
 fn reserve_booking(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
-                   ends_at: Timestamp, request_key: String, customer_email: String) -> Result<Id, String>
+                   ends_at: Timestamp, request_key: String, customer_email: String,
+                   requested_units: Int) -> Result<Id, String>
     uses Database(read: [booking_rooms, booking_windows, booking_events]),
          Database(write: [booking_events, _zelyra_outbox]), Email
 {
@@ -59,10 +62,11 @@ fn reserve_booking(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
         return Err("The idempotency key must contain 1 to 128 characters")
     }
     if ends_at <= starts_at { return Err("The booking interval must be non-empty") }
+    if requested_units <= 0 { return Err("Requested booking units must be positive") }
     request_key_hash = hash_sha256(request_key)
-    request_hash = hash_sha256(json_encode((room_id, starts_at, ends_at)))
+    request_hash = hash_sha256(json_encode((room_id, starts_at, ends_at, requested_units)))
     transaction {
-        busy = calendar_reserve_lock_intervals("RoomBookings", tenant_id, room_id, starts_at, ends_at)
+        _busy = calendar_reserve_lock_intervals("RoomBookings", tenant_id, room_id, starts_at, ends_at)
         prior = sql_decode<PriorBooking[]>(sql<Int[]> {
             SELECT id, request_hash FROM booking_events
             WHERE tenant_id = :tenant_id AND request_key_hash = :request_key_hash FOR UPDATE
@@ -84,15 +88,24 @@ fn reserve_booking(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
               AND starts_at <= :starts_at AND ends_at >= :ends_at FOR UPDATE
         })
         if len(windows) == 0 { return Err("The interval is outside resource availability") }
-        match calendar_capacity_available_result(starts_at, ends_at, busy, rooms[0].capacity, 1) {
+        occupied_rows = sql_decode<BookingCapacityEvent[]>(sql<Int[]> {
+            SELECT starts_at, ends_at, units FROM booking_events
+            WHERE tenant_id = :tenant_id AND room_id = :room_id AND status = 'Confirmed'
+              AND starts_at < :ends_at AND ends_at > :starts_at FOR UPDATE
+        })
+        mutable occupied: Tuple<Timestamp, Timestamp, Int>[] = []
+        for event in occupied_rows {
+            occupied = append(occupied, (event.starts_at, event.ends_at, event.units))
+        }
+        match calendar_weighted_capacity_available_result(starts_at, ends_at, occupied, rooms[0].capacity, requested_units) {
             Ok(available) => {
                 if !available { return Err("The resource has no remaining capacity") }
             }
             Err(message) => { return Err(message) }
         }
         sql {
-            INSERT INTO booking_events (tenant_id, room_id, starts_at, ends_at, status, request_key_hash, request_hash)
-            VALUES (:tenant_id, :room_id, :starts_at, :ends_at, 'Confirmed', :request_key_hash, :request_hash)
+            INSERT INTO booking_events (tenant_id, room_id, starts_at, ends_at, units, status, request_key_hash, request_hash)
+            VALUES (:tenant_id, :room_id, :starts_at, :ends_at, :requested_units, 'Confirmed', :request_key_hash, :request_hash)
         }
         booking_id = sql_decode<Id>(sql<Int> {
             SELECT id FROM booking_events
@@ -136,7 +149,7 @@ fn reschedule_booking(tenant_id: TenantId, booking_id: Id,
     if ends_at <= starts_at { return Err("The booking interval must be non-empty") }
     transaction {
         candidate = sql_decode<BookingForReschedule[]>(sql<Int[]> {
-            SELECT room_id, starts_at, ends_at, status FROM booking_events
+            SELECT room_id, starts_at, ends_at, units, status FROM booking_events
             WHERE tenant_id = :tenant_id AND id = :booking_id
         })
         if len(candidate) == 0 { return Err("The booking was not found") }
@@ -150,7 +163,7 @@ fn reschedule_booking(tenant_id: TenantId, booking_id: Id,
         room_id = candidate[0].room_id
         _busy = calendar_reserve_lock_intervals("RoomBookings", tenant_id, room_id, starts_at, ends_at)
         current = sql_decode<BookingForReschedule[]>(sql<Int[]> {
-            SELECT room_id, starts_at, ends_at, status FROM booking_events
+            SELECT room_id, starts_at, ends_at, units, status FROM booking_events
             WHERE tenant_id = :tenant_id AND id = :booking_id FOR UPDATE
         })
         if len(current) == 0 || current[0].room_id != room_id {
@@ -170,17 +183,17 @@ fn reschedule_booking(tenant_id: TenantId, booking_id: Id,
               AND starts_at <= :starts_at AND ends_at >= :ends_at FOR UPDATE
         })
         if len(windows) == 0 { return Err("The interval is outside resource availability") }
-        occupied_rows = sql_decode<BookingWindow[]>(sql<Int[]> {
-            SELECT starts_at, ends_at FROM booking_events
+        occupied_rows = sql_decode<BookingCapacityEvent[]>(sql<Int[]> {
+            SELECT starts_at, ends_at, units FROM booking_events
             WHERE tenant_id = :tenant_id AND room_id = :room_id AND id <> :booking_id
               AND status = 'Confirmed' AND starts_at < :ends_at AND ends_at > :starts_at
             FOR UPDATE
         })
-        mutable occupied: Tuple<Timestamp, Timestamp>[] = []
+        mutable occupied: Tuple<Timestamp, Timestamp, Int>[] = []
         for event in occupied_rows {
-            occupied = append(occupied, (event.starts_at, event.ends_at))
+            occupied = append(occupied, (event.starts_at, event.ends_at, event.units))
         }
-        match calendar_capacity_available_result(starts_at, ends_at, occupied, rooms[0].capacity, 1) {
+        match calendar_weighted_capacity_available_result(starts_at, ends_at, occupied, rooms[0].capacity, current[0].units) {
             Ok(available) => {
                 if !available { return Err("The resource has no remaining capacity") }
             }
@@ -202,7 +215,7 @@ fn reserve_then_rollback(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
          Database(write: [booking_events, _zelyra_outbox]), Email
 {
     transaction {
-        result = reserve_booking(tenant_id, room_id, starts_at, ends_at, request_key, customer_email)
+        result = reserve_booking(tenant_id, room_id, starts_at, ends_at, request_key, customer_email, 1)
         match result {
             Ok(id) => { return Err("Business operation rejected after reservation") }
             Err(message) => { return Err(message) }
@@ -255,7 +268,8 @@ fn prepare_demo_cli(tenant_number: Int, room_number: Int)
 }
 
 fn reserve_booking_cli(tenant_number: Int, room_number: Int, start_millis: Int,
-                       end_millis: Int, request_key: String, customer_email: String)
+                       end_millis: Int, request_key: String, customer_email: String,
+                       requested_units: Int)
     uses Database(read: [booking_rooms, booking_windows, booking_events]),
          Database(write: [booking_events, _zelyra_outbox]), Email
 {
@@ -263,7 +277,7 @@ fn reserve_booking_cli(tenant_number: Int, room_number: Int, start_millis: Int,
     room_id = json_decode<Id>(json_encode(room_number))
     starts_at = json_decode<Timestamp>(json_encode(start_millis))
     ends_at = json_decode<Timestamp>(json_encode(end_millis))
-    result = reserve_booking(tenant_id, room_id, starts_at, ends_at, request_key, customer_email)
+    result = reserve_booking(tenant_id, room_id, starts_at, ends_at, request_key, customer_email, requested_units)
     assert_ok(result)
     print(json_encode(result))
 }

@@ -894,6 +894,7 @@ impl<'a> Resolver<'a> {
                             | "resolve_local_datetime_result"
                             | "calendar_free_windows_result"
                             | "calendar_capacity_available_result"
+                            | "calendar_weighted_capacity_available_result"
                             | "calendar_icalendar_result"
                             | "calendar_weekly_windows_result"
                             | "calendar_occupied_intervals"

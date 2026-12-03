@@ -230,7 +230,10 @@ und den Termin in derselben Transaktion einfügen. PostgreSQL erfordert
 `READ COMMITTED`; höhere Isolationsstufen werden wegen möglicher alter
 Transaktionssnapshots abgewiesen. `calendar_capacity_available_result` prüft
 übergebene Intervalle gegen eine Kapazität, wobei jedes Ereignis eine Einheit
-zählt; persistierte und gewichtete Kapazitätsdaten fehlen noch. Persistente
+zählt. Das gewichtete Pendant verarbeitet `(start, ende, units)`-Tupel. Das
+ausführbare Buchungsbeispiel speichert `units` und prüft das Gewicht bei
+Reservierung und Umbuchung derselben Ressource; Live-Fälle auf MariaDB und
+PostgreSQL decken gewichtete Kapazität und Umbuchung ab. Persistente
 Wochenpläne/Ausnahmen, vollständige atomare Buchung mit Idempotenz, Ansichten,
 öffentliche Tokens und Provideradapter bleiben offen. Das ausführbare
 typisierte Beispiel verbindet nun persistierte, aktivierte UTC-Zeitfenster,
@@ -249,8 +252,8 @@ Termin sowie Mandanten-/Sitzungsisolation auf beiden Backends. Bei gleichzeitige
 Umbuchung und neuer Reservierung desselben letzten Platzes gewinnt genau einer
 der beiden Vorgänge. Umbuchungen auf andere Ressourcen und
 Umbuchungsbenachrichtigungen bleiben offen. Außerdem
-fehlen persistente Wiederholungen/Ausnahmen, gewichtete Kapazität, Ansichten,
-öffentliche Tokens, Storno-/Erinnerungsbenachrichtigungen, Provideradapter und
+fehlen persistente Wiederholungen/Ausnahmen, Ressourcenwechsel bei Umbuchungen,
+Ansichten, öffentliche Tokens, Storno-/Erinnerungsbenachrichtigungen, Provideradapter und
 Browserabnahme.
 `calendar_icalendar_result`
 rendert autorisierte UTC-Ereignistupel als begrenzten RFC-5545-Text mit

@@ -211,9 +211,11 @@ scope. Callers still need to check conflicts and insert within that same
 transaction. PostgreSQL transactions must use `READ COMMITTED`; higher
 isolation levels are rejected to prevent a stale snapshot. A pure
 `calendar_capacity_available_result` checks caller-supplied intervals against
-capacity, with each event counting as one unit; persistent and weighted
-capacity data still need implementation. Persistent schedules, complete atomic
-booking with idempotency, views, public tokens, and provider adapters remain
+capacity, with each event counting as one unit. The weighted companion accepts
+`(start, end, units)` tuples. The runnable booking example persists `units` and
+uses the weighted check in reservation and same-resource rescheduling; live
+MariaDB/PostgreSQL cases cover weighted capacity and rescheduling. Persistent
+schedules, complete atomic booking with idempotency, views, public tokens, and provider adapters remain
 open. The runnable typed example now composes persisted enabled UTC windows,
 positive room capacity, that lock, tenant checks and hashed idempotency into
 one transactional reservation. Live concurrency, same-key retry, cancellation
@@ -229,7 +231,7 @@ backends. A concurrent reschedule and new reservation for the same last slot
 have exactly one winner on each backend. Resource-changing rescheduling and
 reschedule notifications remain open. This example does not complete the
 calendar feature: persistent
-recurrence/exceptions, weighted capacity, native views, public tokens,
+recurrence/exceptions, resource-changing rescheduling, native views, public tokens,
 cancellation/reminder notifications, provider adapters and browser acceptance
 remain open. `calendar_icalendar_result`
 renders caller-authorized UTC event tuples

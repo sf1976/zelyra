@@ -1906,6 +1906,77 @@ fn main() {}
 }
 
 #[test]
+fn calendar_weighted_capacity_check_sums_persisted_event_units() {
+    let source = r#"
+fn capacity_available(
+    start: Timestamp,
+    end: Timestamp,
+    busy: List<Tuple<Timestamp, Timestamp, Int>>,
+    capacity: Int,
+    requested: Int
+) -> Result<Bool, String> {
+    return calendar_weighted_capacity_available_result(start, end, busy, capacity, requested)
+}
+fn main() {}
+"#;
+    let program = parse(&lex(source).unwrap()).unwrap();
+    check(&program).expect("weighted capacity requires UTC bounds and positive unit counts");
+
+    let event = |start, end, units| {
+        Value::Tuple(vec![
+            Value::Timestamp(start),
+            Value::Timestamp(end),
+            Value::Int(units),
+        ])
+    };
+    let calculate = |busy, requested| {
+        execute_function(
+            &program,
+            "capacity_available",
+            vec![
+                Value::Timestamp(10),
+                Value::Timestamp(20),
+                Value::Array(busy),
+                Value::Int(4),
+                Value::Int(requested),
+            ],
+            None,
+        )
+        .unwrap()
+    };
+
+    assert_eq!(
+        calculate(vec![event(0, 15, 2)], 1),
+        Value::Result(Ok(Box::new(Value::Bool(true)))),
+        "two occupied units leave room for one more"
+    );
+    assert_eq!(
+        calculate(vec![event(0, 15, 2)], 3),
+        Value::Result(Ok(Box::new(Value::Bool(false)))),
+        "two occupied plus three requested units exceed capacity four"
+    );
+    assert_eq!(
+        calculate(vec![event(0, 10, 4)], 4),
+        Value::Result(Ok(Box::new(Value::Bool(true)))),
+        "half-open adjacent intervals do not overlap"
+    );
+    assert!(matches!(
+        calculate(vec![event(0, 15, 0)], 1),
+        Value::Result(Err(_))
+    ));
+    assert!(matches!(
+        calculate(vec![event(0, 15, -1)], 1),
+        Value::Result(Err(_))
+    ));
+
+    let invalid_signature = source.replace(
+        "List<Tuple<Timestamp, Timestamp, Int>>",
+        "List<Tuple<Timestamp, Timestamp>>",
+    );
+    assert!(check(&parse(&lex(&invalid_signature).unwrap()).unwrap()).is_err());
+}
+
+#[test]
 fn calendar_icalendar_feed_escapes_text_folds_utf8_and_rejects_duplicate_uids() {
     let source = r#"
 fn render(events: List<Tuple<String, Timestamp, Timestamp, String, String>>, generated_at: Timestamp) -> Result<String, String> {

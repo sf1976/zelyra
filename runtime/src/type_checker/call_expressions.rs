@@ -2378,11 +2378,26 @@ impl Checker<'_> {
                 ])))),
                 Box::new(Type::String),
             )
-        } else if name == "calendar_capacity_available_result" {
+        } else if name == "calendar_capacity_available_result"
+            || name == "calendar_weighted_capacity_available_result"
+        {
+            let weighted = name == "calendar_weighted_capacity_available_result";
+            let builtin_name = if weighted {
+                "calendar_weighted_capacity_available_result"
+            } else {
+                "calendar_capacity_available_result"
+            };
             if !type_args.is_empty() || args.len() != 5 {
                 self.error(
                     span,
-                    "calendar_capacity_available_result expects Timestamp, Timestamp, (Timestamp, Timestamp)[], capacity Int, requested units Int, and no type arguments",
+                    format!(
+                        "{builtin_name} expects Timestamp, Timestamp, {}, capacity Int, requested units Int, and no type arguments",
+                        if weighted {
+                            "(Timestamp, Timestamp, Int)[]"
+                        } else {
+                            "(Timestamp, Timestamp)[]"
+                        }
+                    ),
                 );
                 return Type::Unknown;
             }
@@ -2393,11 +2408,12 @@ impl Checker<'_> {
             let requested_units = self.check_expr(&args[4], scopes);
             self.expect_type(&Type::Timestamp, &window_start, args[0].span);
             self.expect_type(&Type::Timestamp, &window_end, args[1].span);
+            let mut occupied_types = vec![Type::Timestamp, Type::Timestamp];
+            if weighted {
+                occupied_types.push(Type::Int);
+            }
             self.expect_type(
-                &Type::Array(Box::new(Type::Tuple(vec![
-                    Type::Timestamp,
-                    Type::Timestamp,
-                ]))),
+                &Type::Array(Box::new(Type::Tuple(occupied_types))),
                 &busy_intervals,
                 args[2].span,
             );

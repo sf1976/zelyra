@@ -59,12 +59,14 @@ fn native_calendar_builtins_reach_the_cli_and_pure_backends() {
             assert_eq(timestamp_difference_result(end, start), Ok(duration_ms(3600000)))
             assert_eq(timestamp_add_result(start, duration_ms(3600000)), Ok(end))
             busy: List<Tuple<Timestamp, Timestamp>> = []
+            weighted: List<Tuple<Timestamp, Timestamp, Int>> = [(start, end, 2)]
             rules: List<Tuple<Int, Time, Time>> = [(1, clock("00:00:00"), clock("01:00:00"))]
             exceptions: List<Tuple<Date, List<Tuple<Time, Time>>>> = []
             events: List<Tuple<String, Timestamp, Timestamp, String, String>> = [("one@example.test", start, end, "Appointment", "Details")]
             print(is_ok(resolve_local_datetime_result(day(), clock("00:00:00"), "UTC", "reject")))
             print(is_ok(calendar_free_windows_result(start, end, busy, zero, zero)))
             print(is_ok(calendar_capacity_available_result(start, end, busy, 1, 1)))
+            print(is_ok(calendar_weighted_capacity_available_result(start, end, weighted, 3, 1)))
             print(is_ok(calendar_weekly_windows_result(start, end, "UTC", rules, exceptions, "reject")))
             print(is_ok(calendar_icalendar_result(events, start)))
         }
@@ -89,7 +91,7 @@ fn native_calendar_builtins_reach_the_cli_and_pure_backends() {
         );
         assert_eq!(
             String::from_utf8_lossy(&result.stdout),
-            "true\ntrue\ntrue\ntrue\ntrue\n",
+            "true\ntrue\ntrue\ntrue\ntrue\ntrue\n",
             "{backend}"
         );
     }
@@ -161,7 +163,7 @@ impl CalendarFixture {
                 .unwrap()
                 .create_sql(),
         );
-        fixture.apply("INSERT INTO booking_rooms (id, tenant_id, capacity, enabled) VALUES (11, 7, 1, true), (12, 7, 1, true), (13, 7, 1, true), (14, 7, 2, true), (15, 7, 1, true), (16, 7, 1, true), (18, 7, 1, true), (99, 9, 1, true)");
+        fixture.apply("INSERT INTO booking_rooms (id, tenant_id, capacity, enabled) VALUES (11, 7, 1, true), (12, 7, 1, true), (13, 7, 1, true), (14, 7, 2, true), (15, 7, 1, true), (16, 7, 1, true), (18, 7, 1, true), (23, 7, 3, true), (24, 7, 3, true), (99, 9, 1, true)");
         for (room, tenant) in [
             (11, 7),
             (12, 7),
@@ -170,6 +172,8 @@ impl CalendarFixture {
             (15, 7),
             (16, 7),
             (18, 7),
+            (23, 7),
+            (24, 7),
             (99, 9),
         ] {
             fixture.query("INSERT INTO booking_windows (tenant_id, room_id, starts_at, ends_at, enabled) VALUES (:tenant, :room, :start, :end, true)", vec![
@@ -220,9 +224,39 @@ impl CalendarFixture {
         key: &str,
         session: Option<i64>,
     ) -> Result<Value, RuntimeError> {
+        let mut arguments = vec![
+            Value::Int(tenant),
+            Value::Int(room),
+            Value::Timestamp(range.0),
+            Value::Timestamp(range.1),
+            Value::String(key.into()),
+            Value::String("customer@example.test".into()),
+        ];
+        if name == "reserve_booking" {
+            arguments.push(Value::Int(1));
+        }
         execute_api_function_with_capabilities_and_policies(
             &self.program,
             name,
+            arguments,
+            Some(&self.url),
+            None,
+            None,
+            session,
+        )
+    }
+    fn call_units(
+        &self,
+        tenant: i64,
+        room: i64,
+        range: (i64, i64),
+        key: &str,
+        units: i64,
+        session: Option<i64>,
+    ) -> Result<Value, RuntimeError> {
+        execute_api_function_with_capabilities_and_policies(
+            &self.program,
+            "reserve_booking",
             vec![
                 Value::Int(tenant),
                 Value::Int(room),
@@ -230,6 +264,7 @@ impl CalendarFixture {
                 Value::Timestamp(range.1),
                 Value::String(key.into()),
                 Value::String("customer@example.test".into()),
+                Value::Int(units),
             ],
             Some(&self.url),
             None,
@@ -247,6 +282,10 @@ impl CalendarFixture {
             Some(7),
         )
         .unwrap()
+    }
+    fn reserve_units(&self, room: i64, key: &str, units: i64) -> Value {
+        self.call_units(7, room, (START, START + HOUR), key, units, Some(7))
+            .unwrap()
     }
     fn cancel(
         &self,
@@ -331,6 +370,25 @@ impl CalendarFixture {
                     })
                 })
                 .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        })
+    }
+    fn race_weighted(&self, room: i64, units: i64) -> Vec<Value> {
+        let gate = Arc::new(Barrier::new(4));
+        thread::scope(|scope| {
+            let handles = (0..3)
+                .map(|index| {
+                    let gate = Arc::clone(&gate);
+                    scope.spawn(move || {
+                        gate.wait();
+                        self.reserve_units(room, &format!("weighted-race-{index}"), units)
+                    })
+                })
+                .collect::<Vec<_>>();
+            gate.wait();
             handles
                 .into_iter()
                 .map(|handle| handle.join().unwrap())
@@ -594,12 +652,114 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         .parse::<i64>()
         .unwrap();
     assert_eq!(fixture.outbox_count(), booked);
+    let weighted_race = fixture.race_weighted(23, 2);
+    assert_eq!(
+        weighted_race
+            .iter()
+            .filter(|value| booking_id(value).is_some())
+            .count(),
+        1,
+        "only one concurrent two-unit booking fits capacity three"
+    );
+    assert!(booking_id(&fixture.reserve_units(23, "weighted-last-unit", 1)).is_some());
+    assert_denied(fixture.reserve_units(23, "weighted-over-capacity", 1));
+    assert_eq!(
+        fixture
+            .query(
+                "SELECT SUM(units) FROM booking_events WHERE room_id = 23 AND status = 'Confirmed'",
+                vec![],
+            )
+            .rows[0][0],
+        "3"
+    );
+
+    let weighted_full = fixture.reserve_units(24, "weighted-full", 2);
+    let weighted_full_id = booking_id(&weighted_full).expect("weighted booking is stored");
+    assert!(booking_id(&fixture.reserve_units(24, "weighted-one", 1)).is_some());
+    let weighted_target = (START + HOUR, START + 2 * HOUR);
+    assert!(booking_id(
+        &fixture
+            .call_units(
+                7,
+                24,
+                weighted_target,
+                "weighted-reschedule-blocker",
+                2,
+                Some(7),
+            )
+            .unwrap()
+    )
+    .is_some());
+    assert_denied(
+        fixture
+            .reschedule(7, weighted_full_id, weighted_target, Some(7))
+            .unwrap(),
+    );
+    assert_eq!(
+        fixture
+            .query(
+                "SELECT units FROM booking_events WHERE tenant_id = 7 AND id = :id",
+                vec![("id".into(), QueryValue::Int(weighted_full_id))],
+            )
+            .rows[0][0],
+        "2",
+        "a rejected weighted reschedule must preserve the booking weight"
+    );
+    assert_denied(fixture.reserve_units(24, "weighted-over-capacity", 1));
+    assert_denied(fixture.reserve_units(24, "weighted-zero", 0));
+    assert_denied(fixture.reserve_units(24, "weighted-over-request", 4));
+    let weighted_retry = fixture
+        .call_units(
+            7,
+            24,
+            (START + 2 * HOUR, START + 3 * HOUR),
+            "weighted-key-reuse",
+            1,
+            Some(7),
+        )
+        .unwrap();
+    assert!(booking_id(&weighted_retry).is_some());
+    assert_eq!(
+        fixture
+            .call_units(
+                7,
+                24,
+                (START + 2 * HOUR, START + 3 * HOUR),
+                "weighted-key-reuse",
+                1,
+                Some(7),
+            )
+            .unwrap(),
+        weighted_retry,
+        "same key and requested units returns the original booking"
+    );
+    assert_denied(
+        fixture
+            .call_units(
+                7,
+                24,
+                (START + HOUR, START + 2 * HOUR),
+                "weighted-key-reuse",
+                2,
+                Some(7),
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        fixture
+            .query(
+                "SELECT units FROM booking_events WHERE tenant_id = 7 AND room_id = 24 ORDER BY id LIMIT 1",
+                vec![],
+            )
+            .rows[0][0],
+        "2"
+    );
     let upper = fixture
         .call(
             "reserve_booking",
             7,
             14,
-            (START + HOUR, START + 2 * HOUR),
+            (START + 2 * HOUR, START + 3 * HOUR),
             "CASE",
             Some(7),
         )
@@ -609,7 +769,7 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
             "reserve_booking",
             7,
             14,
-            (START + HOUR, START + 2 * HOUR),
+            (START + 2 * HOUR, START + 3 * HOUR),
             "case",
             Some(7),
         )
@@ -670,9 +830,9 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
             room_id = json_decode<Id>("16")
             start = json_decode<Timestamp>("1704067200000")
             end = json_decode<Timestamp>("1704070800000")
-            first = reserve_booking(tenant, room_id, start, end, "cli-request", "customer@example.test")
+            first = reserve_booking(tenant, room_id, start, end, "cli-request", "customer@example.test", 1)
             assert_ok(first)
-            assert_eq(first, reserve_booking(tenant, room_id, start, end, "cli-request", "customer@example.test"))
+            assert_eq(first, reserve_booking(tenant, room_id, start, end, "cli-request", "customer@example.test", 1))
             print("PASS native calendar CLI reservation")
         }
     "#);
@@ -721,7 +881,8 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         "{}",
         String::from_utf8_lossy(&prepared.stderr)
     );
-    let arguments = "[7,17,1704067200000,1704070800000,\"task-request\",\"customer@example.test\"]";
+    let arguments =
+        "[7,17,1704067200000,1704070800000,\"task-request\",\"customer@example.test\",1]";
     for _ in 0..2 {
         let reserved = Command::new(binary())
             .args([

@@ -18,7 +18,7 @@ noch nicht Bestandteil eines stabilen Releases.
   verwendet `READ COMMITTED`.
 - Der Anfrage-Schlüssel wird als SHA-256-Hash gespeichert, unterscheidet
   Groß-/Kleinschreibung und ist auf 1–128 Zeichen begrenzt. Ein Payload-Hash
-  bindet ihn an Raum und UTC-Zeitraum. Derselbe Schlüssel mit derselben Anfrage
+  bindet ihn an Raum, UTC-Zeitraum und angeforderte Kapazitätseinheiten. Derselbe Schlüssel mit derselben Anfrage
   liefert erneut dieselbe ID; abweichende Eingaben werden abgelehnt. Ein Retry
   einer stornierten Buchung liefert ihre ursprüngliche ID und aktiviert sie
   nicht erneut.
@@ -36,10 +36,14 @@ noch nicht Bestandteil eines stabilen Releases.
   Ressourcenwechsel und Umbuchungsbenachrichtigungen sind nicht umgesetzt. Die
   Betreiberaufgabe `reschedule` akzeptiert
   `[tenant_id, booking_id, start_millis, end_millis]`.
+- `reserve_booking` speichert ein positives `units`-Gewicht je Termin und
+  prüft die Summe überlappender Gewichte gegen die Raumkapazität. Eine
+  Umbuchung innerhalb derselben Ressource behält dieses Gewicht und
+  berücksichtigt es bei der Zielprüfung.
 - Mandantenabfragen und die Bindung an den Mandanten einer API-Sitzung werden
   zur Laufzeit geprüft. Der Live-Abnahmetest prüft parallele Anfragen auf den
-  letzten Platz, Mandantenisolation, Wiederholungen, Stornierung und Rollback
-  mit MariaDB und PostgreSQL.
+  letzten Platz, Mandantenisolation, Wiederholungen, Stornierung, gewichtete
+  Kapazitätskonflikte, Umbuchung und Rollback mit MariaDB und PostgreSQL.
 
 Alle Pfade, die Buchungen anlegen, müssen dieselbe Ressourcensperre verwenden.
 Direkte SQL-Schreibzugriffe außerhalb dieser Anwendung nehmen nicht an dieser
@@ -94,8 +98,8 @@ ausdrücklich gestarteter Outbox-Worker erforderlich.
 
 ```sh
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl prepare_demo --args '[7,11]'
-./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request","customer@example.test"]'
-./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request","customer@example.test"]'
+./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request","customer@example.test",1]'
+./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request","customer@example.test",1]'
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl occupied --args '[7,11,1704067200000,1704070800000]'
 # Verwende die Buchungs-ID aus reserve, um den Termin um eine Stunde zu verschieben:
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reschedule --args '[7,BOOKING_ID,1704070800000,1704074400000]'
@@ -103,6 +107,7 @@ ausdrücklich gestarteter Outbox-Worker erforderlich.
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl cancel --args '[7,BOOKING_ID]'
 ```
 
+Das letzte Argument ist die angeforderte Anzahl Kapazitätseinheiten; das Beispiel fordert eine an.
 Beide `reserve`-Aufrufe geben dieselbe Buchungs-ID aus. Ein geänderter
 Zeitraum mit demselben Schlüssel erzeugt einen Fehler; ein anderer Schlüssel
 bei vollem Raum einen Kapazitätsfehler. Zeitstempel in den CLI-Argumenten sind
@@ -127,7 +132,7 @@ Buchungsstatus, versendet aber keine Mail. Die Umbuchung innerhalb derselben
 Ressource prüft Kapazität und Verfügbarkeit transaktional, versendet aber keine
 Benachrichtigung. Storno-/Erinnerungsmails und ihre Vorlagen sind nicht
 umgesetzt. Außerdem fehlen persistente Wochenwiederholungen und Datums-Ausnahmen,
-gewichtete Termine, Umbuchungen auf andere Ressourcen, native Kalenderansichten,
+Umbuchungen auf andere Ressourcen, native Kalenderansichten,
 öffentliche Buchungs-/Verwaltungs-Tokens und die Synchronisierung mit externen
 Anbietern. Diese Punkte bleiben zusammen mit
 breiter Browser- und Upgrade-Abnahme Release-Gates.

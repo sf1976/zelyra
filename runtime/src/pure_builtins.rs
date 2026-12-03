@@ -130,6 +130,7 @@ pub fn is_pure_builtin(name: &str) -> bool {
             | "resolve_local_datetime_result"
             | "calendar_free_windows_result"
             | "calendar_capacity_available_result"
+            | "calendar_weighted_capacity_available_result"
             | "calendar_icalendar_result"
             | "calendar_weekly_windows_result"
             | "date_add_days_result"
@@ -247,10 +248,44 @@ pub fn execute_pure_builtin(
                     busy,
                     *capacity,
                     *requested_units,
+                    false,
                 )
                 .map(Value::Bool),
                 [start, end, busy, capacity, requested] => Err(format!(
                     "calendar_capacity_available_result expects Timestamp, Timestamp, (Timestamp, Timestamp)[], Int capacity, and Int requested units; found {}, {}, {}, {}, {}",
+                    start.ty(),
+                    end.ty(),
+                    busy.ty(),
+                    capacity.ty(),
+                    requested.ty()
+                )),
+                _ => unreachable!("the arity guard ensures five arguments"),
+            };
+            Ok(Value::Result(
+                result
+                    .map(Box::new)
+                    .map_err(|message| Box::new(Value::String(message))),
+            ))
+        }
+        "calendar_weighted_capacity_available_result" if arguments.len() == 5 => {
+            let result = match arguments.as_slice() {
+                [
+                    Value::Timestamp(window_start),
+                    Value::Timestamp(window_end),
+                    Value::Array(busy),
+                    Value::Int(capacity),
+                    Value::Int(requested_units),
+                ] => calendar_capacity_available(
+                    *window_start,
+                    *window_end,
+                    busy,
+                    *capacity,
+                    *requested_units,
+                    true,
+                )
+                .map(Value::Bool),
+                [start, end, busy, capacity, requested] => Err(format!(
+                    "calendar_weighted_capacity_available_result expects Timestamp, Timestamp, (Timestamp, Timestamp, Int)[], Int capacity, and Int requested units; found {}, {}, {}, {}, {}",
                     start.ty(),
                     end.ty(),
                     busy.ty(),
@@ -338,6 +373,10 @@ pub fn execute_pure_builtin(
         "calendar_capacity_available_result" => Err(builtin_error(
             span,
             "calendar_capacity_available_result expects five arguments and no type arguments",
+        )),
+        "calendar_weighted_capacity_available_result" => Err(builtin_error(
+            span,
+            "calendar_weighted_capacity_available_result expects five arguments and no type arguments",
         )),
         "calendar_icalendar_result" => Err(builtin_error(
             span,
@@ -2103,6 +2142,7 @@ fn calendar_capacity_available(
     busy_intervals: &[Value],
     capacity: i64,
     requested_units: i64,
+    weighted_events: bool,
 ) -> Result<bool, String> {
     let Some((minimum_timestamp, maximum_timestamp)) = timestamp_bounds_millis() else {
         return Err("supported UTC timestamp bounds are unavailable".into());
@@ -2129,15 +2169,34 @@ fn calendar_capacity_available(
     for (index, interval) in busy_intervals.iter().enumerate() {
         let Value::Tuple(bounds) = interval else {
             return Err(format!(
-                "calendar occupied interval {} must be a (Timestamp, Timestamp) pair",
+                "calendar occupied interval {} must be a tuple",
                 index + 1
             ));
         };
-        let [Value::Timestamp(start), Value::Timestamp(end)] = bounds.as_slice() else {
-            return Err(format!(
-                "calendar occupied interval {} must be a (Timestamp, Timestamp) pair",
-                index + 1
-            ));
+        let (start, end, event_units) = match bounds.as_slice() {
+            [Value::Timestamp(start), Value::Timestamp(end)] if !weighted_events => (start, end, 1),
+            [Value::Timestamp(start), Value::Timestamp(end), Value::Int(units)]
+                if weighted_events =>
+            {
+                if *units <= 0 {
+                    return Err(format!(
+                        "calendar occupied interval {} must have positive units",
+                        index + 1
+                    ));
+                }
+                (start, end, *units)
+            }
+            _ => {
+                let expected = if weighted_events {
+                    "(Timestamp, Timestamp, Int)"
+                } else {
+                    "(Timestamp, Timestamp)"
+                };
+                return Err(format!(
+                    "calendar occupied interval {} must be a {expected} tuple",
+                    index + 1
+                ));
+            }
         };
         if !valid_timestamp(*start) || !valid_timestamp(*end) || start >= end {
             return Err(format!(
@@ -2148,8 +2207,8 @@ fn calendar_capacity_available(
         let clipped_start = (*start).max(window_start);
         let clipped_end = (*end).min(window_end);
         if clipped_start < clipped_end {
-            changes.push((clipped_start, 1));
-            changes.push((clipped_end, -1));
+            changes.push((clipped_start, event_units));
+            changes.push((clipped_end, -event_units));
         }
     }
 
