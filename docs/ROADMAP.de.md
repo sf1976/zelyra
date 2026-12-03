@@ -147,6 +147,9 @@ Abnahme der Anbieter-Garantien bleiben offen.
 lokale/S3-Konten je Mandant aus einer restriktiv berechtigten TOML-Datei
 auswählen. Rollenprüfung, Audit, Rotation und Deaktivierung dieser Konten
 bleiben offen.
+Ein Regression-Fixture bestätigt, dass lokale FileRef-Manifeste und Dateien aus
+v1.9.6 ohne Migration weiter lesbar sind. Die Abnahme von Produktionsdatenbank-
+Upgrades bleibt offen.
 Weitere S3-Abnahmedienste, SFTP, HTTPS-WebDAV, FTPS, explizites Legacy-FTP und
 optionales `rclone` sind ebenfalls offen. Zur
 Abnahme gehören Transferstatus, Backup/Restore und Datenschutzanforderungen;

@@ -1269,6 +1269,42 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn reads_v196_local_file_ref_manifest_without_migration() {
+        let root = temporary_root();
+        let store = FileStorage::new(&root).expect("create private store");
+        let file_ref = "550e8400-e29b-41d4-a716-446655440000";
+        let bytes = b"%PDF-1.7\nprivate bytes";
+        let sha256 = format!("{:x}", Sha256::digest(bytes));
+        store.tenant_directory(42).expect("create tenant directory");
+        let blob_path = store.file_path(42, file_ref).expect("build FileRef path");
+        let manifest_path = store
+            .metadata_path(42, file_ref)
+            .expect("build manifest path");
+
+        create_private_file(&blob_path)
+            .expect("create legacy blob")
+            .write_all(bytes)
+            .expect("write legacy blob");
+        create_private_file(&manifest_path)
+            .expect("create legacy manifest")
+            .write_all(format!("application/pdf\n{}\n{sha256}\n", bytes.len()).as_bytes())
+            .expect("write legacy manifest");
+
+        let (metadata, actual) = store
+            .read_verified(42, file_ref, 1024)
+            .expect("read the v1.9.6 FileRef without rewriting it");
+        assert_eq!(metadata.file_ref, file_ref);
+        assert_eq!(metadata.tenant_id, 42);
+        assert_eq!(metadata.size_bytes, bytes.len() as u64);
+        assert_eq!(metadata.sha256, sha256);
+        assert_eq!(actual, bytes);
+        assert!(store.read_verified(43, file_ref, 1024).is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn backend_contract_keeps_tenant_bound_verified_uploads_and_capabilities() {
         let root = temporary_root();
         let local = Arc::new(FileStorage::new(&root).expect("create private store"));
