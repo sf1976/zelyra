@@ -161,7 +161,7 @@ impl CalendarFixture {
                 .unwrap()
                 .create_sql(),
         );
-        fixture.apply("INSERT INTO booking_rooms (id, tenant_id, capacity, enabled) VALUES (11, 7, 1, true), (12, 7, 1, true), (13, 7, 1, true), (14, 7, 2, true), (15, 7, 1, true), (16, 7, 1, true), (99, 9, 1, true)");
+        fixture.apply("INSERT INTO booking_rooms (id, tenant_id, capacity, enabled) VALUES (11, 7, 1, true), (12, 7, 1, true), (13, 7, 1, true), (14, 7, 2, true), (15, 7, 1, true), (16, 7, 1, true), (18, 7, 1, true), (99, 9, 1, true)");
         for (room, tenant) in [
             (11, 7),
             (12, 7),
@@ -169,6 +169,7 @@ impl CalendarFixture {
             (14, 7),
             (15, 7),
             (16, 7),
+            (18, 7),
             (99, 9),
         ] {
             fixture.query("INSERT INTO booking_windows (tenant_id, room_id, starts_at, ends_at, enabled) VALUES (:tenant, :room, :start, :end, true)", vec![
@@ -262,6 +263,56 @@ impl CalendarFixture {
             None,
             session,
         )
+    }
+    fn reschedule(
+        &self,
+        tenant: i64,
+        booking: i64,
+        range: (i64, i64),
+        session: Option<i64>,
+    ) -> Result<Value, RuntimeError> {
+        execute_api_function_with_capabilities_and_policies(
+            &self.program,
+            "reschedule_booking",
+            vec![
+                Value::Int(tenant),
+                Value::Int(booking),
+                Value::Timestamp(range.0),
+                Value::Timestamp(range.1),
+            ],
+            Some(&self.url),
+            None,
+            None,
+            session,
+        )
+    }
+    fn race_reschedule_and_reserve(
+        &self,
+        booking: i64,
+        range: (i64, i64),
+    ) -> (Result<Value, RuntimeError>, Result<Value, RuntimeError>) {
+        let gate = Arc::new(Barrier::new(3));
+        thread::scope(|scope| {
+            let reschedule_gate = Arc::clone(&gate);
+            let reschedule = scope.spawn(move || {
+                reschedule_gate.wait();
+                self.reschedule(7, booking, range, Some(7))
+            });
+            let reserve_gate = Arc::clone(&gate);
+            let reserve = scope.spawn(move || {
+                reserve_gate.wait();
+                self.call(
+                    "reserve_booking",
+                    7,
+                    18,
+                    range,
+                    "concurrent-reschedule-reserve",
+                    Some(7),
+                )
+            });
+            gate.wait();
+            (reschedule.join().unwrap(), reserve.join().unwrap())
+        })
     }
     fn race(&self, room: i64, same_key: bool) -> Vec<Value> {
         let gate = Arc::new(Barrier::new(6));
@@ -449,6 +500,92 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     );
     assert!(fixture.cancel(9, first_booking_id, Some(7)).is_err());
     assert!(fixture.cancel(7, first_booking_id, None).is_err());
+    assert_denied(
+        fixture
+            .reschedule(
+                7,
+                first_booking_id,
+                (START + 2 * HOUR, START + 3 * HOUR),
+                Some(7),
+            )
+            .unwrap(),
+    );
+
+    let movable = fixture.reserve(18, "reschedule-first");
+    let movable_id = booking_id(&movable).unwrap();
+    let moved_range = (START + HOUR, START + 2 * HOUR);
+    assert_eq!(
+        fixture
+            .reschedule(7, movable_id, moved_range, Some(7))
+            .unwrap(),
+        Value::Result(Ok(Box::new(Value::Bool(true))))
+    );
+    assert_eq!(
+        fixture
+            .reschedule(7, movable_id, moved_range, Some(7))
+            .unwrap(),
+        Value::Result(Ok(Box::new(Value::Bool(false))))
+    );
+    assert!(fixture
+        .reschedule(9, movable_id, (START + 2 * HOUR, START + 3 * HOUR), Some(7))
+        .is_err());
+    assert!(fixture
+        .reschedule(7, movable_id, (START + 2 * HOUR, START + 3 * HOUR), None)
+        .is_err());
+    assert_denied(
+        fixture
+            .reschedule(7, movable_id, (START + 4 * HOUR, START + 5 * HOUR), Some(7))
+            .unwrap(),
+    );
+    assert_denied(
+        fixture
+            .call(
+                "reserve_booking",
+                7,
+                18,
+                moved_range,
+                "reschedule-conflict",
+                Some(7),
+            )
+            .unwrap(),
+    );
+    let rescheduled_row = fixture.query(
+        "SELECT starts_at, ends_at FROM booking_events WHERE tenant_id = 7 AND id = :id",
+        vec![("id".into(), QueryValue::Int(movable_id))],
+    );
+    let expected_moved_range = if fixture.postgres {
+        ("2024-01-01T01:00:00.000Z", "2024-01-01T02:00:00.000Z")
+    } else {
+        ("2024-01-01 01:00:00", "2024-01-01 02:00:00")
+    };
+    assert_eq!(rescheduled_row.rows[0][0], expected_moved_range.0);
+    assert_eq!(rescheduled_row.rows[0][1], expected_moved_range.1);
+    let contested_range = (START + 2 * HOUR, START + 3 * HOUR);
+    let (move_result, reserve_result) =
+        fixture.race_reschedule_and_reserve(movable_id, contested_range);
+    let moved = move_result.unwrap();
+    let reserved = reserve_result.unwrap();
+    let move_succeeded =
+        matches!(&moved, Value::Result(Ok(result)) if **result == Value::Bool(true));
+    let reserve_succeeded = booking_id(&reserved).is_some();
+    assert_eq!(
+        move_succeeded as u8 + reserve_succeeded as u8,
+        1,
+        "exactly one operation should claim the last slot: move={moved:?}, reserve={reserved:?}"
+    );
+    assert_eq!(
+        fixture
+            .query(
+                "SELECT COUNT(*) FROM booking_events WHERE tenant_id = 7 AND room_id = 18 AND status = 'Confirmed' AND starts_at < :end AND ends_at > :start",
+                vec![
+                    ("start".into(), QueryValue::Timestamp(contested_range.0)),
+                    ("end".into(), QueryValue::Timestamp(contested_range.1)),
+                ],
+            )
+            .rows[0][0],
+        "1",
+        "concurrent reschedule and reservation must not exceed capacity"
+    );
     assert!(booking_id(&fixture.reserve(11, "after-cancel")).is_some());
     assert_eq!(fixture.count(11), 2);
     let booked = fixture
@@ -605,6 +742,57 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         );
     }
     assert_eq!(fixture.count(17), 1);
+    let task_booking_id = fixture
+        .query(
+            "SELECT id FROM booking_events WHERE tenant_id = 7 AND room_id = 17",
+            vec![],
+        )
+        .rows[0][0]
+        .parse::<i64>()
+        .unwrap();
+    let rescheduled = Command::new(binary())
+        .args([
+            "task",
+            "run",
+            entry.to_str().unwrap(),
+            "reschedule",
+            "--args",
+            &format!("[7,{task_booking_id},1704070800000,1704074400000]"),
+        ])
+        .env("ZELYRA_DATABASE_MAIN_URL", &fixture.url)
+        .output()
+        .unwrap();
+    assert!(
+        rescheduled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rescheduled.stderr)
+    );
+    let canceled = Command::new(binary())
+        .args([
+            "task",
+            "run",
+            entry.to_str().unwrap(),
+            "cancel",
+            "--args",
+            &format!("[7,{task_booking_id}]"),
+        ])
+        .env("ZELYRA_DATABASE_MAIN_URL", &fixture.url)
+        .output()
+        .unwrap();
+    assert!(
+        canceled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&canceled.stderr)
+    );
+    assert_eq!(
+        fixture
+            .query(
+                "SELECT status FROM booking_events WHERE tenant_id = 7 AND id = :id",
+                vec![("id".into(), QueryValue::Int(task_booking_id))],
+            )
+            .rows[0][0],
+        "Cancelled"
+    );
     fs::remove_dir_all(directory).unwrap();
     // A retry never reactivates a cancelled original booking.
     assert_eq!(fixture.reserve(11, "first"), first);

@@ -221,10 +221,17 @@ and rollback cases pass on MariaDB/PostgreSQL. Its tenant-bound `cancel_booking`
 locks one event, changes only `Confirmed` to `Cancelled`, and returns false on
 a retry; foreign-tenant and missing-session requests fail. It sends no
 cancellation mail because the sample does not retain a verified recipient.
-This example does not complete the calendar feature: persistent
-recurrence/exceptions, weighted capacity, confirmation/rescheduling, views,
-public tokens, notifications, provider adapters and browser acceptance remain
-open. `calendar_icalendar_result`
+Its `reschedule_booking` path moves confirmed events within the same resource,
+under the resource lock, after checking persisted availability and capacity in
+one transaction; retries to the same target are no-ops. Live tests verify
+conflict, outside-window, canceled-event and tenant/session rejection on both
+backends. A concurrent reschedule and new reservation for the same last slot
+have exactly one winner on each backend. Resource-changing rescheduling and
+reschedule notifications remain open. This example does not complete the
+calendar feature: persistent
+recurrence/exceptions, weighted capacity, native views, public tokens,
+cancellation/reminder notifications, provider adapters and browser acceptance
+remain open. `calendar_icalendar_result`
 renders caller-authorized UTC event tuples
 into bounded RFC 5545 text with escaped TEXT values and 75-octet UTF-8-safe
 folding; endpoint authorization and feed-token lifecycle remain open.

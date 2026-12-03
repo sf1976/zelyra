@@ -26,6 +26,12 @@ release yet.
   `Cancelled` in a transaction, and returns `false` on a repeated cancellation.
   A foreign tenant or missing authenticated session is rejected. The operator
   task `cancel` accepts `[tenant_id, booking_id]` on a disposable demo database.
+- `reschedule_booking` moves a confirmed booking within the same resource. It
+  locks that resource before overlapping events, rechecks availability and
+  capacity, then updates the booking in one transaction. Repeating the same
+  target returns `false`; resource changes and reschedule notifications are not
+  implemented. The operator task `reschedule` accepts
+  `[tenant_id, booking_id, start_millis, end_millis]`.
 - Tenant-scoped queries and API-session tenant binding are checked by the
   runtime. The live acceptance test exercises concurrent last-slot requests,
   tenant isolation, duplicate retries, cancellation, and rollback on MariaDB
@@ -86,7 +92,9 @@ worker.
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request","customer@example.test"]'
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request","customer@example.test"]'
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl occupied --args '[7,11,1704067200000,1704070800000]'
-# Use the booking ID returned by reserve:
+# Use the booking ID returned by reserve to move it by one hour:
+./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reschedule --args '[7,BOOKING_ID,1704070800000,1704074400000]'
+# Use the same booking ID to cancel it:
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl cancel --args '[7,BOOKING_ID]'
 ```
 
@@ -108,10 +116,12 @@ database effects run on MIR or bytecode.
 
 This package is still partial. A successful booking queues one confirmation
 email in the same transaction; an idempotent retry does not duplicate it, and
-rollback removes it. Cancellation changes the booking state but sends no email;
-reminder and cancellation notifications and their templates are not implemented.
-The example also lacks persisted weekly recurrence or
-date exceptions, weighted events, rescheduling workflows, native calendar
-views, public booking/management tokens, and external provider synchronization.
+rollback removes it. Cancellation changes the booking state but sends no email.
+Same-resource rescheduling checks capacity and availability transactionally but
+sends no notification. Reminder and cancellation notifications and their
+templates are not implemented. The example also lacks persisted weekly
+recurrence or date exceptions, weighted events, resource-changing rescheduling,
+native calendar views, public booking/management tokens, and external provider
+synchronization.
 Those remain release-gate requirements alongside broader browser and upgrade
 acceptance.

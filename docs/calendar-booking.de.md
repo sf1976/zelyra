@@ -29,6 +29,13 @@ noch nicht Bestandteil eines stabilen Releases.
   wiederholten Stornierung `false`. Ein fremder Mandant oder eine fehlende
   authentifizierte Sitzung wird abgewiesen. Die Betreiberaufgabe `cancel`
   akzeptiert `[tenant_id, booking_id]` in einer Wegwerf-Demodatenbank.
+- `reschedule_booking` verschiebt eine bestätigte Buchung innerhalb derselben
+  Ressource. Die Funktion sperrt erst die Ressource und dann überlappende
+  Termine, prüft Verfügbarkeit und Kapazität erneut und ändert den Termin in
+  einer Transaktion. Dieselbe Zielzeit liefert bei Wiederholung `false`; ein
+  Ressourcenwechsel und Umbuchungsbenachrichtigungen sind nicht umgesetzt. Die
+  Betreiberaufgabe `reschedule` akzeptiert
+  `[tenant_id, booking_id, start_millis, end_millis]`.
 - Mandantenabfragen und die Bindung an den Mandanten einer API-Sitzung werden
   zur Laufzeit geprüft. Der Live-Abnahmetest prüft parallele Anfragen auf den
   letzten Platz, Mandantenisolation, Wiederholungen, Stornierung und Rollback
@@ -90,7 +97,9 @@ ausdrücklich gestarteter Outbox-Worker erforderlich.
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request","customer@example.test"]'
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request","customer@example.test"]'
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl occupied --args '[7,11,1704067200000,1704070800000]'
-# Verwende die von reserve ausgegebene Buchungs-ID:
+# Verwende die Buchungs-ID aus reserve, um den Termin um eine Stunde zu verschieben:
+./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reschedule --args '[7,BOOKING_ID,1704070800000,1704074400000]'
+# Verwende dieselbe Buchungs-ID zum Stornieren:
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl cancel --args '[7,BOOKING_ID]'
 ```
 
@@ -114,9 +123,11 @@ Aussage, dass Datenbankeffekte auf MIR oder Bytecode laufen.
 Dieses Paket ist weiterhin teilweise umgesetzt. Eine erfolgreiche Buchung reiht
 eine Bestätigungsmail in derselben Transaktion ein; ein Idempotenz-Retry erzeugt
 keine zweite Mail, und Rollback entfernt sie. Eine Stornierung ändert den
-Buchungsstatus, versendet aber keine Mail; Storno-/Erinnerungsmails und ihre
-Vorlagen sind nicht umgesetzt. Außerdem fehlen persistente Wochenwiederholungen
-und Datums-Ausnahmen, gewichtete Termine, Umbuchungsabläufe, native
-Kalenderansichten, öffentliche Buchungs-/Verwaltungs-Tokens und die
-Synchronisierung mit externen Anbietern. Diese Punkte bleiben zusammen mit
+Buchungsstatus, versendet aber keine Mail. Die Umbuchung innerhalb derselben
+Ressource prüft Kapazität und Verfügbarkeit transaktional, versendet aber keine
+Benachrichtigung. Storno-/Erinnerungsmails und ihre Vorlagen sind nicht
+umgesetzt. Außerdem fehlen persistente Wochenwiederholungen und Datums-Ausnahmen,
+gewichtete Termine, Umbuchungen auf andere Ressourcen, native Kalenderansichten,
+öffentliche Buchungs-/Verwaltungs-Tokens und die Synchronisierung mit externen
+Anbietern. Diese Punkte bleiben zusammen mit
 breiter Browser- und Upgrade-Abnahme Release-Gates.

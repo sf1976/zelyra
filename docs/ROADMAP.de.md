@@ -241,9 +241,17 @@ sperrt einen Termin im Mandantenkontext, ändert nur `Confirmed` zu `Cancelled`
 und liefert bei Retry `false`; Fremdmandant und fehlende Sitzung werden
 abgewiesen. Die Funktion versendet keine Stornomail, da das Beispiel keine
 verifizierte Empfängeradresse speichert. Der Kalender ist noch nicht
-vollständig: persistente Wiederholungen/Ausnahmen,
-gewichtete Kapazität, Bestätigung/Umbuchung, Ansichten, öffentliche Tokens,
-Benachrichtigungen, Provideradapter und Browserabnahme bleiben offen.
+vollständig. `reschedule_booking` verschiebt bestätigte Termine unter der
+Ressourcensperre innerhalb derselben Ressource und prüft persistierte
+Verfügbarkeit und Kapazität in einer Transaktion; ein Retry auf dieselbe
+Zielzeit ändert nichts. Live-Tests prüfen Konflikt, Zeitfenster, stornierten
+Termin sowie Mandanten-/Sitzungsisolation auf beiden Backends. Bei gleichzeitiger
+Umbuchung und neuer Reservierung desselben letzten Platzes gewinnt genau einer
+der beiden Vorgänge. Umbuchungen auf andere Ressourcen und
+Umbuchungsbenachrichtigungen bleiben offen. Außerdem
+fehlen persistente Wiederholungen/Ausnahmen, gewichtete Kapazität, Ansichten,
+öffentliche Tokens, Storno-/Erinnerungsbenachrichtigungen, Provideradapter und
+Browserabnahme.
 `calendar_icalendar_result`
 rendert autorisierte UTC-Ereignistupel als begrenzten RFC-5545-Text mit
 escaped TEXT-Werten und UTF-8-sicherer 75-Oktett-Faltung; API-Autorisierung und

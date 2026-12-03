@@ -46,6 +46,7 @@ table booking_events scoped by tenant_id: TenantId {
 
 struct PriorBooking { id: Id request_hash: String }
 struct BookingStatus { status: String }
+struct BookingForReschedule { room_id: Id starts_at: Timestamp ends_at: Timestamp status: String }
 struct RoomCapacity { capacity: Int }
 struct BookingWindow { starts_at: Timestamp ends_at: Timestamp }
 
@@ -125,6 +126,74 @@ fn cancel_booking(tenant_id: TenantId, booking_id: Id) -> Result<Bool, String>
     }
 }
 
+// Rescheduling is limited to the booking's existing resource. Lock the resource
+// before locking event rows, matching the reservation lock order.
+fn reschedule_booking(tenant_id: TenantId, booking_id: Id,
+                      starts_at: Timestamp, ends_at: Timestamp) -> Result<Bool, String>
+    uses Database(read: [booking_rooms, booking_windows, booking_events]),
+         Database(write: [booking_events])
+{
+    if ends_at <= starts_at { return Err("The booking interval must be non-empty") }
+    transaction {
+        candidate = sql_decode<BookingForReschedule[]>(sql<Int[]> {
+            SELECT room_id, starts_at, ends_at, status FROM booking_events
+            WHERE tenant_id = :tenant_id AND id = :booking_id
+        })
+        if len(candidate) == 0 { return Err("The booking was not found") }
+        if candidate[0].status != "Confirmed" {
+            return Err("Only a confirmed booking can be rescheduled")
+        }
+        if candidate[0].starts_at == starts_at && candidate[0].ends_at == ends_at {
+            return Ok(false)
+        }
+
+        room_id = candidate[0].room_id
+        _busy = calendar_reserve_lock_intervals("RoomBookings", tenant_id, room_id, starts_at, ends_at)
+        current = sql_decode<BookingForReschedule[]>(sql<Int[]> {
+            SELECT room_id, starts_at, ends_at, status FROM booking_events
+            WHERE tenant_id = :tenant_id AND id = :booking_id FOR UPDATE
+        })
+        if len(current) == 0 || current[0].room_id != room_id {
+            return Err("The booking changed while it was being rescheduled")
+        }
+        if current[0].status != "Confirmed" {
+            return Err("Only a confirmed booking can be rescheduled")
+        }
+        rooms = sql_decode<RoomCapacity[]>(sql<Int[]> {
+            SELECT capacity FROM booking_rooms
+            WHERE tenant_id = :tenant_id AND id = :room_id AND enabled = true FOR UPDATE
+        })
+        if len(rooms) != 1 { return Err("The resource is unavailable") }
+        windows = sql_decode<BookingWindow[]>(sql<Int[]> {
+            SELECT starts_at, ends_at FROM booking_windows
+            WHERE tenant_id = :tenant_id AND room_id = :room_id AND enabled = true
+              AND starts_at <= :starts_at AND ends_at >= :ends_at FOR UPDATE
+        })
+        if len(windows) == 0 { return Err("The interval is outside resource availability") }
+        occupied_rows = sql_decode<BookingWindow[]>(sql<Int[]> {
+            SELECT starts_at, ends_at FROM booking_events
+            WHERE tenant_id = :tenant_id AND room_id = :room_id AND id <> :booking_id
+              AND status = 'Confirmed' AND starts_at < :ends_at AND ends_at > :starts_at
+            FOR UPDATE
+        })
+        mutable occupied: Tuple<Timestamp, Timestamp>[] = []
+        for event in occupied_rows {
+            occupied = append(occupied, (event.starts_at, event.ends_at))
+        }
+        match calendar_capacity_available_result(starts_at, ends_at, occupied, rooms[0].capacity, 1) {
+            Ok(available) => {
+                if !available { return Err("The resource has no remaining capacity") }
+            }
+            Err(message) => { return Err(message) }
+        }
+        sql {
+            UPDATE booking_events SET starts_at = :starts_at, ends_at = :ends_at
+            WHERE tenant_id = :tenant_id AND id = :booking_id AND status = 'Confirmed'
+        }
+        return Ok(true)
+    }
+}
+
 // A caller may compose reservation with other business writes. Err rolls back
 // the outer transaction, including an otherwise successful nested reservation.
 fn reserve_then_rollback(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
@@ -155,6 +224,7 @@ fn main() {}
 command prepare_demo { handler: prepare_demo_cli }
 command reserve { handler: reserve_booking_cli }
 command cancel { handler: cancel_booking_cli }
+command reschedule { handler: reschedule_booking_cli }
 command occupied { handler: occupied_bookings_cli }
 
 fn prepare_demo(tenant_id: TenantId, room_id: Id)
@@ -204,6 +274,20 @@ fn cancel_booking_cli(tenant_number: Int, booking_number: Int)
     tenant_id = json_decode<TenantId>(json_encode(tenant_number))
     booking_id = json_decode<Id>(json_encode(booking_number))
     result = cancel_booking(tenant_id, booking_id)
+    assert_ok(result)
+    print(json_encode(result))
+}
+
+fn reschedule_booking_cli(tenant_number: Int, booking_number: Int,
+                          start_millis: Int, end_millis: Int)
+    uses Database(read: [booking_rooms, booking_windows, booking_events]),
+         Database(write: [booking_events])
+{
+    tenant_id = json_decode<TenantId>(json_encode(tenant_number))
+    booking_id = json_decode<Id>(json_encode(booking_number))
+    starts_at = json_decode<Timestamp>(json_encode(start_millis))
+    ends_at = json_decode<Timestamp>(json_encode(end_millis))
+    result = reschedule_booking(tenant_id, booking_id, starts_at, ends_at)
     assert_ok(result)
     print(json_encode(result))
 }
