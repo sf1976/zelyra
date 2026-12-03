@@ -1331,4 +1331,51 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     fs::remove_dir_all(directory).unwrap();
     // A retry never reactivates a cancelled original booking.
     assert_eq!(fixture.reserve(11, "first"), first);
+
+    fixture.apply("INSERT INTO booking_date_exceptions (tenant_id, room_id, on_date, exception_key, closed) VALUES (7, 27, '2024-01-03', '2222222222222222222222222222222222222222222222222222222222222222', false), (7, 27, '2024-01-03', '3333333333333333333333333333333333333333333333333333333333333333', false)");
+    let duplicate_exceptions = fixture.query(
+        "SELECT id FROM booking_date_exceptions WHERE tenant_id = 7 AND room_id = 27 AND on_date = '2024-01-03' ORDER BY id",
+        vec![],
+    );
+    for row in duplicate_exceptions.rows {
+        fixture.query(
+            "INSERT INTO booking_date_exception_windows (tenant_id, exception_id, starts_at, ends_at) VALUES (7, :exception_id, '10:00:00', '11:00:00')",
+            vec![("exception_id".into(), QueryValue::Int(row[0].parse().unwrap()))],
+        );
+    }
+    assert_denied(
+        fixture
+            .call(
+                "reserve_booking",
+                7,
+                27,
+                (
+                    utc_millis("2024-01-03", "10:15:00"),
+                    utc_millis("2024-01-03", "10:45:00"),
+                ),
+                "duplicate-date-exceptions",
+                Some(7),
+            )
+            .unwrap(),
+    );
+
+    let manual_windows = (0..1001)
+        .map(|_| "(7, 18, '2024-01-01 10:00:00', '2024-01-01 11:00:00', true)")
+        .collect::<Vec<_>>()
+        .join(", ");
+    fixture.apply(&format!(
+        "INSERT INTO booking_windows (tenant_id, room_id, starts_at, ends_at, enabled) VALUES {manual_windows}"
+    ));
+    assert_denied(
+        fixture
+            .call(
+                "reserve_booking",
+                7,
+                18,
+                (START + 10 * HOUR, START + 11 * HOUR),
+                "manual-window-limit",
+                Some(7),
+            )
+            .unwrap(),
+    );
 }
