@@ -35,8 +35,9 @@ release yet.
 - `reschedule_booking` moves a confirmed booking to a target resource and time.
   It locks the old and target resources in ascending ID order, rechecks target
   availability and weighted capacity, then updates both resource and interval
-  in one transaction. Repeating the same target returns `false`; a foreign or
-  disabled target is rejected. Reschedule notifications are not implemented.
+  in one transaction and queues one generic update email. Repeating the same
+  target returns `false` without another email; a foreign or disabled target
+  is rejected. Update templates and localized content are not implemented.
   The operator task `reschedule` accepts
   `[tenant_id, booking_id, target_room_id, start_millis, end_millis]`.
 - `reserve_booking` persists a positive `units` weight for each event and
@@ -130,8 +131,9 @@ email in the same transaction; an idempotent retry does not duplicate it, and
 rollback removes it. The first cancellation transactionally queues one
 cancellation email; an idempotent retry does not duplicate it. Same-resource
 same or changed-resource rescheduling checks capacity and availability
-transactionally but sends no notification. Reminder queueing is transactional
-and idempotent, but uses a generic message and requires an external scheduler.
+transactionally and queues one generic update email; a same-target retry does
+not duplicate it. Reminder queueing is transactional and idempotent, but uses a
+generic message and requires an external scheduler.
 The example also lacks persisted weekly recurrence or date exceptions,
 native calendar views, public booking/management tokens, and external provider
 synchronization.

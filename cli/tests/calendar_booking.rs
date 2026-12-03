@@ -678,17 +678,24 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     let movable = fixture.reserve(18, "reschedule-first");
     let movable_id = booking_id(&movable).unwrap();
     let moved_range = (START + HOUR, START + 2 * HOUR);
+    let outbox_before_reschedule = fixture.outbox_count();
     assert_eq!(
         fixture
             .reschedule(7, movable_id, moved_range, Some(7))
             .unwrap(),
         Value::Result(Ok(Box::new(Value::Bool(true))))
     );
+    assert_eq!(fixture.outbox_count(), outbox_before_reschedule + 1);
     assert_eq!(
         fixture
             .reschedule(7, movable_id, moved_range, Some(7))
             .unwrap(),
         Value::Result(Ok(Box::new(Value::Bool(false))))
+    );
+    assert_eq!(
+        fixture.outbox_count(),
+        outbox_before_reschedule + 1,
+        "same-target retry must not duplicate the reschedule email"
     );
     assert!(fixture
         .reschedule(9, movable_id, (START + 2 * HOUR, START + 3 * HOUR), Some(7))
@@ -752,18 +759,21 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     );
     let cross_resource = booking_id(&fixture.reserve(16, "cross-resource-first")).unwrap();
     let cross_range = (START + 2 * HOUR, START + 3 * HOUR);
+    let outbox_before_cross_move = fixture.outbox_count();
     assert_eq!(
         fixture
             .reschedule_to(7, cross_resource, 12, cross_range, Some(7))
             .unwrap(),
         Value::Result(Ok(Box::new(Value::Bool(true))))
     );
+    assert_eq!(fixture.outbox_count(), outbox_before_cross_move + 1);
     assert_eq!(
         fixture
             .reschedule_to(7, cross_resource, 12, cross_range, Some(7))
             .unwrap(),
         Value::Result(Ok(Box::new(Value::Bool(false))))
     );
+    assert_eq!(fixture.outbox_count(), outbox_before_cross_move + 1);
     assert_denied(
         fixture
             .call(
@@ -833,8 +843,8 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         .unwrap();
     assert_eq!(
         fixture.outbox_count(),
-        booked + 1,
-        "the cancelled booking has one confirmation and one cancellation message"
+        booked + 3 + move_succeeded as i64,
+        "the cancellation and successful reschedules each queue exactly one extra message"
     );
     let weighted_race = fixture.race_weighted(23, 2);
     assert_eq!(
