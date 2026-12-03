@@ -7,7 +7,7 @@ use std::{
     thread,
 };
 use zelyra_database::QueryValue;
-use zelyra_runtime::{RuntimeError, Value, execute_api_function_with_capabilities_and_policies};
+use zelyra_runtime::{execute_api_function_with_capabilities_and_policies, RuntimeError, Value};
 
 fn binary() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_zelyra"))
@@ -448,31 +448,27 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     assert_denied(fixture.reserve(11, "full"));
     assert_eq!(fixture.count(11), 1);
     for session in [None, Some(9)] {
-        assert!(
-            fixture
-                .call(
-                    "reserve_booking",
-                    7,
-                    11,
-                    (START, START + HOUR),
-                    "forged",
-                    session
-                )
-                .is_err()
-        );
-    }
-    assert!(
-        fixture
+        assert!(fixture
             .call(
                 "reserve_booking",
                 7,
-                99,
+                11,
                 (START, START + HOUR),
-                "foreign-room",
-                Some(7)
+                "forged",
+                session
             )
-            .is_err()
-    );
+            .is_err());
+    }
+    assert!(fixture
+        .call(
+            "reserve_booking",
+            7,
+            99,
+            (START, START + HOUR),
+            "foreign-room",
+            Some(7)
+        )
+        .is_err());
     assert_eq!(fixture.count(99), 0);
     assert_denied(
         fixture
@@ -538,21 +534,19 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         "{repeated:?}"
     );
     assert_eq!(fixture.count(15), 1);
-    assert!(
-        booking_id(
-            &fixture
-                .call(
-                    "reserve_booking",
-                    7,
-                    13,
-                    (START + HOUR, START + 2 * HOUR),
-                    "adjacent",
-                    Some(7)
-                )
-                .unwrap()
-        )
-        .is_some()
-    );
+    assert!(booking_id(
+        &fixture
+            .call(
+                "reserve_booking",
+                7,
+                13,
+                (START + HOUR, START + 2 * HOUR),
+                "adjacent",
+                Some(7)
+            )
+            .unwrap()
+    )
+    .is_some());
     let first_booking_id = booking_id(&first).unwrap();
     let outbox_before_cancel = fixture.outbox_count();
     assert_eq!(
@@ -597,16 +591,12 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
             .unwrap(),
         Value::Result(Ok(Box::new(Value::Bool(false))))
     );
-    assert!(
-        fixture
-            .reschedule(9, movable_id, (START + 2 * HOUR, START + 3 * HOUR), Some(7))
-            .is_err()
-    );
-    assert!(
-        fixture
-            .reschedule(7, movable_id, (START + 2 * HOUR, START + 3 * HOUR), None)
-            .is_err()
-    );
+    assert!(fixture
+        .reschedule(9, movable_id, (START + 2 * HOUR, START + 3 * HOUR), Some(7))
+        .is_err());
+    assert!(fixture
+        .reschedule(7, movable_id, (START + 2 * HOUR, START + 3 * HOUR), None)
+        .is_err());
     assert_denied(
         fixture
             .reschedule(7, movable_id, (START + 4 * HOUR, START + 5 * HOUR), Some(7))
@@ -698,21 +688,19 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     let weighted_full_id = booking_id(&weighted_full).expect("weighted booking is stored");
     assert!(booking_id(&fixture.reserve_units(24, "weighted-one", 1)).is_some());
     let weighted_target = (START + HOUR, START + 2 * HOUR);
-    assert!(
-        booking_id(
-            &fixture
-                .call_units(
-                    7,
-                    24,
-                    weighted_target,
-                    "weighted-reschedule-blocker",
-                    2,
-                    Some(7),
-                )
-                .unwrap()
-        )
-        .is_some()
-    );
+    assert!(booking_id(
+        &fixture
+            .call_units(
+                7,
+                24,
+                weighted_target,
+                "weighted-reschedule-blocker",
+                2,
+                Some(7),
+            )
+            .unwrap()
+    )
+    .is_some());
     assert_denied(
         fixture
             .reschedule(7, weighted_full_id, weighted_target, Some(7))
