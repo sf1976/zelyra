@@ -7,8 +7,39 @@ table booking_rooms scoped by tenant_id: TenantId {
     id: Id primary auto
     tenant_id: TenantId required
     capacity: Int required
+    time_zone: String(64) required default "UTC"
+    dst_policy: String(16) required default "reject"
     enabled: Bool required default true
     validate { capacity > 0: "Capacity must be positive" }
+}
+
+table booking_weekly_rules scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    room: booking_rooms required
+    weekday: Int required
+    starts_at: Time required
+    ends_at: Time required
+    enabled: Bool required default true
+    validate { weekday >= 1 && weekday <= 7 && ends_at > starts_at: "Weekly rule must use ISO weekday 1-7 and a same-day non-empty interval" }
+}
+
+table booking_date_exceptions scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    room: booking_rooms required
+    on_date: Date required
+    exception_key: String(64) required unique within tenant
+    closed: Bool required default true
+}
+
+table booking_date_exception_windows scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    exception: booking_date_exceptions required
+    starts_at: Time required
+    ends_at: Time required
+    validate { ends_at > starts_at: "Exception window must end after it starts" }
 }
 
 table booking_windows scoped by tenant_id: TenantId {
@@ -52,14 +83,122 @@ struct BookingStatus { status: String }
 struct BookingForCancellation { status: String customer_email: String }
 struct BookingForReminder { id: Id customer_email: String }
 struct BookingForReschedule { room_id: Id starts_at: Timestamp ends_at: Timestamp units: Int customer_email: String status: String }
-struct RoomCapacity { capacity: Int }
+struct BookingWeeklyRule { weekday: Int starts_at: Time ends_at: Time }
+struct BookingDateException { on_date: Date closed: Bool starts_at: Time? ends_at: Time? }
+struct RoomCapacity { capacity: Int time_zone: String dst_policy: String }
 struct BookingWindow { starts_at: Timestamp ends_at: Timestamp }
 struct BookingCapacityEvent { starts_at: Timestamp ends_at: Timestamp units: Int }
+
+// Persisted manual windows remain supported. Weekly rules and date exceptions
+// are expanded on demand with the resource's explicit IANA zone and DST policy.
+fn booking_availability_windows(tenant_id: TenantId, room_id: Id,
+                                starts_at: Timestamp, ends_at: Timestamp,
+                                time_zone: String, dst_policy: String) -> Result<Tuple<Timestamp, Timestamp>[], String>
+    uses Database(read: [booking_windows, booking_weekly_rules,
+                         booking_date_exceptions, booking_date_exception_windows])
+{
+    match timestamp_add_result(starts_at, duration_ms(-86400000)) {
+        Err(message) => { return Err(message) }
+        Ok(expanded_start) => {
+            match timestamp_add_result(ends_at, duration_ms(86400000)) {
+                Err(message) => { return Err(message) }
+                Ok(expanded_end) => {
+                    from_text = format_timestamp(expanded_start)
+                    until_text = format_timestamp(expanded_end)
+                    from_date = date(text_substring(from_text, 0, 10))
+                    until_date = date(text_substring(until_text, 0, 10))
+                    match date_add_days_result(from_date, -1) {
+                        Err(message) => { return Err(message) }
+                        Ok(from_date) => {
+                            match date_add_days_result(until_date, 1) {
+                                Err(message) => { return Err(message) }
+                                Ok(until_date) => {
+                                    rule_rows = sql_decode<BookingWeeklyRule[]>(sql<Int[]> {
+                                        SELECT weekday, starts_at, ends_at FROM booking_weekly_rules
+                                        WHERE tenant_id = :tenant_id AND room_id = :room_id AND enabled = true
+                                        ORDER BY weekday, starts_at LIMIT 1001
+                                    })
+                                    if len(rule_rows) > 1000 {
+                                        return Err("The resource has more than 1000 enabled weekly rules")
+                                    }
+                                    mutable rules: Tuple<Int, Time, Time>[] = []
+                                    for rule in rule_rows {
+                                        rules = append(rules, (rule.weekday, rule.starts_at, rule.ends_at))
+                                    }
+                                    exception_rows = sql_decode<BookingDateException[]>(sql<Int[]> {
+                                        SELECT e.on_date, e.closed, w.starts_at, w.ends_at
+                                        FROM booking_date_exceptions e
+                                        LEFT JOIN booking_date_exception_windows w
+                                          ON w.tenant_id = :tenant_id AND w.exception_id = e.id
+                                        WHERE e.tenant_id = :tenant_id AND e.room_id = :room_id
+                                          AND e.on_date >= :from_date AND e.on_date <= :until_date
+                                        ORDER BY e.on_date, w.starts_at LIMIT 100001
+                                    })
+                                    if len(exception_rows) > 100000 {
+                                        return Err("The resource has more than 100000 exception windows in this interval")
+                                    }
+                                    mutable exceptions: Tuple<Date, Tuple<Time, Time>[]>[] = []
+                                    mutable row_number = 0
+                                    while row_number < len(exception_rows) {
+                                        exception_date = exception_rows[row_number].on_date
+                                        closed = exception_rows[row_number].closed
+                                        mutable exception_windows: Tuple<Time, Time>[] = []
+                                        while row_number < len(exception_rows) && exception_rows[row_number].on_date == exception_date {
+                                            if !closed {
+                                                match exception_rows[row_number].starts_at {
+                                                    None => { return Err("An open date exception requires at least one time window") }
+                                                    Some(window_start) => {
+                                                        match exception_rows[row_number].ends_at {
+                                                            None => { return Err("An exception window is incomplete") }
+                                                            Some(window_end) => {
+                                                                exception_windows = append(exception_windows, (window_start, window_end))
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            row_number = row_number + 1
+                                        }
+                                        exceptions = append(exceptions, (exception_date, exception_windows))
+                                    }
+                                    if len(exceptions) > 366 {
+                                        return Err("The resource has more than 366 date exceptions in this interval")
+                                    }
+                                    recurring = calendar_weekly_windows_result(expanded_start, expanded_end, time_zone, rules, exceptions, dst_policy)
+                                    match recurring {
+                                        Err(message) => { return Err(message) }
+                                        Ok(recurring_windows) => {
+                                            manual = sql_decode<BookingWindow[]>(sql<Int[]> {
+                                                SELECT starts_at, ends_at FROM booking_windows
+                                                WHERE tenant_id = :tenant_id AND room_id = :room_id AND enabled = true
+                                                  AND starts_at <= :starts_at AND ends_at >= :ends_at
+                                                ORDER BY starts_at LIMIT 1000
+                                            })
+                                            mutable windows: Tuple<Timestamp, Timestamp>[] = []
+                                            for window in manual {
+                                                windows = append(windows, (window.starts_at, window.ends_at))
+                                            }
+                                            for window in recurring_windows {
+                                                windows = append(windows, window)
+                                            }
+                                            return Ok(windows)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 fn reserve_booking(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
                    ends_at: Timestamp, request_key: String, customer_email: String,
                    requested_units: Int) -> Result<Id, String>
-    uses Database(read: [booking_rooms, booking_windows, booking_events]),
+    uses Database(read: [booking_rooms, booking_windows, booking_weekly_rules,
+                         booking_date_exceptions, booking_date_exception_windows, booking_events]),
          Database(write: [booking_events, _zelyra_outbox]), Email
 {
     if len(request_key) == 0 || len(request_key) > 128 {
@@ -82,16 +221,22 @@ fn reserve_booking(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
             return Ok(prior[0].id)
         }
         rooms = sql_decode<RoomCapacity[]>(sql<Int[]> {
-            SELECT capacity FROM booking_rooms
+            SELECT capacity, time_zone, dst_policy FROM booking_rooms
             WHERE tenant_id = :tenant_id AND id = :room_id AND enabled = true FOR UPDATE
         })
         if len(rooms) != 1 { return Err("The resource is unavailable") }
-        windows = sql_decode<BookingWindow[]>(sql<Int[]> {
-            SELECT starts_at, ends_at FROM booking_windows
-            WHERE tenant_id = :tenant_id AND room_id = :room_id AND enabled = true
-              AND starts_at <= :starts_at AND ends_at >= :ends_at FOR UPDATE
-        })
-        if len(windows) == 0 { return Err("The interval is outside resource availability") }
+        availability = booking_availability_windows(tenant_id, room_id, starts_at, ends_at,
+                                                     rooms[0].time_zone, rooms[0].dst_policy)
+        match availability {
+            Err(message) => { return Err(message) }
+            Ok(windows) => {
+                mutable covered = false
+                for window in windows {
+                    if starts_at >= window[0] && ends_at <= window[1] { covered = true }
+                }
+                if !covered { return Err("The interval is outside resource availability") }
+            }
+        }
         occupied_rows = sql_decode<BookingCapacityEvent[]>(sql<Int[]> {
             SELECT starts_at, ends_at, units FROM booking_events
             WHERE tenant_id = :tenant_id AND room_id = :room_id AND status = 'Confirmed'
@@ -178,7 +323,8 @@ fn queue_booking_reminders(tenant_id: TenantId, from: Timestamp,
 // without introducing a lock-order cycle with another resource move.
 fn reschedule_booking(tenant_id: TenantId, booking_id: Id, target_room_id: Id,
                       starts_at: Timestamp, ends_at: Timestamp) -> Result<Bool, String>
-    uses Database(read: [booking_rooms, booking_windows, booking_events]),
+    uses Database(read: [booking_rooms, booking_windows, booking_weekly_rules,
+                         booking_date_exceptions, booking_date_exception_windows, booking_events]),
          Database(write: [booking_events, _zelyra_outbox]), Email
 {
     if ends_at <= starts_at { return Err("The booking interval must be non-empty") }
@@ -218,16 +364,22 @@ fn reschedule_booking(tenant_id: TenantId, booking_id: Id, target_room_id: Id,
             return Ok(false)
         }
         rooms = sql_decode<RoomCapacity[]>(sql<Int[]> {
-            SELECT capacity FROM booking_rooms
+            SELECT capacity, time_zone, dst_policy FROM booking_rooms
             WHERE tenant_id = :tenant_id AND id = :target_room_id AND enabled = true FOR UPDATE
         })
         if len(rooms) != 1 { return Err("The resource is unavailable") }
-        windows = sql_decode<BookingWindow[]>(sql<Int[]> {
-            SELECT starts_at, ends_at FROM booking_windows
-            WHERE tenant_id = :tenant_id AND room_id = :target_room_id AND enabled = true
-              AND starts_at <= :starts_at AND ends_at >= :ends_at FOR UPDATE
-        })
-        if len(windows) == 0 { return Err("The interval is outside resource availability") }
+        availability = booking_availability_windows(tenant_id, target_room_id, starts_at, ends_at,
+                                                     rooms[0].time_zone, rooms[0].dst_policy)
+        match availability {
+            Err(message) => { return Err(message) }
+            Ok(windows) => {
+                mutable covered = false
+                for window in windows {
+                    if starts_at >= window[0] && ends_at <= window[1] { covered = true }
+                }
+                if !covered { return Err("The interval is outside resource availability") }
+            }
+        }
         occupied_rows = sql_decode<BookingCapacityEvent[]>(sql<Int[]> {
             SELECT starts_at, ends_at, units FROM booking_events
             WHERE tenant_id = :tenant_id AND room_id = :target_room_id AND id <> :booking_id
@@ -258,7 +410,8 @@ fn reschedule_booking(tenant_id: TenantId, booking_id: Id, target_room_id: Id,
 // the outer transaction, including an otherwise successful nested reservation.
 fn reserve_then_rollback(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
                          ends_at: Timestamp, request_key: String, customer_email: String) -> Result<Id, String>
-    uses Database(read: [booking_rooms, booking_windows, booking_events]),
+    uses Database(read: [booking_rooms, booking_windows, booking_weekly_rules,
+                         booking_date_exceptions, booking_date_exception_windows, booking_events]),
          Database(write: [booking_events, _zelyra_outbox]), Email
 {
     transaction {
@@ -318,7 +471,8 @@ fn prepare_demo_cli(tenant_number: Int, room_number: Int)
 fn reserve_booking_cli(tenant_number: Int, room_number: Int, start_millis: Int,
                        end_millis: Int, request_key: String, customer_email: String,
                        requested_units: Int)
-    uses Database(read: [booking_rooms, booking_windows, booking_events]),
+    uses Database(read: [booking_rooms, booking_windows, booking_weekly_rules,
+                         booking_date_exceptions, booking_date_exception_windows, booking_events]),
          Database(write: [booking_events, _zelyra_outbox]), Email
 {
     tenant_id = json_decode<TenantId>(json_encode(tenant_number))
@@ -354,7 +508,8 @@ fn queue_booking_reminders_cli(tenant_number: Int, from_millis: Int, until_milli
 
 fn reschedule_booking_cli(tenant_number: Int, booking_number: Int, target_room_number: Int,
                           start_millis: Int, end_millis: Int)
-    uses Database(read: [booking_rooms, booking_windows, booking_events]),
+    uses Database(read: [booking_rooms, booking_windows, booking_weekly_rules,
+                         booking_date_exceptions, booking_date_exception_windows, booking_events]),
          Database(write: [booking_events, _zelyra_outbox]), Email
 {
     tenant_id = json_decode<TenantId>(json_encode(tenant_number))

@@ -7,11 +7,22 @@ noch nicht Bestandteil eines stabilen Releases.
 
 ## Was das Beispiel zeigt
 
-- Explizite mandantengebundene Tabellen `booking_rooms`, `booking_windows` und
-  `booking_events`. Das Beispiel erzeugt kein verborgenes Schema.
-- Eine Buchung benötigt ein aktiviertes UTC-Zeitfenster, das den angefragten
-  Zeitraum vollständig enthält. Jedes Ereignis belegt eine Einheit der
-  persistierten positiven Raumkapazität.
+- Explizite mandantengebundene Tabellen für Räume, UTC-Zeitfenster,
+  Wochenregeln, Datums-Ausnahmen, Ausnahmefenster und Buchungen. Das Beispiel
+  erzeugt kein verborgenes Schema.
+- Ein Raum speichert `time_zone` als IANA-Zeitzone und eine explizite
+  `dst_policy`: `reject`, `earlier`, `later` oder `next_valid`.
+  `booking_weekly_rules` speichert ISO-Wochentage 1–7 und lokale Zeitfenster,
+  die am selben lokalen Tag enden müssen.
+- `booking_date_exceptions` ersetzt für ein lokales Datum den Wochenplan.
+  `closed = true` schließt den wiederkehrenden Tag. Bei `closed = false`
+  ersetzen die untergeordneten `booking_date_exception_windows` den Plan; ein
+  Datum darf mehrere Fenster enthalten. Buchungs- und Umbuchungstransaktionen
+  expandieren diese Regeln mit der Zeitzone und DST-Strategie des Raums.
+  Vorhandene `booking_windows` bleiben zusätzliche explizite UTC-Fenster.
+- Eine Buchung braucht ein aktiviertes UTC- oder erweitertes lokales Fenster,
+  das den Zeitraum vollständig enthält. Jedes Ereignis speichert positive
+  `units`; deren Summe darf die persistierte Raumkapazität nicht überschreiten.
 - `calendar_reserve_lock_intervals` sperrt den mandanteneigenen Raum und
   überschneidende Ereignisse. Konfliktprüfung, Idempotenzsuche,
   Kapazitätsprüfung und Einfügen laufen in derselben Transaktion. PostgreSQL
@@ -29,13 +40,18 @@ noch nicht Bestandteil eines stabilen Releases.
   wiederholten Stornierung `false`. Ein fremder Mandant oder eine fehlende
   authentifizierte Sitzung wird abgewiesen. Die Betreiberaufgabe `cancel`
   akzeptiert `[tenant_id, booking_id]` in einer Wegwerf-Demodatenbank.
-- `reschedule_booking` verschiebt eine bestätigte Buchung innerhalb derselben
-  Ressource. Die Funktion sperrt erst die Ressource und dann überlappende
-  Termine, prüft Verfügbarkeit und Kapazität erneut und ändert den Termin in
-  einer Transaktion. Dieselbe Zielzeit liefert bei Wiederholung `false`; ein
-  Ressourcenwechsel und Umbuchungsbenachrichtigungen sind nicht umgesetzt. Die
-  Betreiberaufgabe `reschedule` akzeptiert
-  `[tenant_id, booking_id, start_millis, end_millis]`.
+- `queue_booking_reminders` sperrt bis zu 100 bestätigte Buchungen eines
+  Mandanten im UTC-Zeitbereich und reiht je Buchung genau eine generische Mail
+  ein. Parallele oder wiederholte Läufe erzeugen keine Duplikate. Die Aufgabe
+  `remind` akzeptiert `[tenant_id, from_millis, until_millis]`; ein externer
+  Scheduler muss sie aufrufen.
+- `reschedule_booking` verschiebt eine bestätigte Buchung auf einen Zielraum
+  und -zeitpunkt. Alte und neue Ressource werden in aufsteigender ID-Reihenfolge
+  gesperrt; Verfügbarkeit und gewichtete Zielkapazität werden erneut geprüft.
+  Ressource, Zeit und eine generische Aktualisierungs-Mail werden atomar
+  gespeichert. Derselbe Zielzustand liefert bei Wiederholung `false` und reiht
+  keine zweite Mail ein. Die Aufgabe `reschedule` akzeptiert
+  `[tenant_id, booking_id, target_room_id, start_millis, end_millis]`.
 - `reserve_booking` speichert ein positives `units`-Gewicht je Termin und
   prüft die Summe überlappender Gewichte gegen die Raumkapazität. Eine
   Umbuchung innerhalb derselben Ressource behält dieses Gewicht und
@@ -102,7 +118,7 @@ ausdrücklich gestarteter Outbox-Worker erforderlich.
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request","customer@example.test",1]'
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl occupied --args '[7,11,1704067200000,1704070800000]'
 # Verwende die Buchungs-ID aus reserve, um den Termin um eine Stunde zu verschieben:
-./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reschedule --args '[7,BOOKING_ID,1704070800000,1704074400000]'
+./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reschedule --args '[7,BOOKING_ID,11,1704070800000,1704074400000]'
 # Verwende dieselbe Buchungs-ID zum Stornieren:
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl cancel --args '[7,BOOKING_ID]'
 ```
@@ -127,12 +143,13 @@ Aussage, dass Datenbankeffekte auf MIR oder Bytecode laufen.
 
 Dieses Paket ist weiterhin teilweise umgesetzt. Eine erfolgreiche Buchung reiht
 eine Bestätigungsmail in derselben Transaktion ein; ein Idempotenz-Retry erzeugt
-keine zweite Mail, und Rollback entfernt sie. Eine Stornierung ändert den
-Buchungsstatus, versendet aber keine Mail. Die Umbuchung innerhalb derselben
-Ressource prüft Kapazität und Verfügbarkeit transaktional, versendet aber keine
-Benachrichtigung. Storno-/Erinnerungsmails und ihre Vorlagen sind nicht
-umgesetzt. Außerdem fehlen persistente Wochenwiederholungen und Datums-Ausnahmen,
-Umbuchungen auf andere Ressourcen, native Kalenderansichten,
+keine zweite Mail, und Rollback entfernt sie. Stornierungen reihen nach dem
+ersten Zustandswechsel eine Stornierungsmail ein. Umbuchungen zwischen
+Ressourcen prüfen Kapazität und Verfügbarkeit atomar und senden eine generische
+Aktualisierungs-Mail. Erinnerungen sind je Buchung idempotent, verwenden aber
+einen generischen Text und benötigen einen externen Scheduler. Wochenregeln und
+Datums-Ausnahmen werden im Beispiel persistiert und angewendet. Weiterhin fehlen
+Verwaltungs-UI/API für Pläne, eigene Vorlagen, native Kalenderansichten,
 öffentliche Buchungs-/Verwaltungs-Tokens und die Synchronisierung mit externen
-Anbietern. Diese Punkte bleiben zusammen mit
-breiter Browser- und Upgrade-Abnahme Release-Gates.
+Anbietern. Diese Punkte bleiben zusammen mit breiter Browser- und Upgrade-
+Abnahme Release-Gates.

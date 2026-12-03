@@ -43,6 +43,16 @@ release yet.
 - `reserve_booking` persists a positive `units` weight for each event and
   checks the sum of overlapping weights against the room capacity. A same-
   resource reschedule keeps that weight and includes it in the target check.
+- Rooms store an IANA `time_zone` and explicit `dst_policy` (`reject`,
+  `earlier`, `later`, or `next_valid`). `booking_weekly_rules` stores ISO
+  weekdays 1-7 and same-day local time ranges. `booking_date_exceptions`
+  replaces the weekly schedule for a local date: `closed = true` closes that
+  recurring day; `closed = false` uses child `booking_date_exception_windows`
+  as the replacement schedule, supporting multiple windows. Booking and
+  rescheduling expand persisted rules inside their transaction using the
+  resource timezone and DST policy. Existing `booking_windows` remain
+  additional explicit UTC windows. This example leaves rule administration to
+  the database operator; it has no schedule editor or HTTP management API.
 - Tenant-scoped queries and API-session tenant binding are checked by the
   runtime. The live acceptance test exercises concurrent last-slot requests,
   tenant isolation, duplicate retries, cancellation, weighted-capacity
@@ -134,8 +144,6 @@ same or changed-resource rescheduling checks capacity and availability
 transactionally and queues one generic update email; a same-target retry does
 not duplicate it. Reminder queueing is transactional and idempotent, but uses a
 generic message and requires an external scheduler.
-The example also lacks persisted weekly recurrence or date exceptions,
-native calendar views, public booking/management tokens, and external provider
-synchronization.
-Those remain release-gate requirements alongside broader browser and upgrade
-acceptance.
+The example lacks native calendar views, public booking/management tokens, and
+external provider synchronization. Schedule management UI/API, broader browser
+acceptance, and upgrade review also remain release-gate requirements.

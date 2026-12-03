@@ -163,7 +163,7 @@ impl CalendarFixture {
                 .unwrap()
                 .create_sql(),
         );
-        fixture.apply("INSERT INTO booking_rooms (id, tenant_id, capacity, enabled) VALUES (11, 7, 1, true), (12, 7, 1, true), (13, 7, 1, true), (14, 7, 2, true), (15, 7, 1, true), (16, 7, 1, true), (18, 7, 1, true), (23, 7, 3, true), (24, 7, 3, true), (25, 7, 1, true), (26, 7, 2, true), (99, 9, 1, true)");
+        fixture.apply("INSERT INTO booking_rooms (id, tenant_id, capacity, enabled) VALUES (11, 7, 1, true), (12, 7, 1, true), (13, 7, 1, true), (14, 7, 2, true), (15, 7, 1, true), (16, 7, 1, true), (18, 7, 1, true), (23, 7, 3, true), (24, 7, 3, true), (25, 7, 1, true), (26, 7, 2, true), (27, 7, 1, true), (28, 7, 1, true), (99, 9, 1, true)");
         for (room, tenant) in [
             (11, 7),
             (12, 7),
@@ -183,6 +183,21 @@ impl CalendarFixture {
                 ("start".into(), QueryValue::Timestamp(START)), ("end".into(), QueryValue::Timestamp(START + 4 * HOUR)),
             ]);
         }
+        fixture.apply("UPDATE booking_rooms SET time_zone = 'Europe/Berlin', dst_policy = 'next_valid' WHERE id = 28 AND tenant_id = 7");
+        fixture.apply("INSERT INTO booking_weekly_rules (tenant_id, room_id, weekday, starts_at, ends_at, enabled) VALUES (7, 27, 1, '09:00:00', '12:00:00', true), (7, 27, 2, '09:00:00', '12:00:00', true), (7, 28, 7, '02:30:00', '04:00:00', true)");
+        fixture.apply("INSERT INTO booking_date_exceptions (tenant_id, room_id, on_date, exception_key, closed) VALUES (7, 27, '2024-01-01', '0000000000000000000000000000000000000000000000000000000000000000', true), (7, 27, '2024-01-02', '1111111111111111111111111111111111111111111111111111111111111111', false)");
+        let open_exception_id = fixture.query(
+            "SELECT id FROM booking_date_exceptions WHERE tenant_id = 7 AND room_id = 27 AND on_date = '2024-01-02'",
+            vec![],
+        ).rows[0][0].parse::<i64>().unwrap();
+        fixture.query(
+            "INSERT INTO booking_date_exception_windows (tenant_id, exception_id, starts_at, ends_at) VALUES (:tenant, :exception, '10:30:00', '11:30:00')",
+            vec![("tenant".into(), QueryValue::Int(7)), ("exception".into(), QueryValue::Int(open_exception_id))],
+        );
+        fixture.query(
+            "INSERT INTO booking_date_exception_windows (tenant_id, exception_id, starts_at, ends_at) VALUES (:tenant, :exception, '13:00:00', '14:00:00')",
+            vec![("tenant".into(), QueryValue::Int(7)), ("exception".into(), QueryValue::Int(open_exception_id))],
+        );
         fixture
     }
 
@@ -197,7 +212,7 @@ impl CalendarFixture {
         zelyra_database::execute_query(&self.url, sql, params).unwrap()
     }
     fn cleanup(&self) {
-        self.apply("DROP TABLE IF EXISTS booking_events; DROP TABLE IF EXISTS booking_windows; DROP TABLE IF EXISTS booking_rooms;");
+        self.apply("DROP TABLE IF EXISTS booking_date_exception_windows; DROP TABLE IF EXISTS booking_date_exceptions; DROP TABLE IF EXISTS booking_weekly_rules; DROP TABLE IF EXISTS booking_events; DROP TABLE IF EXISTS booking_windows; DROP TABLE IF EXISTS booking_rooms;");
     }
     fn count(&self, room: i64) -> i64 {
         self.query(
@@ -497,6 +512,13 @@ impl Drop for CalendarFixture {
 
 const START: i64 = 1_704_067_200_000;
 const HOUR: i64 = 3_600_000;
+
+fn utc_millis(date: &str, time: &str) -> i64 {
+    chrono::NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%Y-%m-%d %H:%M:%S")
+        .unwrap()
+        .and_utc()
+        .timestamp_millis()
+}
 fn booking_id(value: &Value) -> Option<i64> {
     match value {
         Value::Result(Ok(id)) => match **id {
@@ -523,13 +545,121 @@ fn assert_denied(value: Value) {
 #[ignore = "requires disposable MariaDB/PostgreSQL database zelyra_calendar197_test"]
 fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     let fixture = CalendarFixture::open();
+    assert_denied(
+        fixture
+            .call(
+                "reserve_booking",
+                7,
+                27,
+                (
+                    utc_millis("2024-01-01", "10:00:00"),
+                    utc_millis("2024-01-01", "11:00:00"),
+                ),
+                "weekly-closed-exception",
+                Some(7),
+            )
+            .unwrap(),
+    );
+    let exception_booking = fixture
+        .call(
+            "reserve_booking",
+            7,
+            27,
+            (
+                utc_millis("2024-01-02", "10:45:00"),
+                utc_millis("2024-01-02", "11:15:00"),
+            ),
+            "weekly-open-exception",
+            Some(7),
+        )
+        .unwrap();
+    assert!(booking_id(&exception_booking).is_some());
+    assert!(booking_id(
+        &fixture
+            .call(
+                "reserve_booking",
+                7,
+                27,
+                (
+                    utc_millis("2024-01-02", "13:15:00"),
+                    utc_millis("2024-01-02", "13:45:00")
+                ),
+                "weekly-open-second-exception-window",
+                Some(7),
+            )
+            .unwrap()
+    )
+    .is_some());
+    assert_denied(
+        fixture
+            .call(
+                "reserve_booking",
+                7,
+                27,
+                (
+                    utc_millis("2024-01-02", "09:00:00"),
+                    utc_millis("2024-01-02", "10:00:00"),
+                ),
+                "weekly-override-replaces-rule",
+                Some(7),
+            )
+            .unwrap(),
+    );
+    assert!(booking_id(
+        &fixture
+            .call(
+                "reserve_booking",
+                7,
+                27,
+                (
+                    utc_millis("2024-01-08", "10:00:00"),
+                    utc_millis("2024-01-08", "11:00:00")
+                ),
+                "weekly-rule-repeat",
+                Some(7),
+            )
+            .unwrap()
+    )
+    .is_some());
+    assert!(booking_id(
+        &fixture
+            .call(
+                "reserve_booking",
+                7,
+                28,
+                (
+                    utc_millis("2024-03-31", "01:15:00"),
+                    utc_millis("2024-03-31", "01:45:00")
+                ),
+                "weekly-dst-next-valid",
+                Some(7),
+            )
+            .unwrap()
+    )
+    .is_some());
+    assert_denied(
+        fixture
+            .call(
+                "reserve_booking",
+                7,
+                28,
+                (
+                    utc_millis("2024-03-31", "00:45:00"),
+                    utc_millis("2024-03-31", "01:00:00"),
+                ),
+                "weekly-dst-outside",
+                Some(7),
+            )
+            .unwrap(),
+    );
+    let outbox_before_first = fixture.outbox_count();
     let first = fixture.reserve(11, "first");
     assert!(booking_id(&first).is_some(), "{first:?}");
     assert_eq!(fixture.reserve(11, "first"), first);
     assert_eq!(fixture.count(11), 1);
     assert_eq!(
         fixture.outbox_count(),
-        1,
+        outbox_before_first + 1,
         "idempotent retry must not duplicate mail"
     );
     assert_denied(
@@ -584,6 +714,7 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     fixture.apply("UPDATE booking_rooms SET enabled = false WHERE id = 12");
     assert_denied(fixture.reserve(12, "disabled"));
     fixture.apply("UPDATE booking_rooms SET enabled = true WHERE id = 12");
+    let outbox_before_outer_rollback = fixture.outbox_count();
     assert_denied(
         fixture
             .call(
@@ -599,12 +730,12 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     assert_eq!(fixture.count(12), 0);
     assert_eq!(
         fixture.outbox_count(),
-        1,
+        outbox_before_outer_rollback,
         "outer rollback must discard queued mail"
     );
     assert!(booking_id(&fixture.reserve(12, "rollback")).is_some());
     assert_eq!(fixture.count(12), 1);
-    assert_eq!(fixture.outbox_count(), 2);
+    assert_eq!(fixture.outbox_count(), outbox_before_outer_rollback + 1);
 
     let last_slot = fixture.race(13, false);
     assert_eq!(
@@ -1019,7 +1150,7 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         source.to_owned()
     };
     let source = source.replace("fn main() {}", r#"
-        fn main() uses Email, Database(read: [booking_rooms, booking_windows, booking_events]), Database(write: [booking_events, _zelyra_outbox]) {
+        fn main() uses Email, Database(read: [booking_rooms, booking_windows, booking_weekly_rules, booking_date_exceptions, booking_date_exception_windows, booking_events]), Database(write: [booking_events, _zelyra_outbox]) {
             tenant = json_decode<TenantId>("7")
             room_id = json_decode<Id>("16")
             start = json_decode<Timestamp>("1704067200000")
