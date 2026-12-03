@@ -2707,3 +2707,5 @@ sovereignty), the following extensions are explicitly scheduled for post-1.0 dev
 
 This file must be updated whenever a milestone changes status or a design
 decision creates a new required or optional work item.
+
+**1.9.7 delivery audit:** The frozen scope now has mandatory bilingual release gates. Existing green CI does not establish completion of storage, email, calendar, SQL or diagnostics. The release guard rejects missing, unchecked or waived scope gates.
