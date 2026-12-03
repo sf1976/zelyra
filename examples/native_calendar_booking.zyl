@@ -84,7 +84,7 @@ struct BookingForCancellation { status: String customer_email: String }
 struct BookingForReminder { id: Id customer_email: String }
 struct BookingForReschedule { room_id: Id starts_at: Timestamp ends_at: Timestamp units: Int customer_email: String status: String }
 struct BookingWeeklyRule { weekday: Int starts_at: Time ends_at: Time }
-struct BookingDateException { on_date: Date closed: Bool starts_at: Time? ends_at: Time? }
+struct BookingDateException { id: Id on_date: Date closed: Bool starts_at: Time? ends_at: Time? }
 struct RoomCapacity { capacity: Int time_zone: String dst_policy: String }
 struct BookingWindow { starts_at: Timestamp ends_at: Timestamp }
 struct BookingCapacityEvent { starts_at: Timestamp ends_at: Timestamp units: Int }
@@ -126,7 +126,7 @@ fn booking_availability_windows(tenant_id: TenantId, room_id: Id,
                                         rules = append(rules, (rule.weekday, rule.starts_at, rule.ends_at))
                                     }
                                     exception_rows = sql_decode<BookingDateException[]>(sql<Int[]> {
-                                        SELECT e.on_date, e.closed, w.starts_at, w.ends_at
+                                        SELECT e.id, e.on_date, e.closed, w.starts_at, w.ends_at
                                         FROM booking_date_exceptions e
                                         LEFT JOIN booking_date_exception_windows w
                                           ON w.tenant_id = :tenant_id AND w.exception_id = e.id
@@ -140,10 +140,17 @@ fn booking_availability_windows(tenant_id: TenantId, room_id: Id,
                                     mutable exceptions: Tuple<Date, Tuple<Time, Time>[]>[] = []
                                     mutable row_number = 0
                                     while row_number < len(exception_rows) {
+                                            exception_id = exception_rows[row_number].id
                                         exception_date = exception_rows[row_number].on_date
                                         closed = exception_rows[row_number].closed
                                         mutable exception_windows: Tuple<Time, Time>[] = []
                                         while row_number < len(exception_rows) && exception_rows[row_number].on_date == exception_date {
+                                                if exception_rows[row_number].id != exception_id {
+                                                    return Err("The resource has multiple date exceptions for one local date")
+                                                }
+                                                if exception_rows[row_number].closed != closed {
+                                                    return Err("A date exception has inconsistent closure state")
+                                                }
                                             if !closed {
                                                 match exception_rows[row_number].starts_at {
                                                     None => { return Err("An open date exception requires at least one time window") }
@@ -172,8 +179,11 @@ fn booking_availability_windows(tenant_id: TenantId, room_id: Id,
                                                 SELECT starts_at, ends_at FROM booking_windows
                                                 WHERE tenant_id = :tenant_id AND room_id = :room_id AND enabled = true
                                                   AND starts_at <= :starts_at AND ends_at >= :ends_at
-                                                ORDER BY starts_at LIMIT 1000
+                                                ORDER BY starts_at LIMIT 1001
                                             })
+                                            if len(manual) > 1000 {
+                                                return Err("The resource has more than 1000 manual availability windows for this interval")
+                                            }
                                             mutable windows: Tuple<Timestamp, Timestamp>[] = []
                                             for window in manual {
                                                 windows = append(windows, (window.starts_at, window.ends_at))

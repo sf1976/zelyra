@@ -19,7 +19,10 @@ noch nicht Bestandteil eines stabilen Releases.
   ersetzen die untergeordneten `booking_date_exception_windows` den Plan; ein
   Datum darf mehrere Fenster enthalten. Buchungs- und Umbuchungstransaktionen
   expandieren diese Regeln mit der Zeitzone und DST-Strategie des Raums.
-  Vorhandene `booking_windows` bleiben zusätzliche explizite UTC-Fenster.
+  Vorhandene `booking_windows` bleiben zusätzliche explizite UTC-Fenster. Über
+  1.000 Wochenregeln, 366 Datums-Ausnahmen, 100.000 Ausnahmezeilen oder 1.000
+  manuelle Fenster führen zu einem Fehler; doppelte Ausnahmen für einen
+  lokalen Tag werden abgewiesen.
 - Eine Buchung braucht ein aktiviertes UTC- oder erweitertes lokales Fenster,
   das den Zeitraum vollständig enthält. Jedes Ereignis speichert positive
   `units`; deren Summe darf die persistierte Raumkapazität nicht überschreiten.
