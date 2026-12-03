@@ -2730,7 +2730,7 @@ decision creates a new required or optional work item.
 
 **1.9.7 SQL set queries:** Top-level `UNION`/`UNION ALL`, including non-recursive CTEs, now verify tenant predicates and nominal parameter identity independently in every branch. Column aliases, parameter types and tableview projection checks remain branch-local. Public record-token queries still reject set operations; parenthesized sets, subqueries and `INTERSECT`/`EXCEPT` remain unsupported.
 
-**1.9.7 diagnostic language slice:** The CLI accepts global `--error-language en|de`; invalid or repeated selection fails with `E-CLI-002`. `E-NAME-001` unresolved function/variable messages have German entries. A duplicate switch after selecting German is localized; unsupported input is not echoed to the terminal. JSON codes/source spans remain stable. Other diagnostics still use their source text; the German catalog, remedy quality and proposed four-eyes `E-BUSINESS-014` acceptance remain open.
+**1.9.7 diagnostic language slice:** The CLI accepts global `--error-language en|de`; invalid or repeated selection fails with `E-CLI-002`. `E-NAME-001` unresolved function/variable messages and common `E-TYPE-001` type mismatches have German entries. A duplicate switch after selecting German is localized; unsupported input is not echoed to the terminal. JSON codes, files and source spans remain stable across both languages for the tested cases. Other diagnostics still use their source text; catalog coverage, safe remedies and the proposed four-eyes `E-BUSINESS-014` acceptance remain open.
 
 **1.9.7 PostgreSQL email outbox follow-up:** Runtime `mail_queue` and the
 operator outbox CLI now use the database backend's PostgreSQL dispatch. An

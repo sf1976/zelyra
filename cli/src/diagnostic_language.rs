@@ -30,6 +30,19 @@ pub(super) fn translate<'a>(language: ErrorLanguage, code: &str, message: &'a st
             let name = &text["unknown variable `".len()..text.len() - 1];
             Cow::Owned(format!("unbekannte Variable `{name}`"))
         }
+        ("E-TYPE-001", text) if text.starts_with("type mismatch: expected `") => {
+            let Some((expected, actual)) = text["type mismatch: expected `".len()..]
+                .split_once("`, found `")
+                .and_then(|(expected, actual)| {
+                    actual.strip_suffix('`').map(|actual| (expected, actual))
+                })
+            else {
+                return Cow::Borrowed(message);
+            };
+            Cow::Owned(format!(
+                "Typkonflikt: erwartet `{expected}`, gefunden `{actual}`"
+            ))
+        }
         ("E-CLI-002", "`--error-language` may be specified only once") => {
             Cow::Borrowed("`--error-language` darf nur einmal angegeben werden")
         }
@@ -67,6 +80,22 @@ mod tests {
                 "unknown variable `tenant`"
             ),
             "unbekannte Variable `tenant`"
+        );
+        assert_eq!(
+            translate(
+                ErrorLanguage::German,
+                "E-TYPE-001",
+                "type mismatch: expected `Int`, found `String`"
+            ),
+            "Typkonflikt: erwartet `Int`, gefunden `String`"
+        );
+        assert_eq!(
+            translate(
+                ErrorLanguage::German,
+                "E-TYPE-001",
+                "type mismatch: expected `Int`, found `String` (after inference)"
+            ),
+            "type mismatch: expected `Int`, found `String` (after inference)"
         );
         assert_eq!(
             translate(

@@ -55,7 +55,36 @@ fn check_localizes_supported_names_and_preserves_structured_identity() {
     assert_eq!(diagnostic["span"]["start"]["column"], 13);
     assert_eq!(diagnostic["file"], path);
 
+    let typed_source = directory.join("type-mismatch.zyl");
+    fs::write(
+        &typed_source,
+        "fn needs_int(value: Int) {}\nfn main() { needs_int(\"wrong\") }\n",
+    )
+    .unwrap();
+    let typed_path = typed_source.to_str().unwrap();
+    let english = run(&["check", typed_path, "--format=json"]);
+    let german = run(&["check", typed_path, "--format=json", "--error-language=de"]);
+    assert!(!english.status.success());
+    assert!(!german.status.success());
+    let english: serde_json::Value = serde_json::from_slice(&english.stdout).unwrap();
+    let german: serde_json::Value = serde_json::from_slice(&german.stdout).unwrap();
+    let english_diagnostic = &english["diagnostics"][0];
+    let german_diagnostic = &german["diagnostics"][0];
+    assert_eq!(english_diagnostic["code"], "E-TYPE-001");
+    assert_eq!(german_diagnostic["code"], "E-TYPE-001");
+    assert_eq!(
+        english_diagnostic["message"],
+        "type mismatch: expected `Int`, found `String`"
+    );
+    assert_eq!(
+        german_diagnostic["message"],
+        "Typkonflikt: erwartet `Int`, gefunden `String`"
+    );
+    assert_eq!(english_diagnostic["span"], german_diagnostic["span"]);
+    assert_eq!(english_diagnostic["file"], german_diagnostic["file"]);
+
     fs::remove_file(source).unwrap();
+    fs::remove_file(typed_source).unwrap();
     fs::remove_dir(directory).unwrap();
 }
 
