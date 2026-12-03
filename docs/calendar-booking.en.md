@@ -120,10 +120,11 @@ database effects run on MIR or bytecode.
 
 This package is still partial. A successful booking queues one confirmation
 email in the same transaction; an idempotent retry does not duplicate it, and
-rollback removes it. Cancellation changes the booking state but sends no email.
-Same-resource rescheduling checks capacity and availability transactionally but
-sends no notification. Reminder and cancellation notifications and their
-templates are not implemented. The example also lacks persisted weekly
+rollback removes it. The first cancellation transactionally queues one
+cancellation email; an idempotent retry does not duplicate it. Same-resource
+rescheduling checks capacity and availability transactionally but sends no
+notification. Reminder notifications and their templates are not implemented.
+The example also lacks persisted weekly
 recurrence or date exceptions, resource-changing rescheduling,
 native calendar views, public booking/management tokens, and external provider
 synchronization.

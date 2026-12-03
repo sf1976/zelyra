@@ -7,7 +7,7 @@ use std::{
     thread,
 };
 use zelyra_database::QueryValue;
-use zelyra_runtime::{execute_api_function_with_capabilities_and_policies, RuntimeError, Value};
+use zelyra_runtime::{RuntimeError, Value, execute_api_function_with_capabilities_and_policies};
 
 fn binary() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_zelyra"))
@@ -448,27 +448,31 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     assert_denied(fixture.reserve(11, "full"));
     assert_eq!(fixture.count(11), 1);
     for session in [None, Some(9)] {
-        assert!(fixture
+        assert!(
+            fixture
+                .call(
+                    "reserve_booking",
+                    7,
+                    11,
+                    (START, START + HOUR),
+                    "forged",
+                    session
+                )
+                .is_err()
+        );
+    }
+    assert!(
+        fixture
             .call(
                 "reserve_booking",
                 7,
-                11,
+                99,
                 (START, START + HOUR),
-                "forged",
-                session
+                "foreign-room",
+                Some(7)
             )
-            .is_err());
-    }
-    assert!(fixture
-        .call(
-            "reserve_booking",
-            7,
-            99,
-            (START, START + HOUR),
-            "foreign-room",
-            Some(7)
-        )
-        .is_err());
+            .is_err()
+    );
     assert_eq!(fixture.count(99), 0);
     assert_denied(
         fixture
@@ -534,27 +538,36 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         "{repeated:?}"
     );
     assert_eq!(fixture.count(15), 1);
-    assert!(booking_id(
-        &fixture
-            .call(
-                "reserve_booking",
-                7,
-                13,
-                (START + HOUR, START + 2 * HOUR),
-                "adjacent",
-                Some(7)
-            )
-            .unwrap()
-    )
-    .is_some());
+    assert!(
+        booking_id(
+            &fixture
+                .call(
+                    "reserve_booking",
+                    7,
+                    13,
+                    (START + HOUR, START + 2 * HOUR),
+                    "adjacent",
+                    Some(7)
+                )
+                .unwrap()
+        )
+        .is_some()
+    );
     let first_booking_id = booking_id(&first).unwrap();
+    let outbox_before_cancel = fixture.outbox_count();
     assert_eq!(
         fixture.cancel(7, first_booking_id, Some(7)).unwrap(),
         Value::Result(Ok(Box::new(Value::Bool(true))))
     );
+    assert_eq!(fixture.outbox_count(), outbox_before_cancel + 1);
     assert_eq!(
         fixture.cancel(7, first_booking_id, Some(7)).unwrap(),
         Value::Result(Ok(Box::new(Value::Bool(false))))
+    );
+    assert_eq!(
+        fixture.outbox_count(),
+        outbox_before_cancel + 1,
+        "repeated cancellation must not duplicate mail"
     );
     assert!(fixture.cancel(9, first_booking_id, Some(7)).is_err());
     assert!(fixture.cancel(7, first_booking_id, None).is_err());
@@ -584,12 +597,16 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
             .unwrap(),
         Value::Result(Ok(Box::new(Value::Bool(false))))
     );
-    assert!(fixture
-        .reschedule(9, movable_id, (START + 2 * HOUR, START + 3 * HOUR), Some(7))
-        .is_err());
-    assert!(fixture
-        .reschedule(7, movable_id, (START + 2 * HOUR, START + 3 * HOUR), None)
-        .is_err());
+    assert!(
+        fixture
+            .reschedule(9, movable_id, (START + 2 * HOUR, START + 3 * HOUR), Some(7))
+            .is_err()
+    );
+    assert!(
+        fixture
+            .reschedule(7, movable_id, (START + 2 * HOUR, START + 3 * HOUR), None)
+            .is_err()
+    );
     assert_denied(
         fixture
             .reschedule(7, movable_id, (START + 4 * HOUR, START + 5 * HOUR), Some(7))
@@ -651,7 +668,11 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         .rows[0][0]
         .parse::<i64>()
         .unwrap();
-    assert_eq!(fixture.outbox_count(), booked);
+    assert_eq!(
+        fixture.outbox_count(),
+        booked + 1,
+        "the cancelled booking has one confirmation and one cancellation message"
+    );
     let weighted_race = fixture.race_weighted(23, 2);
     assert_eq!(
         weighted_race
@@ -677,19 +698,21 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     let weighted_full_id = booking_id(&weighted_full).expect("weighted booking is stored");
     assert!(booking_id(&fixture.reserve_units(24, "weighted-one", 1)).is_some());
     let weighted_target = (START + HOUR, START + 2 * HOUR);
-    assert!(booking_id(
-        &fixture
-            .call_units(
-                7,
-                24,
-                weighted_target,
-                "weighted-reschedule-blocker",
-                2,
-                Some(7),
-            )
-            .unwrap()
-    )
-    .is_some());
+    assert!(
+        booking_id(
+            &fixture
+                .call_units(
+                    7,
+                    24,
+                    weighted_target,
+                    "weighted-reschedule-blocker",
+                    2,
+                    Some(7),
+                )
+                .unwrap()
+        )
+        .is_some()
+    );
     assert_denied(
         fixture
             .reschedule(7, weighted_full_id, weighted_target, Some(7))
