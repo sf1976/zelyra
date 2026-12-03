@@ -45,6 +45,7 @@ table booking_events scoped by tenant_id: TenantId {
 }
 
 struct PriorBooking { id: Id request_hash: String }
+struct BookingStatus { status: String }
 struct RoomCapacity { capacity: Int }
 struct BookingWindow { starts_at: Timestamp ends_at: Timestamp }
 
@@ -101,6 +102,29 @@ fn reserve_booking(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
     }
 }
 
+// Cancellation is tenant-bound and serializes concurrent retries on the
+// booking row. The booking state and capacity are updated in one transaction.
+fn cancel_booking(tenant_id: TenantId, booking_id: Id) -> Result<Bool, String>
+    uses Database(read: [booking_events]), Database(write: [booking_events])
+{
+    transaction {
+        rows = sql_decode<BookingStatus[]>(sql<Int[]> {
+            SELECT status FROM booking_events
+            WHERE tenant_id = :tenant_id AND id = :booking_id FOR UPDATE
+        })
+        if len(rows) == 0 { return Err("The booking was not found") }
+        if rows[0].status == "Cancelled" { return Ok(false) }
+        if rows[0].status != "Confirmed" {
+            return Err("The booking cannot be cancelled from its current state")
+        }
+        sql {
+            UPDATE booking_events SET status = 'Cancelled'
+            WHERE tenant_id = :tenant_id AND id = :booking_id AND status = 'Confirmed'
+        }
+        return Ok(true)
+    }
+}
+
 // A caller may compose reservation with other business writes. Err rolls back
 // the outer transaction, including an otherwise successful nested reservation.
 fn reserve_then_rollback(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
@@ -130,6 +154,7 @@ fn main() {}
 // duplicate room IDs; run it only against an empty disposable demo database.
 command prepare_demo { handler: prepare_demo_cli }
 command reserve { handler: reserve_booking_cli }
+command cancel { handler: cancel_booking_cli }
 command occupied { handler: occupied_bookings_cli }
 
 fn prepare_demo(tenant_id: TenantId, room_id: Id)
@@ -169,6 +194,16 @@ fn reserve_booking_cli(tenant_number: Int, room_number: Int, start_millis: Int,
     starts_at = json_decode<Timestamp>(json_encode(start_millis))
     ends_at = json_decode<Timestamp>(json_encode(end_millis))
     result = reserve_booking(tenant_id, room_id, starts_at, ends_at, request_key, customer_email)
+    assert_ok(result)
+    print(json_encode(result))
+}
+
+fn cancel_booking_cli(tenant_number: Int, booking_number: Int)
+    uses Database(read: [booking_events]), Database(write: [booking_events])
+{
+    tenant_id = json_decode<TenantId>(json_encode(tenant_number))
+    booking_id = json_decode<Id>(json_encode(booking_number))
+    result = cancel_booking(tenant_id, booking_id)
     assert_ok(result)
     print(json_encode(result))
 }

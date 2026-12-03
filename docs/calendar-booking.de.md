@@ -24,6 +24,11 @@ noch nicht Bestandteil eines stabilen Releases.
   nicht erneut.
 - `reserve_then_rollback` zeigt, dass ein Geschäftsfehler in einer äußeren
   Transaktion auch Buchung und Idempotenzeintrag zurückrollt.
+- `cancel_booking` sperrt eine mandanteneigene Buchung, wechselt `Confirmed`
+  innerhalb einer Transaktion zu `Cancelled` und liefert bei einer
+  wiederholten Stornierung `false`. Ein fremder Mandant oder eine fehlende
+  authentifizierte Sitzung wird abgewiesen. Die Betreiberaufgabe `cancel`
+  akzeptiert `[tenant_id, booking_id]` in einer Wegwerf-Demodatenbank.
 - Mandantenabfragen und die Bindung an den Mandanten einer API-Sitzung werden
   zur Laufzeit geprüft. Der Live-Abnahmetest prüft parallele Anfragen auf den
   letzten Platz, Mandantenisolation, Wiederholungen, Stornierung und Rollback
@@ -85,6 +90,8 @@ ausdrücklich gestarteter Outbox-Worker erforderlich.
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request","customer@example.test"]'
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl reserve --args '[7,11,1704067200000,1704070800000,"demo-request","customer@example.test"]'
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl occupied --args '[7,11,1704067200000,1704070800000]'
+# Verwende die von reserve ausgegebene Buchungs-ID:
+./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl cancel --args '[7,BOOKING_ID]'
 ```
 
 Beide `reserve`-Aufrufe geben dieselbe Buchungs-ID aus. Ein geänderter
@@ -106,7 +113,8 @@ Aussage, dass Datenbankeffekte auf MIR oder Bytecode laufen.
 
 Dieses Paket ist weiterhin teilweise umgesetzt. Eine erfolgreiche Buchung reiht
 eine Bestätigungsmail in derselben Transaktion ein; ein Idempotenz-Retry erzeugt
-keine zweite Mail, und Rollback entfernt sie. Storno-/Erinnerungsmails und ihre
+keine zweite Mail, und Rollback entfernt sie. Eine Stornierung ändert den
+Buchungsstatus, versendet aber keine Mail; Storno-/Erinnerungsmails und ihre
 Vorlagen sind nicht umgesetzt. Außerdem fehlen persistente Wochenwiederholungen
 und Datums-Ausnahmen, gewichtete Termine, Umbuchungsabläufe, native
 Kalenderansichten, öffentliche Buchungs-/Verwaltungs-Tokens und die

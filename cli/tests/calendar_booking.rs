@@ -247,6 +247,22 @@ impl CalendarFixture {
         )
         .unwrap()
     }
+    fn cancel(
+        &self,
+        tenant: i64,
+        booking: i64,
+        session: Option<i64>,
+    ) -> Result<Value, RuntimeError> {
+        execute_api_function_with_capabilities_and_policies(
+            &self.program,
+            "cancel_booking",
+            vec![Value::Int(tenant), Value::Int(booking)],
+            Some(&self.url),
+            None,
+            None,
+            session,
+        )
+    }
     fn race(&self, room: i64, same_key: bool) -> Vec<Value> {
         let gate = Arc::new(Barrier::new(6));
         thread::scope(|scope| {
@@ -422,9 +438,17 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
             .unwrap()
     )
     .is_some());
-    fixture.apply(
-        "UPDATE booking_events SET status = 'Cancelled' WHERE tenant_id = 7 AND room_id = 11",
+    let first_booking_id = booking_id(&first).unwrap();
+    assert_eq!(
+        fixture.cancel(7, first_booking_id, Some(7)).unwrap(),
+        Value::Result(Ok(Box::new(Value::Bool(true))))
     );
+    assert_eq!(
+        fixture.cancel(7, first_booking_id, Some(7)).unwrap(),
+        Value::Result(Ok(Box::new(Value::Bool(false))))
+    );
+    assert!(fixture.cancel(9, first_booking_id, Some(7)).is_err());
+    assert!(fixture.cancel(7, first_booking_id, None).is_err());
     assert!(booking_id(&fixture.reserve(11, "after-cancel")).is_some());
     assert_eq!(fixture.count(11), 2);
     let booked = fixture

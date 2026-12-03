@@ -236,8 +236,12 @@ Wochenpläne/Ausnahmen, vollständige atomare Buchung mit Idempotenz, Ansichten,
 typisierte Beispiel verbindet nun persistierte, aktivierte UTC-Zeitfenster,
 positive Raumkapazität, diese Sperre, Mandantenprüfung und gehashte Idempotenz
 in einer Transaktion. Live-Fälle zu Nebenläufigkeit, gleichem Retry-Schlüssel,
-Stornierung und Rollback bestehen auf MariaDB/PostgreSQL. Damit ist der
-Kalender noch nicht vollständig: persistente Wiederholungen/Ausnahmen,
+Stornierung und Rollback bestehen auf MariaDB/PostgreSQL. `cancel_booking`
+sperrt einen Termin im Mandantenkontext, ändert nur `Confirmed` zu `Cancelled`
+und liefert bei Retry `false`; Fremdmandant und fehlende Sitzung werden
+abgewiesen. Die Funktion versendet keine Stornomail, da das Beispiel keine
+verifizierte Empfängeradresse speichert. Der Kalender ist noch nicht
+vollständig: persistente Wiederholungen/Ausnahmen,
 gewichtete Kapazität, Bestätigung/Umbuchung, Ansichten, öffentliche Tokens,
 Benachrichtigungen, Provideradapter und Browserabnahme bleiben offen.
 `calendar_icalendar_result`
