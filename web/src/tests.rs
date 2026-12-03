@@ -4955,7 +4955,7 @@ fn multipart_upload_commits_reference_and_removes_file_after_sql_rollback() {
         ("id".into(), id.clone()),
         ("field".into(), "document".into()),
     ]);
-    let download = dispatch_crud_file_download(
+    let mut download = dispatch_crud_file_download(
         &crud,
         &Request {
             method: "GET".into(),
@@ -4976,10 +4976,19 @@ fn multipart_upload_commits_reference_and_removes_file_after_sql_rollback() {
     );
     assert_eq!(download.status, 200);
     assert_eq!(download.content_type, "application/pdf");
+    let response_stream = download
+        .stream_body
+        .take()
+        .expect("authorized attachment uses a verified response stream");
     assert_eq!(
-        download.body_bytes.as_deref(),
-        Some(replacement_bytes.as_slice())
+        response_stream.content_length,
+        replacement_bytes.len() as u64
     );
+    let mut verified_stream = response_stream.source.lock().unwrap();
+    let mut downloaded_bytes = Vec::new();
+    std::io::Read::read_to_end(&mut **verified_stream, &mut downloaded_bytes)
+        .expect("read verified response stream");
+    assert_eq!(downloaded_bytes, replacement_bytes);
     assert_eq!(
         download
             .headers
@@ -8532,4 +8541,70 @@ fn typed_crud_guard_inherits_explicit_action_capabilities() {
             declared
         );
     }
+}
+
+#[derive(Debug)]
+struct MemoryVerifiedStream {
+    metadata: file_storage::StoredFile,
+    bytes: std::io::Cursor<Vec<u8>>,
+}
+
+impl std::io::Read for MemoryVerifiedStream {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        std::io::Read::read(&mut self.bytes, buffer)
+    }
+}
+
+impl file_storage::VerifiedFileStream for MemoryVerifiedStream {
+    fn metadata(&self) -> &file_storage::StoredFile {
+        &self.metadata
+    }
+}
+
+#[test]
+fn verified_file_response_streams_bounded_chunks_with_declared_length() {
+    let payload = vec![0x5a; 200_000];
+    let metadata = file_storage::StoredFile {
+        file_ref: "00000000-0000-4000-8000-000000000001".into(),
+        tenant_id: 7,
+        media_type: "application/pdf",
+        size_bytes: payload.len() as u64,
+        sha256: "a".repeat(64),
+    };
+    let stream = MemoryVerifiedStream {
+        metadata,
+        bytes: std::io::Cursor::new(payload.clone()),
+    };
+    let mut response = Response::streamed_binary(
+        200,
+        "application/pdf",
+        Box::new(stream),
+        payload.len() as u64,
+    )
+    .with_header("Cache-Control", "private, no-store");
+    assert!(response.body_bytes.is_none());
+    assert!(response.to_http().starts_with("HTTP/1.1 500 "));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let writer = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        response
+            .write_to(&mut socket, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+    });
+    let mut client = std::net::TcpStream::connect(address).unwrap();
+    let mut wire = Vec::new();
+    std::io::Read::read_to_end(&mut client, &mut wire).unwrap();
+    writer.join().unwrap();
+
+    let header_end = wire
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("HTTP response headers are terminated");
+    let expected_length = format!("Content-Length: {}", payload.len());
+    assert!(wire[..header_end]
+        .windows(expected_length.len())
+        .any(|window| window == expected_length.as_bytes()));
+    assert_eq!(&wire[header_end + 4..], payload.as_slice());
 }

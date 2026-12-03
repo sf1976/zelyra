@@ -323,9 +323,33 @@ pub struct Response {
     pub content_type: String,
     pub body: String,
     body_bytes: Option<Vec<u8>>,
+    stream_body: Option<ResponseStreamBody>,
     pub location: Option<String>,
     pub headers: Vec<(String, String)>,
 }
+
+#[derive(Clone)]
+struct ResponseStreamBody {
+    source: Arc<Mutex<Box<dyn file_storage::VerifiedFileStream>>>,
+    content_length: u64,
+}
+
+impl fmt::Debug for ResponseStreamBody {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResponseStreamBody")
+            .field("content_length", &self.content_length)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for ResponseStreamBody {
+    fn eq(&self, other: &Self) -> bool {
+        self.content_length == other.content_length && Arc::ptr_eq(&self.source, &other.source)
+    }
+}
+
+impl Eq for ResponseStreamBody {}
 
 /// Validates a project-declared dynamic page media type before it is used as
 /// an HTTP response header. Wildcard media types are not response types.
@@ -350,6 +374,7 @@ impl Response {
             content_type: "text/html; charset=utf-8".into(),
             body: body.into(),
             body_bytes: None,
+            stream_body: None,
             location: None,
             headers: Vec::new(),
         }
@@ -362,6 +387,7 @@ impl Response {
             content_type: "application/json; charset=utf-8".into(),
             body: body.into(),
             body_bytes: None,
+            stream_body: None,
             location: None,
             headers: Vec::new(),
         }
@@ -374,6 +400,7 @@ impl Response {
             content_type: "text/css; charset=utf-8".into(),
             body: body.into(),
             body_bytes: None,
+            stream_body: None,
             location: None,
             headers: Vec::new(),
         }
@@ -386,6 +413,7 @@ impl Response {
             content_type: "text/javascript; charset=utf-8".into(),
             body: body.into(),
             body_bytes: None,
+            stream_body: None,
             location: None,
             headers: Vec::new(),
         }
@@ -398,12 +426,16 @@ impl Response {
             content_type: "text/plain; charset=utf-8".into(),
             body: String::new(),
             body_bytes: None,
+            stream_body: None,
             location: None,
             headers: Vec::new(),
         }
     }
 
     pub fn to_http(&self) -> String {
+        if self.stream_body.is_some() {
+            return "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into();
+        }
         let referrer_policy = self
             .headers
             .iter()
@@ -428,7 +460,7 @@ impl Response {
         )
     }
 
-    fn to_http_bytes(&self) -> Vec<u8> {
+    fn write_to(&mut self, stream: &mut TcpStream, deadline: Instant) -> io::Result<()> {
         let body = self.body_bytes.as_deref().unwrap_or(self.body.as_bytes());
         let referrer_policy = self
             .headers
@@ -439,7 +471,15 @@ impl Response {
             .headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-            .map_or_else(|| body.len().to_string(), |(_, value)| value.clone());
+            .map_or_else(
+                || {
+                    self.stream_body.as_ref().map_or_else(
+                        || body.len().to_string(),
+                        |stream| stream.content_length.to_string(),
+                    )
+                },
+                |(_, value)| value.clone(),
+            );
         let head = format!(
             "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: {}\r\n{}{}Content-Length: {}\r\nConnection: close\r\n\r\n",
             self.status,
@@ -459,8 +499,48 @@ impl Response {
                 .collect::<String>(),
             content_length,
         );
-        let mut response = Vec::with_capacity(head.len() + body.len());
-        response.extend_from_slice(head.as_bytes());
+        if !write_response_bytes(stream, head.as_bytes(), deadline)? {
+            return Ok(());
+        }
+        if let Some(stream_body) = self.stream_body.take() {
+            let content_length = stream_body.content_length;
+            let mut source = stream_body.source.lock().map_err(|_| {
+                io::Error::other("verified storage response stream lock was poisoned")
+            })?;
+            if source.metadata().size_bytes != content_length {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "verified storage response length does not match its metadata",
+                ));
+            }
+            let mut remaining = content_length;
+            let mut buffer = [0_u8; 64 * 1024];
+            while remaining > 0 {
+                let read_limit = buffer.len().min(remaining as usize);
+                let count = source.read(&mut buffer[..read_limit])?;
+                if count == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "verified storage stream ended before its declared length",
+                    ));
+                }
+                if !write_response_bytes(stream, &buffer[..count], deadline)? {
+                    return Ok(());
+                }
+                remaining -= count as u64;
+            }
+        } else {
+            if !write_response_bytes(stream, body, deadline)? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn to_http_bytes(&self) -> Vec<u8> {
+        let body = self.body_bytes.as_deref().unwrap_or(self.body.as_bytes());
+        let mut response = self.to_http().into_bytes();
         response.extend_from_slice(body);
         response
     }
@@ -472,6 +552,28 @@ impl Response {
             content_type: content_type.into(),
             body: String::new(),
             body_bytes: Some(body),
+            stream_body: None,
+            location: None,
+            headers: Vec::new(),
+        }
+    }
+
+    fn streamed_binary(
+        status: u16,
+        content_type: &str,
+        body: Box<dyn file_storage::VerifiedFileStream>,
+        content_length: u64,
+    ) -> Self {
+        Self {
+            status,
+            reason: reason_phrase(status).into(),
+            content_type: content_type.into(),
+            body: String::new(),
+            body_bytes: None,
+            stream_body: Some(ResponseStreamBody {
+                source: Arc::new(Mutex::new(body)),
+                content_length,
+            }),
             location: None,
             headers: Vec::new(),
         }
@@ -490,6 +592,7 @@ impl Response {
             content_type: "text/plain; charset=utf-8".into(),
             body: String::new(),
             body_bytes: None,
+            stream_body: None,
             location: Some(location),
             headers: Vec::new(),
         }
@@ -11401,8 +11504,7 @@ fn dispatch_crud_file_download(
             return Response::empty(404).with_header("Cache-Control", "private, no-store");
         }
     };
-    let mut verified_file = match storage.open_verified_upload(tenant_id, &file_ref, max_size_bytes)
-    {
+    let verified_file = match storage.open_verified_upload(tenant_id, &file_ref, max_size_bytes) {
         Ok(file) => file,
         Err(error) => {
             eprintln!("zelyra web: authorized CRUD file verification failed: {error}");
@@ -11410,23 +11512,13 @@ fn dispatch_crud_file_download(
         }
     };
     let metadata = verified_file.metadata().clone();
-    let mut bytes = Vec::new();
-    if verified_file
-        .by_ref()
-        .take(max_size_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .is_err()
-        || bytes.len() as u64 > max_size_bytes
-    {
-        return Response::empty(404).with_header("Cache-Control", "private, no-store");
-    }
     let filename = match metadata.media_type {
         "application/pdf" => "download.pdf",
         "image/png" => "download.png",
         "image/jpeg" => "download.jpg",
         _ => return Response::empty(404).with_header("Cache-Control", "private, no-store"),
     };
-    Response::binary(200, metadata.media_type, bytes)
+    Response::streamed_binary(200, metadata.media_type, verified_file, metadata.size_bytes)
         .with_header(
             "Content-Disposition",
             format!("attachment; filename=\"{filename}\""),
@@ -17456,24 +17548,29 @@ fn handle_connection_until(
             .headers
             .push(("X-Request-ID".into(), new_request_id()));
     }
-    let response = response.to_http_bytes();
+    response.write_to(stream, deadline)
+}
+
+fn write_response_bytes(
+    stream: &mut TcpStream,
+    bytes: &[u8],
+    deadline: Instant,
+) -> io::Result<bool> {
     let mut written_total = 0;
-    while written_total < response.len() {
+    while written_total < bytes.len() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Ok(());
+            return Ok(false);
         }
         stream.set_write_timeout(Some(remaining))?;
-        match stream.write(&response[written_total..]) {
+        match stream.write(&bytes[written_total..]) {
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
                     "failed to write HTTP response",
                 ))
             }
-            Ok(written) => {
-                written_total += written;
-            }
+            Ok(written) => written_total += written,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error)
                 if matches!(
@@ -17481,12 +17578,12 @@ fn handle_connection_until(
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) =>
             {
-                return Ok(())
+                return Ok(false)
             }
             Err(error) => return Err(error),
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn form_urlencode(value: &str) -> String {
