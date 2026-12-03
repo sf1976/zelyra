@@ -540,7 +540,16 @@ impl Response {
     #[cfg(test)]
     fn to_http_bytes(&self) -> Vec<u8> {
         let body = self.body_bytes.as_deref().unwrap_or(self.body.as_bytes());
-        let mut response = self.to_http().into_bytes();
+        let content_length = self
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .map_or_else(|| body.len().to_string(), |(_, value)| value.clone());
+        let head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.status, self.reason, self.content_type, content_length
+        );
+        let mut response = head.into_bytes();
         response.extend_from_slice(body);
         response
     }
