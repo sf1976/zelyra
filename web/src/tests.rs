@@ -7237,6 +7237,34 @@ fn protects_api_routes_with_json_authentication_errors() {
 }
 
 #[test]
+fn email_enqueue_api_checks_permission_before_running_the_handler() {
+    let called = Arc::new(AtomicUsize::new(0));
+    let handler_called = called.clone();
+    let api = ApiRoute::new("POST", "/billing/email", move |_request, _parameters| {
+        handler_called.fetch_add(1, Ordering::Relaxed);
+        Response::json(202, "{\"queued\":true}")
+    })
+    .with_auth(true, vec!["billing.email.send".into()]);
+    let request =
+        parse_request("POST /billing/email HTTP/1.1\r\nAuthorization: Bearer test-token\r\n\r\n")
+            .unwrap();
+
+    let unauthorized = WebApp::new(Vec::new(), Vec::new())
+        .with_auth(Some("test-token".into()), vec!["billing.view".into()])
+        .with_apis(vec![api.clone()]);
+    let response = unauthorized.dispatch(&request);
+    assert_eq!(response.status, 403);
+    assert_eq!(called.load(Ordering::Relaxed), 0);
+
+    let authorized = WebApp::new(Vec::new(), Vec::new())
+        .with_auth(Some("test-token".into()), vec!["billing.email.send".into()])
+        .with_apis(vec![api]);
+    let response = authorized.dispatch(&request);
+    assert_eq!(response.status, 202);
+    assert_eq!(called.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn mutating_api_rejects_cross_origin_browser_requests_unless_cors_allows_them() {
     let route = ApiRoute::new("POST", "/mutate", |_request, _| {
         Response::json(200, "{\"ok\":true}")

@@ -172,9 +172,12 @@ eine pauschale DSGVO-Konformität wird nicht zugesagt.
 **1.9.7 E-Mail:** Feste HTTPS-Versandadapter für Mailjet v3.1 und Mailchimp
 Transactional v1.4 verwenden nun dieselbe Mandantenkonten-Konfiguration und
 den Public-only-Hosttransport. Anbieterantworten sind begrenzt, Fehlerdetails
-redigiert. Mocktests kontaktieren keine Anbieter. Rollenabnahme je Mandant,
-Anbieterabnahme, Zustell-Webhooks und eine autorisierte Versandübersicht bleiben
-offen; siehe [E-Mail-Umfang](release-plans/1.9.7-email.de.md).
+redigiert. Mocktests prüfen unterschiedliche Anbieter für zwei verifizierte
+Mandanten, ohne Anbieter zu kontaktieren. Eine Web-API-Regression bestätigt,
+dass eine fehlende Mailberechtigung vor dem Handler abgewiesen wird.
+Mandantenrollen-/Widerrufsabnahme, Anbieterabnahme, Zustell-Webhooks und eine
+autorisierte Versandübersicht bleiben offen; siehe
+[E-Mail-Umfang](release-plans/1.9.7-email.de.md).
 
 **1.9.7 globale CLI-Rollen:** Globale NULL-Vergaben sind von lokalen
 Zuordnungen getrennt, auf MariaDB/PostgreSQL geprüft und pro Zieltabelle bis
