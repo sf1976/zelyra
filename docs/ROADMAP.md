@@ -161,9 +161,10 @@ are redacted. Mock tests verify distinct provider selection for two trusted
 tenants without contacting providers. A database-backed HTTP acceptance test
 now passes locally on MariaDB 11.4.13 and PostgreSQL 16.15: it checks
 tenant-specific role grants and immediate revocation, denial before enqueue,
-selection between two accounts for one tenant, cross-tenant account rejection,
-and the tenant/account IDs stored in accepted outbox events. PR CI now runs the
-same test. Live provider acceptance, delivery webhooks, and the authorized
+selection between two accounts for one tenant, a distinct account for a second
+tenant, cross-tenant account rejection, and the tenant/account IDs stored in
+accepted outbox events. PR CI now runs the same test. Live provider acceptance,
+delivery webhooks, and the authorized
 delivery overview remain open; see
 [email scope](release-plans/1.9.7-email.en.md).
 

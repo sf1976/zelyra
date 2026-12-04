@@ -176,8 +176,9 @@ redigiert. Mocktests prüfen unterschiedliche Anbieter für zwei verifizierte
 Mandanten, ohne Anbieter zu kontaktieren. Ein datenbankgestützter HTTP-
 Abnahmetest besteht lokal mit MariaDB 11.4.13 und PostgreSQL 16.15: Er prüft
 mandantenspezifische Rollen und sofortigen Widerruf, Ablehnung vor dem Einreihen,
-die Auswahl zwischen zwei Konten eines Mandanten, kontenübergreifende Ablehnung
-sowie Mandanten- und Konto-ID angenommener Outbox-Einträge. Die PR-CI führt
+die Auswahl zwischen zwei Konten eines Mandanten, ein anderes Konto für einen
+zweiten Mandanten, kontenübergreifende Ablehnung sowie Mandanten- und Konto-ID
+angenommener Outbox-Einträge. Die PR-CI führt
 denselben Test aus. Echte Anbieterabnahme, Zustell-Webhooks und eine autorisierte
 Versandübersicht bleiben offen; siehe
 [E-Mail-Umfang](release-plans/1.9.7-email.de.md).

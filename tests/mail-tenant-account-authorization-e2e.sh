@@ -198,11 +198,30 @@ api POST "/api/billing/email-secondary" {
     }
 }
 
+fn queue_other_tenant_email(tenant_id: Id) -> Result<Bool, String> uses Email(accounts: ["other"]), Database(write) {
+    transaction {
+        mail_queue_account("other", "customer@example.test", "OTHER_SUBJECT", "Second tenant account selection acceptance")
+    }
+    return Ok(true)
+}
+
+api POST "/api/billing/email-other" {
+    handler queue_other_tenant_email
+    validates mail_requests
+    requires auth
+    permits "billing.email.send"
+    output Result<Bool, String>
+    errors {
+        422 ValidationError: String
+    }
+}
+
 fn main() {}
 ZYL
 sed -i "1i database main { engine: ${db_engine} database: \"${db_name}\" }" "${temp_dir}/project/main.zyl"
 sed -i "s/ACCOUNT_SUBJECT/${subject}/" "${temp_dir}/project/main.zyl"
 sed -i "s/SECONDARY_SUBJECT/${subject}-secondary/" "${temp_dir}/project/main.zyl"
+sed -i "s/OTHER_SUBJECT/${subject}-other/" "${temp_dir}/project/main.zyl"
 cat >"${temp_dir}/project/zelyra.toml" <<'TOML'
 [project]
 name = "mail-tenant-account-authorization-e2e"
@@ -321,6 +340,11 @@ status="$(request_status "${tenant_a}" "/api/billing/email-secondary")"
 secondary_queued="$(sql "SELECT payload FROM _zelyra_outbox WHERE payload LIKE '%${subject}-secondary%'" | tr -d '\n\r')"
 [[ "${secondary_queued}" == *"\"tenant_id\":${tenant_a}"* ]]
 [[ "${secondary_queued}" == *"\"account_id\":\"secondary\""* ]]
+status="$(request_status "${tenant_b}" "/api/billing/email-other")"
+[[ "${status}" == "200" ]]
+other_queued="$(sql "SELECT payload FROM _zelyra_outbox WHERE payload LIKE '%${subject}-other%'" | tr -d '\n\r')"
+[[ "${other_queued}" == *"\"tenant_id\":${tenant_b}"* ]]
+[[ "${other_queued}" == *"\"account_id\":\"other\""* ]]
 
 echo "[5/5] reject a forged cross-tenant account and immediately honor role revocation"
 status="$(request_status "${tenant_b}")"
@@ -331,8 +355,8 @@ if [[ "${status}" != "500" ]]; then
 fi
 grep -Fq "selected SMTP account is not configured for the verified tenant" "${temp_dir}/response.json"
 ! grep -Fq "test-placeholder-only" "${temp_dir}/response.json"
-[[ "$(sql "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%${subject}%'" | tr -d '[:space:]')" == "2" ]]
+[[ "$(sql "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%${subject}%'" | tr -d '[:space:]')" == "3" ]]
 sql "DELETE FROM role_permissions WHERE tenant_id = ${tenant_a} AND role = 'mail_account_operator' AND permission = 'billing.email.send'" >/dev/null
 status="$(request_status "${tenant_a}")"
 [[ "${status}" == "403" ]]
-[[ "$(sql "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%${subject}%'" | tr -d '[:space:]')" == "2" ]]
+[[ "$(sql "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%${subject}%'" | tr -d '[:space:]')" == "3" ]]
