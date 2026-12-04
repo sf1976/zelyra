@@ -169,6 +169,13 @@ Versionen und Restore, Auskunftsexport und dokumentierte Anbieter-/Standortfreig
 Die [Datenschutz-Abnahme](release-plans/1.9.7-storage.de.md) ist offen;
 eine pauschale DSGVO-Konformität wird nicht zugesagt.
 
+Ein erster S3-Routenanteil im Zweig bietet jetzt eine tenant- und
+sessionautorisierte, auditierte FileRef-weite Vorschau und Anwendung von
+Retention/Legal Hold. Der Fingerprint bindet die aufgelisteten Versionen und
+ihren aktuellen Sperrzustand. Live-Abnahme von Provider, Rechten, Auditfehlern
+und Browser bleibt offen, ebenso Löschung, Export, Schlüsselverwaltung,
+Wiederherstellung und Speicherkonten-Lifecycle.
+
 **1.9.7 E-Mail:** Feste HTTPS-Versandadapter für Mailjet v3.1 und Mailchimp
 Transactional v1.4 verwenden nun dieselbe Mandantenkonten-Konfiguration und
 den Public-only-Hosttransport. Anbieterantworten sind begrenzt, Fehlerdetails

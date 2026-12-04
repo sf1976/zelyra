@@ -153,6 +153,15 @@ pub struct S3ObjectRetention {
     pub retain_until: DateTime<Utc>,
 }
 
+impl S3ObjectRetention {
+    /// Validates that applying this request cannot shorten an existing lock or
+    /// weaken Compliance mode. Provider writes still verify this transition
+    /// immediately before mutation.
+    pub fn validate_extension_of(&self, current: Option<&Self>) -> Result<(), FileStorageError> {
+        validate_retention_transition(current, self)
+    }
+}
+
 /// Object Lock state read back from one exact S3 object version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct S3ObjectVersionLockStatus {

@@ -154,6 +154,12 @@ retention/deletion across versions and restore, subject exports and documented
 provider/location approval. [Privacy acceptance](release-plans/1.9.7-storage.en.md)
 remains open; no blanket GDPR compliance is claimed.
 
+A branch-level S3 route slice now provides tenant/session-authorized,
+audited FileRef-wide retention/Legal Hold preview and apply, with a fingerprint
+that covers the listed versions and their current lock state. Live provider,
+authorization, audit-failure and browser acceptance remain open, as do
+erasure, export, key management, restore and storage-account lifecycle.
+
 **1.9.7 email:** Fixed-endpoint HTTPS send adapters for Mailjet v3.1 and
 Mailchimp Transactional v1.4 now share the tenant account configuration and
 public-only host transport. Provider responses are bounded and failure details

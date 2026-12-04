@@ -1,6 +1,97 @@
 use super::*;
 
 #[test]
+fn file_retention_routes_require_tenant_scope_audit_database_and_storage() {
+    let program = parse(
+        &lex(r#"
+                auth users { table: users audit: auth_audit_log }
+                table files scoped by tenant_id: Id { id: Id primary auto tenant_id: Id required }
+                fn main() {}
+            "#)
+        .unwrap(),
+    )
+    .unwrap();
+    let auth = AuthRoute {
+        table: "users".into(),
+        login_enabled_column: None,
+        membership_table: Some("tenant_user".into()),
+        delegated_access_table: None,
+        tenant_owner_table: None,
+        tenant_owner_column: None,
+        session_table: Some("auth_sessions".into()),
+        permissions_table: None,
+        roles_table: None,
+        role_permissions_table: None,
+        audit_table: Some("auth_audit_log".into()),
+        audit_chain: false,
+        admin_path: None,
+        admin_permission: None,
+        admin_role: None,
+        login_rate_limit: zelyra_ast::ApiRateLimit {
+            requests: 5,
+            window_seconds: 900,
+        },
+        login_block_seconds: 60,
+        reset_tokens_table: None,
+        reset_rate_limits_table: None,
+        reset_rate_limit: zelyra_web::DEFAULT_RESET_RATE_LIMIT,
+        reset_block_seconds: zelyra_web::DEFAULT_RESET_BLOCK_SECONDS,
+        mfa_table: None,
+        mfa_recovery_table: None,
+        schema: zelyra_database::build_schema(&program).unwrap(),
+        csrf: CsrfProtection::new("test-csrf-token"),
+    };
+    let storage = zelyra_web::file_storage::UploadStorageConfig::LocalRoot(
+        std::path::PathBuf::from("/tmp/zelyra-retention-route-test"),
+    );
+    let routes = file_retention_admin::api_routes(
+        &program,
+        Some(&auth),
+        Some("mariadb://localhost/zelyra_test".into()),
+        None,
+        Some(&storage),
+    );
+    assert_eq!(routes.len(), 2);
+    assert_eq!(routes[0].method, "GET");
+    assert_eq!(routes[0].path, file_retention_admin::FILE_RETENTION_PATH);
+    assert_eq!(routes[0].permissions, vec!["storage.retention.view"]);
+    assert_eq!(routes[1].method, "POST");
+    assert_eq!(routes[1].permissions, vec!["storage.retention.apply"]);
+    assert!(routes.iter().all(|route| {
+        route.requires_auth
+            && route.session_user_id
+            && route.tenant_column.as_deref() == Some("tenant_id")
+    }));
+
+    let mut unaudited = auth.clone();
+    unaudited.audit_table = None;
+    assert!(file_retention_admin::api_routes(
+        &program,
+        Some(&unaudited),
+        Some("mariadb://localhost/zelyra_test".into()),
+        None,
+        Some(&storage),
+    )
+    .is_empty());
+    assert!(file_retention_admin::api_routes(
+        &program,
+        Some(&auth),
+        Some("mariadb://localhost/zelyra_test".into()),
+        Some(&HashSet::from(["Database(read)".into()])),
+        Some(&storage),
+    )
+    .is_empty());
+    assert!(file_retention_admin::api_routes(
+        &program,
+        Some(&auth),
+        Some("mariadb://localhost/zelyra_test".into()),
+        None,
+        None,
+    )
+    .is_empty());
+}
+
+#[test]
 fn mail_delivery_overview_route_requires_tenant_scope_and_audit_and_is_permission_gated() {
     let program = parse(
         &lex(
@@ -2219,6 +2310,35 @@ fn project_routes_cannot_shadow_the_builtin_module_settings_page() {
     assert!(project_uses_reserved_module_settings_route(&direct));
     assert!(project_uses_reserved_module_settings_route(&wildcard));
     assert!(!project_uses_reserved_module_settings_route(&unrelated));
+}
+
+#[test]
+fn project_routes_cannot_shadow_file_retention_administration() {
+    let direct = parse(
+        &lex(r#"api GET "/__zelyra/storage/files/{file_ref}/retention" { output String }"#)
+            .unwrap(),
+    )
+    .unwrap();
+    let wildcard = parse(
+        &lex(r#"api POST "/__zelyra/{area}/{collection}/{item}/{action}" { output String }"#)
+            .unwrap(),
+    )
+    .unwrap();
+    let unrelated =
+        parse(&lex(r#"api GET "/storage/files/{file_ref}" { output String }"#).unwrap()).unwrap();
+
+    assert!(project_uses_reserved_route(
+        &direct,
+        file_retention_admin::RESERVED_PATH
+    ));
+    assert!(project_uses_reserved_route(
+        &wildcard,
+        file_retention_admin::RESERVED_PATH
+    ));
+    assert!(!project_uses_reserved_route(
+        &unrelated,
+        file_retention_admin::RESERVED_PATH
+    ));
 }
 
 #[test]

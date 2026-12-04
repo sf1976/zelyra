@@ -68,6 +68,7 @@ mod diff_verify;
 mod docs;
 mod edit;
 mod editor;
+mod file_retention_admin;
 mod formatter;
 mod help;
 mod holes;
@@ -12741,6 +12742,16 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
         );
         return ExitCode::from(1);
     }
+    if project_uses_reserved_route(&program, file_retention_admin::RESERVED_PATH) {
+        diagnostic(
+            &path,
+            "E-STORAGE-002",
+            "route for tenant-scoped file retention administration is reserved",
+            1,
+            1,
+        );
+        return ExitCode::from(1);
+    }
     if theme_css.is_some() && project_uses_reserved_theme_route(&program) {
         diagnostic(
             &path,
@@ -13312,6 +13323,7 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
         capability_grants.as_ref(),
         runtime_policy.as_ref(),
         auth_route.as_ref(),
+        Some(&upload_storage),
     );
     match task_cli::setup_declared_schedules(std::path::Path::new(&path), false) {
         Ok(messages) => {
@@ -13992,6 +14004,7 @@ fn generated_api_routes(
     capability_grants: Option<&HashSet<String>>,
     runtime_policy: Option<&RuntimePolicy>,
     auth_route: Option<&AuthRoute>,
+    upload_storage: Option<&zelyra_web::file_storage::UploadStorageConfig>,
 ) -> Vec<ApiRoute> {
     let database_url = database_url_from_program(program);
     let (mut lowered_program, table_validation_functions) =
@@ -14069,16 +14082,23 @@ fn generated_api_routes(
         routes.push(route);
     }
     if let Some(route) =
-        mail_overview::retry_api_route(program, auth_route, database_url, capability_grants)
+        mail_overview::retry_api_route(program, auth_route, database_url.clone(), capability_grants)
     {
         routes.push(route);
     }
     if let Some(route) = mail_webhook::api_route(
         runtime_policy.and_then(|policy| policy.mail.as_ref()),
-        database_url_from_program(program),
+        database_url.clone(),
     ) {
         routes.push(route);
     }
+    routes.extend(file_retention_admin::api_routes(
+        program,
+        auth_route,
+        database_url,
+        capability_grants,
+        upload_storage,
+    ));
     routes
 }
 
