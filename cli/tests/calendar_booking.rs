@@ -584,6 +584,87 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         )
         .unwrap();
     assert!(booking_id(&rule_booking).is_some());
+    let exception = |tenant: i64, room: i64, windows: Vec<Value>, session| {
+        execute_api_function_with_capabilities_and_policies(
+            &fixture.program,
+            "set_date_exception",
+            vec![
+                Value::Int(tenant),
+                Value::Int(room),
+                Value::Date("2024-01-10".into()),
+                Value::Array(windows),
+            ],
+            Some(&fixture.url),
+            None,
+            None,
+            session,
+        )
+    };
+    let window = |start: &str, end: &str| {
+        Value::Tuple(vec![Value::Time(start.into()), Value::Time(end.into())])
+    };
+    assert!(exception(7, 27, vec![], Some(9)).is_err());
+    assert_denied(exception(7, 99, vec![], Some(7)).unwrap());
+    assert!(matches!(
+        exception(7, 27, vec![], Some(7)).unwrap(),
+        Value::Result(Ok(_))
+    ));
+    let jan10 = (
+        utc_millis("2024-01-10", "14:00:00"),
+        utc_millis("2024-01-10", "15:00:00"),
+    );
+    assert_denied(
+        fixture
+            .call("reserve_booking", 7, 27, jan10, "exception-closed", Some(7))
+            .unwrap(),
+    );
+    assert_denied(exception(7, 27, vec![window("15:00:00", "14:00:00")], Some(7)).unwrap());
+    assert_denied(
+        fixture
+            .call(
+                "reserve_booking",
+                7,
+                27,
+                jan10,
+                "invalid-exception",
+                Some(7),
+            )
+            .unwrap(),
+    );
+    assert!(matches!(
+        exception(
+            7,
+            27,
+            vec![
+                window("14:00:00", "15:00:00"),
+                window("16:00:00", "17:00:00")
+            ],
+            Some(7)
+        )
+        .unwrap(),
+        Value::Result(Ok(_))
+    ));
+    assert!(booking_id(
+        &fixture
+            .call(
+                "reserve_booking",
+                7,
+                27,
+                jan10,
+                "exception-reopened",
+                Some(7)
+            )
+            .unwrap()
+    )
+    .is_some());
+    assert!(matches!(
+        exception(7, 27, vec![], Some(7)).unwrap(),
+        Value::Result(Ok(_))
+    ));
+    let exception_count = fixture.query("SELECT COUNT(*) FROM booking_date_exceptions WHERE tenant_id = 7 AND room_id = 27 AND on_date = '2024-01-10'", vec![]);
+    assert_eq!(exception_count.rows[0][0], "1");
+    let remaining_windows = fixture.query("SELECT COUNT(*) FROM booking_date_exception_windows w JOIN booking_date_exceptions e ON w.tenant_id = e.tenant_id AND w.exception_id = e.id WHERE e.tenant_id = 7 AND e.room_id = 27 AND e.on_date = '2024-01-10'", vec![]);
+    assert_eq!(remaining_windows.rows[0][0], "0");
     let rule_id = fixture.query("SELECT id FROM booking_weekly_rules WHERE tenant_id = 7 AND room_id = 27 AND weekday = 3", vec![]).rows[0][0].parse::<i64>().unwrap();
     let disable = |room| {
         execute_api_function_with_capabilities_and_policies(

@@ -2844,3 +2844,5 @@ not implement public feed tokens or provider synchronization.
 The calendar example can add and deactivate tenant-bound weekly availability
 rules using the booking resource lock. The calling application must enforce
 administrative permissions and audit; schedule HTTP/UI remains open.
+The example also replaces date exceptions atomically under the same lock;
+empty windows close the date, and existing bookings are retained.

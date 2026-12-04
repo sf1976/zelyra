@@ -144,7 +144,10 @@ Die Funktionen prüfen Eingaben und Mandanten-/Ressourcenbindung und verwenden
 dieselbe Ressourcensperre wie Buchungen. Deaktivieren ist idempotent und lässt
 bestehende Buchungen erhalten. Der Aufrufer muss Administratorrechte und Audit
 durchsetzen; ein geschützter HTTP-Endpunkt oder Planeditor entsteht dadurch
-nicht. Die Verwaltung von Datums-Ausnahmen bleibt Betreiberaufgabe.
+nicht. `set_date_exception` ersetzt die Fenster eines lokalen Datums in einer
+Transaktion: Eine leere Liste schließt den Tag, sonst ersetzen bis zu 1.000
+nichtleere Zeitfenster die Wochenregel. Bestehende Buchungen bleiben erhalten;
+auch hier muss der Aufrufer Rechteprüfung und Audit sicherstellen.
 
 Anwendungen können `queue_booking_reminders_with_message` mit Betreff und Text
 aufrufen. Beide müssen nicht leer sein und sind auf 200 beziehungsweise 10.000

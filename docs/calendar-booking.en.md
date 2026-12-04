@@ -59,7 +59,10 @@ release yet.
   bookings using the resource lock. Disable is idempotent and existing bookings
   are retained. The caller must enforce administrator permissions and audit;
   these functions do not expose an authenticated HTTP API or schedule editor.
-  Exception administration remains an operator responsibility.
+  `set_date_exception` replaces one local date's windows in a transaction: an
+  empty list closes the date; otherwise up to 1,000 nonempty same-day windows
+  replace its recurring schedule. Existing bookings are retained. The same
+  caller-side permission and audit requirements apply to this function.
 - Tenant-scoped queries and API-session tenant binding are checked by the
   runtime. The live acceptance test exercises concurrent last-slot requests,
   tenant isolation, duplicate retries, cancellation, weighted-capacity

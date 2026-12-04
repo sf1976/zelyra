@@ -2965,3 +2965,5 @@ weder öffentliche Feed-Tokens noch Anbieter-Synchronisierung.
 Das Kalenderbeispiel kann mandantengebundene Wochenregeln unter derselben
 Ressourcensperre wie Buchungen anlegen und deaktivieren. Die aufrufende
 Anwendung muss Administratorrechte und Audit durchsetzen; HTTP/UI bleiben offen.
+Datums-Ausnahmen ersetzt das Beispiel ebenfalls atomar unter derselben Sperre;
+eine leere Fensterliste schließt den Tag, bestehende Buchungen bleiben erhalten.

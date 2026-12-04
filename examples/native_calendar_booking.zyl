@@ -131,6 +131,57 @@ fn disable_weekly_availability(tenant_id: TenantId, room_id: Id, rule_id: Id) ->
     }
 }
 
+// Replaces a local-date exception atomically. An empty list means closure;
+// otherwise each tuple is a same-day local replacement window.
+fn set_date_exception(tenant_id: TenantId, room_id: Id, on_date: Date,
+                      windows: Tuple<Time, Time>[]) -> Result<Bool, String>
+    uses Database(read: [booking_rooms, booking_date_exceptions]),
+         Database(write: [booking_date_exceptions, booking_date_exception_windows])
+{
+    if len(windows) > 1000 { return Err("A date exception supports at most 1000 windows") }
+    for window in windows {
+        if window[1] <= window[0] { return Err("Exception windows must be non-empty and within one day") }
+    }
+    closed = len(windows) == 0
+    exception_key = hash_sha256(json_encode((room_id, on_date)))
+    transaction {
+        rooms = sql_decode<Id[]>(sql<Int[]> {
+            SELECT id FROM booking_rooms WHERE tenant_id = :tenant_id AND id = :room_id FOR UPDATE
+        })
+        if len(rooms) != 1 { return Err("The resource is unavailable") }
+        existing = sql_decode<Id[]>(sql<Int[]> {
+            SELECT id FROM booking_date_exceptions WHERE tenant_id = :tenant_id AND room_id = :room_id AND on_date = :on_date FOR UPDATE
+        })
+        if len(existing) > 1 { return Err("The resource has multiple date exceptions for this date") }
+        if len(existing) == 0 {
+            sql {
+                INSERT INTO booking_date_exceptions (tenant_id, room_id, on_date, exception_key, closed)
+                VALUES (:tenant_id, :room_id, :on_date, :exception_key, :closed)
+            }
+        } else {
+            sql {
+                UPDATE booking_date_exceptions SET closed = :closed
+                WHERE tenant_id = :tenant_id AND room_id = :room_id AND on_date = :on_date
+            }
+        }
+        exception_id = sql_decode<Id>(sql<Int> {
+            SELECT id FROM booking_date_exceptions WHERE tenant_id = :tenant_id AND room_id = :room_id AND on_date = :on_date
+        })
+        sql {
+            DELETE FROM booking_date_exception_windows WHERE tenant_id = :tenant_id AND exception_id = :exception_id
+        }
+        for window in windows {
+            starts_at = window[0]
+            ends_at = window[1]
+            sql {
+                INSERT INTO booking_date_exception_windows (tenant_id, exception_id, starts_at, ends_at)
+                VALUES (:tenant_id, :exception_id, :starts_at, :ends_at)
+            }
+        }
+        return Ok(true)
+    }
+}
+
 // Persisted manual windows remain supported. Weekly rules and date exceptions
 // are expanded on demand with the resource's explicit IANA zone and DST policy.
 fn booking_availability_windows(tenant_id: TenantId, room_id: Id,
