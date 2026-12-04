@@ -1,0 +1,338 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+repo_dir="$(cd -- "${script_dir}/.." && pwd)"
+zelyra_bin="${ZELYRA_BIN:-${repo_dir}/target/debug/zelyra}"
+database_url="${DATABASE_URL:-}"
+address="127.0.0.1:38529"
+base_url="http://${address}"
+suffix="$(date +%s%N)"
+email="mail-account-${suffix}@example.test"
+tenant_a_name="mail-account-a-${suffix}"
+tenant_b_name="mail-account-b-${suffix}"
+subject="mail-account-authorization-${suffix}"
+session_token="mail-account-session-${suffix}"
+temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/zelyra-mail-account-e2e.XXXXXX")"
+server_pid=""
+
+if [[ "${database_url}" != mariadb://* && "${database_url}" != mysql://* \
+   && "${database_url}" != postgres://* && "${database_url}" != postgresql://* ]]; then
+    echo "error: DATABASE_URL must point to a disposable MariaDB or PostgreSQL test database" >&2
+    exit 1
+fi
+mapfile -t database_parts < <(python3 - "${database_url}" <<'PY'
+from urllib.parse import unquote, urlsplit
+import sys
+url = urlsplit(sys.argv[1])
+for value in (url.scheme, unquote(url.username or ""), unquote(url.password or ""),
+              url.hostname or "127.0.0.1", str(url.port or (5432 if url.scheme.startswith("postgres") else 3306)),
+              url.path.lstrip("/")):
+    print(value)
+PY
+)
+db_scheme="${database_parts[0]}"
+db_user="${database_parts[1]}"
+db_password="${database_parts[2]}"
+db_host="${database_parts[3]}"
+db_port="${database_parts[4]}"
+db_name="${database_parts[5]}"
+if [[ "${db_name}" != "zelyra_mail_account_test" ]]; then
+    echo "error: this acceptance script refuses databases other than zelyra_mail_account_test" >&2
+    exit 1
+fi
+if [[ "${db_scheme}" == postgres* ]]; then
+    db_engine=postgres
+else
+    db_engine=mariadb
+fi
+
+sql() {
+    if [[ "${db_scheme}" == postgres* ]]; then
+        PGPASSWORD="${db_password}" psql --host="${db_host}" --port="${db_port}" \
+            --username="${db_user}" --dbname="${db_name}" --tuples-only --no-align \
+            --set=ON_ERROR_STOP=1 --command="$1"
+    else
+        MYSQL_PWD="${db_password}" mariadb --protocol=tcp --host="${db_host}" \
+            --port="${db_port}" --user="${db_user}" --database="${db_name}" \
+            --batch --skip-column-names --execute="$1"
+    fi
+}
+
+cleanup() {
+    local status=$?
+    if [[ -n "${server_pid}" ]]; then
+        kill "${server_pid}" 2>/dev/null || true
+        wait "${server_pid}" 2>/dev/null || true
+    fi
+    sql "DELETE FROM _zelyra_outbox WHERE payload LIKE '%${subject}%';
+DELETE FROM auth_sessions WHERE user_id IN (SELECT id FROM users WHERE email = '${email}');
+DELETE FROM role_permissions WHERE role = 'mail_account_operator';
+DELETE FROM user_roles WHERE role = 'mail_account_operator';
+DELETE FROM tenant_user WHERE user_id IN (SELECT id FROM users WHERE email = '${email}');
+DELETE FROM tenants WHERE name IN ('${tenant_a_name}', '${tenant_b_name}');
+DELETE FROM users WHERE email = '${email}';" >/dev/null 2>&1 || true
+    rm -rf "${temp_dir}"
+    return "${status}"
+}
+trap cleanup EXIT
+
+for command in curl python3; do
+    command -v "${command}" >/dev/null || { echo "error: ${command} is required" >&2; exit 1; }
+done
+if [[ "${db_scheme}" == postgres* ]]; then
+    command -v psql >/dev/null || { echo "error: psql is required" >&2; exit 1; }
+else
+    command -v mariadb >/dev/null || { echo "error: mariadb is required" >&2; exit 1; }
+fi
+[[ -x "${zelyra_bin}" ]] || { echo "error: Zelyra binary not found at ${zelyra_bin}" >&2; exit 1; }
+
+mkdir -p "${temp_dir}/project/secrets"
+cat >"${temp_dir}/project/main.zyl" <<'ZYL'
+auth users {
+    table: users
+    sessions: auth_sessions
+    memberships: tenant_user
+    permissions: user_permissions
+    roles: user_roles
+    role_permissions: role_permissions
+    audit: auth_audit_log
+}
+
+table users {
+    id: Id primary auto
+    email: Email required unique
+    password_hash: String(255) required
+    active: Bool required default true
+}
+
+table auth_sessions {
+    id: Id primary auto
+    user: User required
+    token_hash: String(64) required unique
+    expires_at: Timestamp required
+}
+
+table tenant_user {
+    id: Id primary auto
+    user_id: Id required
+    tenant_id: Id required
+    role: String(64) required
+    active: Bool required default true
+}
+
+table tenants {
+    id: Id primary auto
+    name: String(128) required unique
+}
+
+table user_permissions {
+    id: Id primary auto
+    user_id: Id required
+    tenant_id: Id?
+    permission: String(100) required
+}
+
+table user_roles {
+    id: Id primary auto
+    user_id: Id required
+    tenant_id: Id?
+    role: String(100) required
+}
+
+table role_permissions {
+    id: Id primary auto
+    tenant_id: Id?
+    role: String(100) required
+    permission: String(100) required
+}
+
+table auth_audit_log {
+    id: Id primary auto
+    actor_user_id: Id?
+    event: String(100) required
+    target_user_id: Id?
+    details: String(1000) required
+    created_at: Timestamp default now
+}
+
+table mail_requests scoped by tenant_id: Id {
+    id: Id primary auto
+    tenant_id: Id required
+    validate { tenant_id > 0: "A verified tenant is required" }
+}
+
+fn queue_billing_email(tenant_id: Id) -> Result<Bool, String> uses Email(accounts: ["billing"]), Database(write) {
+    transaction {
+        mail_queue_account("billing", "customer@example.test", "ACCOUNT_SUBJECT", "Transactional account authorization acceptance")
+    }
+    return Ok(true)
+}
+
+api POST "/api/billing/email" {
+    handler queue_billing_email
+    validates mail_requests
+    requires auth
+    permits "billing.email.send"
+    output Result<Bool, String>
+    errors {
+        422 ValidationError: String
+    }
+}
+
+fn queue_secondary_email(tenant_id: Id) -> Result<Bool, String> uses Email(accounts: ["secondary"]), Database(write) {
+    transaction {
+        mail_queue_account("secondary", "customer@example.test", "SECONDARY_SUBJECT", "Secondary account selection acceptance")
+    }
+    return Ok(true)
+}
+
+api POST "/api/billing/email-secondary" {
+    handler queue_secondary_email
+    validates mail_requests
+    requires auth
+    permits "billing.email.send"
+    output Result<Bool, String>
+    errors {
+        422 ValidationError: String
+    }
+}
+
+fn main() {}
+ZYL
+sed -i "1i database main { engine: ${db_engine} database: \"${db_name}\" }" "${temp_dir}/project/main.zyl"
+sed -i "s/ACCOUNT_SUBJECT/${subject}/" "${temp_dir}/project/main.zyl"
+sed -i "s/SECONDARY_SUBJECT/${subject}-secondary/" "${temp_dir}/project/main.zyl"
+cat >"${temp_dir}/project/zelyra.toml" <<'TOML'
+[project]
+name = "mail-tenant-account-authorization-e2e"
+version = "0.1.0"
+zelyra = "0.1"
+
+[capabilities]
+database = true
+email = true
+TOML
+cat >"${temp_dir}/project/secrets/mail-accounts.toml" <<'TOML'
+[[accounts]]
+tenant_id = 1
+account_id = "billing"
+host = "smtp-a.example.test"
+security = "starttls"
+username = "tenant-a-user"
+password = "test-placeholder-only"
+from = "billing@example.test"
+
+[[accounts]]
+tenant_id = 1
+account_id = "secondary"
+host = "smtp-a-secondary.example.test"
+security = "starttls"
+username = "tenant-a-secondary-user"
+password = "test-placeholder-only"
+from = "billing@example.test"
+
+[[accounts]]
+tenant_id = 2
+account_id = "other"
+host = "smtp-b.example.test"
+security = "starttls"
+username = "tenant-b-user"
+password = "test-placeholder-only"
+from = "billing@example.test"
+TOML
+chmod 600 "${temp_dir}/project/secrets/mail-accounts.toml"
+
+"${zelyra_bin}" check "${temp_dir}/project/main.zyl"
+
+export DATABASE_URL="${database_url}"
+export ZELYRA_MAIL_ACCOUNTS_FILE="${temp_dir}/project/secrets/mail-accounts.toml"
+echo "[1/5] create tenant, role, session and outbox schema"
+"${zelyra_bin}" db setup "${temp_dir}/project/main.zyl"
+"${zelyra_bin}" outbox setup "${temp_dir}/project/main.zyl"
+token_hash="$(python3 - "${session_token}" <<'PY'
+import hashlib, sys
+print(hashlib.blake2s(sys.argv[1].encode()).hexdigest())
+PY
+)"
+sql "INSERT INTO users (email, password_hash) VALUES ('${email}', 'unused-test-hash');
+INSERT INTO tenants (name) VALUES ('${tenant_a_name}'), ('${tenant_b_name}');
+INSERT INTO tenant_user (user_id, tenant_id, role, active)
+SELECT u.id, t.id, 'employee', true FROM users u CROSS JOIN tenants t
+WHERE u.email = '${email}' AND t.name IN ('${tenant_a_name}', '${tenant_b_name}');
+INSERT INTO user_roles (user_id, tenant_id, role)
+SELECT u.id, t.id, 'mail_account_operator' FROM users u CROSS JOIN tenants t
+WHERE u.email = '${email}' AND t.name = '${tenant_a_name}';
+INSERT INTO role_permissions (tenant_id, role, permission)
+SELECT id, 'mail_account_operator', 'billing.email.send' FROM tenants WHERE name = '${tenant_a_name}';
+INSERT INTO auth_sessions (user_id, token_hash, expires_at)
+SELECT id, '${token_hash}', '2099-01-01 00:00:00' FROM users WHERE email = '${email}';" >/dev/null
+tenant_a="$(sql "SELECT id FROM tenants WHERE name = '${tenant_a_name}'" | tr -d '[:space:]')"
+tenant_b="$(sql "SELECT id FROM tenants WHERE name = '${tenant_b_name}'" | tr -d '[:space:]')"
+[[ -n "${tenant_a}" && -n "${tenant_b}" && "${tenant_a}" != "${tenant_b}" ]]
+python3 - "${temp_dir}/project/secrets/mail-accounts.toml" "${tenant_a}" "${tenant_b}" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+text = path.read_text(encoding="utf-8").replace("tenant_id = 1", f"tenant_id = {sys.argv[2]}", 1)
+text = text.replace("tenant_id = 2", f"tenant_id = {sys.argv[3]}", 1)
+text = text.replace("tenant_id = 1", f"tenant_id = {sys.argv[2]}", 1)
+path.write_text(text, encoding="utf-8")
+PY
+
+echo "[2/5] start the server with tenant-bound accounts"
+"${zelyra_bin}" serve "${temp_dir}/project/main.zyl" "${address}" >"${temp_dir}/server.log" 2>&1 &
+server_pid=$!
+for _ in $(seq 1 40); do
+    if [[ "$(curl --silent --output /dev/null --write-out '%{http_code}' "${base_url}/login" || true)" == "200" ]]; then break; fi
+    kill -0 "${server_pid}" 2>/dev/null || { cat "${temp_dir}/server.log" >&2; exit 1; }
+    sleep 0.25
+done
+
+request_status() {
+    local tenant_id="$1"
+    local path="${2:-/api/billing/email}"
+    curl --silent --show-error --output "${temp_dir}/response.json" \
+        --write-out '%{http_code}' --request POST \
+        --header "Origin: ${base_url}" \
+        --cookie "zelyra_session=${session_token}" \
+        "${base_url}${path}?tenant_id=${tenant_id}"
+}
+
+echo "[3/5] reject a tenant with no role permission"
+status="$(request_status "${tenant_b}")"
+[[ "${status}" == "403" ]]
+[[ "$(sql "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%${subject}%'" | tr -d '[:space:]')" == "0" ]]
+
+echo "[4/5] allow the authorized tenant and bind the selected provider account"
+sql "INSERT INTO user_roles (user_id, tenant_id, role) SELECT id, ${tenant_b}, 'mail_account_operator' FROM users WHERE email = '${email}'; INSERT INTO role_permissions (tenant_id, role, permission) VALUES (${tenant_b}, 'mail_account_operator', 'billing.email.send')" >/dev/null
+status="$(request_status "${tenant_a}")"
+if [[ "${status}" != "200" ]]; then
+    echo "error: authorized tenant request returned HTTP ${status}" >&2
+    cat "${temp_dir}/response.json" >&2
+    cat "${temp_dir}/server.log" >&2
+    exit 1
+fi
+queued="$(sql "SELECT payload FROM _zelyra_outbox WHERE payload LIKE '%${subject}%'" | tr -d '\n\r')"
+[[ "${queued}" == *"\"tenant_id\":${tenant_a}"* ]]
+[[ "${queued}" == *"\"account_id\":\"billing\""* ]]
+status="$(request_status "${tenant_a}" "/api/billing/email-secondary")"
+[[ "${status}" == "200" ]]
+secondary_queued="$(sql "SELECT payload FROM _zelyra_outbox WHERE payload LIKE '%${subject}-secondary%'" | tr -d '\n\r')"
+[[ "${secondary_queued}" == *"\"tenant_id\":${tenant_a}"* ]]
+[[ "${secondary_queued}" == *"\"account_id\":\"secondary\""* ]]
+
+echo "[5/5] reject a forged cross-tenant account and immediately honor role revocation"
+status="$(request_status "${tenant_b}")"
+if [[ "${status}" != "500" ]]; then
+    echo "error: tenant without the selected SMTP account returned HTTP ${status}" >&2
+    cat "${temp_dir}/response.json" >&2
+    exit 1
+fi
+grep -Fq "selected SMTP account is not configured for the verified tenant" "${temp_dir}/response.json"
+! grep -Fq "test-placeholder-only" "${temp_dir}/response.json"
+[[ "$(sql "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%${subject}%'" | tr -d '[:space:]')" == "2" ]]
+sql "DELETE FROM role_permissions WHERE tenant_id = ${tenant_a} AND role = 'mail_account_operator' AND permission = 'billing.email.send'" >/dev/null
+status="$(request_status "${tenant_a}")"
+[[ "${status}" == "403" ]]
+[[ "$(sql "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%${subject}%'" | tr -d '[:space:]')" == "2" ]]

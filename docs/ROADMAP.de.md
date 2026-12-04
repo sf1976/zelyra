@@ -173,10 +173,13 @@ eine pauschale DSGVO-Konformität wird nicht zugesagt.
 Transactional v1.4 verwenden nun dieselbe Mandantenkonten-Konfiguration und
 den Public-only-Hosttransport. Anbieterantworten sind begrenzt, Fehlerdetails
 redigiert. Mocktests prüfen unterschiedliche Anbieter für zwei verifizierte
-Mandanten, ohne Anbieter zu kontaktieren. Eine Web-API-Regression bestätigt,
-dass eine fehlende Mailberechtigung vor dem Handler abgewiesen wird.
-Mandantenrollen-/Widerrufsabnahme, Anbieterabnahme, Zustell-Webhooks und eine
-autorisierte Versandübersicht bleiben offen; siehe
+Mandanten, ohne Anbieter zu kontaktieren. Ein datenbankgestützter HTTP-
+Abnahmetest besteht lokal mit MariaDB 11.4.13 und PostgreSQL 16.15: Er prüft
+mandantenspezifische Rollen und sofortigen Widerruf, Ablehnung vor dem Einreihen,
+die Auswahl zwischen zwei Konten eines Mandanten, kontenübergreifende Ablehnung
+sowie Mandanten- und Konto-ID angenommener Outbox-Einträge. Die PR-CI führt
+denselben Test aus. Echte Anbieterabnahme, Zustell-Webhooks und eine autorisierte
+Versandübersicht bleiben offen; siehe
 [E-Mail-Umfang](release-plans/1.9.7-email.de.md).
 
 **1.9.7 globale CLI-Rollen:** Globale NULL-Vergaben sind von lokalen

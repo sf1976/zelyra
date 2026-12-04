@@ -713,6 +713,16 @@ jobs:
           PGPASSWORD=zelyra_ci psql --host=127.0.0.1 --username=zelyra_ci --dbname=zelyra_ci --command='DROP DATABASE zelyra_mail197_test WITH (FORCE)'
           PGPASSWORD=zelyra_ci psql --host=127.0.0.1 --username=zelyra_ci --dbname=zelyra_ci --command='CREATE DATABASE zelyra_mail197_test'
           bash ./tests/mail-outbox-e2e.sh
+      - name: Verify tenant mail account roles, isolation, and revocation on MariaDB and PostgreSQL
+        run: |
+          MYSQL_PWD=root mariadb --host=127.0.0.1 --user=root --execute='CREATE DATABASE zelyra_mail_account_test'
+          PGPASSWORD=zelyra_ci psql --host=127.0.0.1 --username=zelyra_ci --dbname=zelyra_ci --command='CREATE DATABASE zelyra_mail_account_test'
+          for zelyra_mail_account_test_url in \
+            mariadb://root:root@127.0.0.1:3306/zelyra_mail_account_test \
+            postgresql://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_mail_account_test; do
+            DATABASE_URL="$zelyra_mail_account_test_url" ZELYRA_BIN=target/debug/zelyra \
+              bash ./tests/mail-tenant-account-authorization-e2e.sh
+          done
       - name: Verify reviewed zero-downtime migration phases on PostgreSQL
         env:
           ZELYRA_TEST_DATABASE_URL: postgres://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_ci

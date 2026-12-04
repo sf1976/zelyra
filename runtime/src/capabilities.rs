@@ -254,6 +254,7 @@ pub fn capability_set_satisfies_primitive<'a>(
                     | (ParsedCapability::DatabaseWriteTables(_), "Database(write)")
                     | (ParsedCapability::NetworkAllow(_), "Network")
                     | (ParsedCapability::FileSystemScope(_), "FileSystem")
+                    | (ParsedCapability::EmailScopes { .. }, "Email")
             )
         })
 }
@@ -1405,5 +1406,24 @@ pub fn sql_required_capability(query: &str) -> &'static str {
         }
         Some("INSERT" | "UPDATE" | "DELETE") => "Database(write)",
         _ => "Database",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_email_account_capability_grants_email_primitive_without_widening_account_scope() {
+        let declared = ["Email(accounts: [billing])"];
+        assert!(capability_set_satisfies_primitive(declared, "Email"));
+        assert!(capability_set_satisfies(
+            declared,
+            "Email(accounts: [billing])"
+        ));
+        assert!(!capability_set_satisfies(
+            declared,
+            "Email(accounts: [payroll])"
+        ));
     }
 }

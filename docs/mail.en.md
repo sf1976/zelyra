@@ -112,6 +112,11 @@ subject, text, ...)` selects another account only when the function declares
 the corresponding `Email(accounts: ["billing"])` capability and the account is
 configured for the verified tenant. The capability limits which functions may
 select it; the API route must still enforce the appropriate role permission.
+Declare the API with `validates` against a table `scoped by tenant_id`; the web
+layer verifies the session's active membership and supplies that trusted tenant
+context. It rejects a tenant ID submitted as API input. Role permissions are
+resolved for that verified tenant on each request, so revocation takes effect
+without waiting for a session refresh.
 
 Process environment takes precedence over `.env`; relative config and
 certificate paths resolve from the project directory. In the generated Compose project, `./secrets` is mounted read-only at

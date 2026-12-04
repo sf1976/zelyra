@@ -158,10 +158,13 @@ remains open; no blanket GDPR compliance is claimed.
 Mailchimp Transactional v1.4 now share the tenant account configuration and
 public-only host transport. Provider responses are bounded and failure details
 are redacted. Mock tests verify distinct provider selection for two trusted
-tenants without contacting providers. A web API regression confirms that a
-missing mail permission is rejected before the handler runs. Tenant role and
-revocation acceptance, provider acceptance, delivery webhooks, and the
-authorized delivery overview remain open; see
+tenants without contacting providers. A database-backed HTTP acceptance test
+now passes locally on MariaDB 11.4.13 and PostgreSQL 16.15: it checks
+tenant-specific role grants and immediate revocation, denial before enqueue,
+selection between two accounts for one tenant, cross-tenant account rejection,
+and the tenant/account IDs stored in accepted outbox events. PR CI now runs the
+same test. Live provider acceptance, delivery webhooks, and the authorized
+delivery overview remain open; see
 [email scope](release-plans/1.9.7-email.en.md).
 
 **1.9.7 global CLI roles:** Global NULL grants are isolated from local rows,

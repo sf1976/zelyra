@@ -117,7 +117,12 @@ anderes Konto nur dann aus, wenn die Funktion die passende
 `Email(accounts: ["billing"])`-Berechtigung deklariert und das Konto für den
 verifizierten Mandanten konfiguriert ist. Diese Funktionsberechtigung begrenzt
 die Auswahl; die API-Route muss zusätzlich die passende Rollenberechtigung
-prüfen.
+prüfen. Deklariere die API mit `validates` für eine Tabelle, die mit
+`scoped by tenant_id` mandantengebunden ist. Die Webschicht prüft die aktive
+Mitgliedschaft der Sitzung und übergibt den vertrauenswürdigen Mandantenkontext;
+eine übermittelte Mandanten-ID als API-Eingabe wird abgelehnt. Rollenrechte
+werden für diesen geprüften Mandanten bei jeder Anfrage neu geladen, damit ein
+Widerruf sofort gilt.
 
 Die Prozessumgebung hat Vorrang vor `.env`; relative Konfigurations- und
 Zertifikatspfade werden relativ zum Projektverzeichnis aufgelöst. Im
