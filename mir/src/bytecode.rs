@@ -486,9 +486,9 @@ pub fn verify_bytecode(program: &BytecodeProgram) -> Result<(), Vec<MirError>> {
                         | "Database(read)"
                         | "Database(write)"
                 ) && !(capability.starts_with("Email(")
-                    && zelyra_runtime::project_grants_capability(
-                        &HashSet::from([capability.clone()]),
-                        "Email",
+                    && matches!(
+                        zelyra_runtime::parse_capability_spec(capability),
+                        Some(zelyra_runtime::ParsedCapability::EmailScopes { .. })
                     ))
             })
         {
@@ -740,12 +740,19 @@ pub fn verify_bytecode(program: &BytecodeProgram) -> Result<(), Vec<MirError>> {
                                 ..
                             } => {
                                 let argument_offset = usize::from(*account_selected);
-                                if !(3 + argument_offset..=6 + argument_offset).contains(arguments)
-                                    || *arguments != argument_spans.len()
-                                    || !zelyra_runtime::project_grants_capability(
+                                let email_capability_valid = if *account_selected {
+                                    bytecode_email_account_queue_capability(
+                                        &function.declared_capabilities,
+                                    )
+                                } else {
+                                    zelyra_runtime::project_grants_capability(
                                         &function.declared_capabilities.iter().cloned().collect(),
                                         "Email",
                                     )
+                                };
+                                if !(3 + argument_offset..=6 + argument_offset).contains(arguments)
+                                    || *arguments != argument_spans.len()
+                                    || !email_capability_valid
                                     || !function
                                         .declared_capabilities
                                         .iter()
@@ -1195,12 +1202,15 @@ pub fn verify_bytecode(program: &BytecodeProgram) -> Result<(), Vec<MirError>> {
                             instruction.span,
                         )]);
                     };
-                    if *arguments != expected_arguments
-                        || !zelyra_runtime::project_grants_capability(
+                    let authorized = if name == "mail_queue_account" {
+                        bytecode_email_account_queue_capability(&function.declared_capabilities)
+                    } else {
+                        zelyra_runtime::project_grants_capability(
                             &function.declared_capabilities.iter().cloned().collect(),
                             capability,
                         )
-                    {
+                    };
+                    if *arguments != expected_arguments || !authorized {
                         return Err(vec![bytecode_error(
                             "bytecode host-call preflight has invalid arity or capability",
                             instruction.span,
@@ -1890,6 +1900,17 @@ fn bytecode_host_call_security(name: &str) -> Option<(&'static str, &'static str
         "mail_queue_db_write" => Some(("Database(write)", "transactional mail queue write", 0)),
         _ => None,
     }
+}
+
+fn bytecode_email_account_queue_capability(capabilities: &[String]) -> bool {
+    capabilities.iter().any(|capability| {
+        capability == "Email"
+            || matches!(
+                zelyra_runtime::parse_capability_spec(capability),
+                Some(zelyra_runtime::ParsedCapability::EmailScopes { accounts, .. })
+                    if !accounts.is_empty()
+            )
+    })
 }
 
 fn require_vm_capability(
@@ -3161,13 +3182,30 @@ fn execute_bytecode_entry(
                             format!("bytecode host-call preflight `{name}` has invalid arity"),
                         ));
                     }
-                    require_vm_capability(
-                        function,
-                        grants,
-                        capability,
-                        operation,
-                        instruction.span,
-                    )?;
+                    if name == "mail_queue_account" {
+                        let declared = bytecode_email_account_queue_capability(
+                            &function.declared_capabilities,
+                        );
+                        let granted = grants.is_some_and(|grants| {
+                            bytecode_email_account_queue_capability(
+                                &grants.iter().cloned().collect::<Vec<_>>(),
+                            )
+                        });
+                        if !declared || !granted {
+                            return Err(runtime_error(
+                                instruction.span,
+                                format!("runtime capability denied: {operation} requires an email account scope in the current function and project grants"),
+                            ));
+                        }
+                    } else {
+                        require_vm_capability(
+                            function,
+                            grants,
+                            capability,
+                            operation,
+                            instruction.span,
+                        )?;
+                    }
                     pending_host_calls.push((function_index, name, arguments));
                 }
                 BytecodeOp::Sql {

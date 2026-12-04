@@ -222,6 +222,13 @@ fn parse_mailbox(address: &str) -> Result<Mailbox, MailError> {
     address.parse::<Mailbox>().map_err(|_| MailError::Message)
 }
 
+/// Parse a configured mailbox into the provider-neutral address/name fields
+/// used by JSON mail APIs. The same validation rules as SMTP are applied.
+pub fn parse_mailbox_parts(address: &str) -> Result<(String, Option<String>), MailError> {
+    let mailbox = parse_mailbox(address)?;
+    Ok((mailbox.email.to_string(), mailbox.name))
+}
+
 pub fn validate_message(message: &MailMessage<'_>) -> Result<(), MailError> {
     parse_mailbox(message.to)?;
     if message.subject.is_empty()

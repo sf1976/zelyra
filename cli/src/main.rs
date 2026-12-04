@@ -1164,7 +1164,7 @@ console = false
         ),
         (
             "secrets/mail-accounts.example.toml",
-            "# Copy to mail-accounts.toml and set ZELYRA_MAIL_ACCOUNTS_FILE.\n# Protect the real file with mode 0600; never commit it.\n# account_id defaults to \"default\" for backward compatibility.\n\n[[accounts]]\ntenant_id = 7\naccount_id = \"default\"\nhost = \"smtp.example.test\"\nsecurity = \"starttls\"\n# port defaults to 587 for starttls, 465 for implicit_tls, and 25 for local_plaintext.\nusername = \"tenant-seven-user\"\npassword = \"replace-with-operator-secret\"\nfrom = \"Business <mail@example.test>\"\n# In Compose, mount private CA files under ./secrets and use /run/zelyra-secrets/...\n# ca_certificate = \"/run/zelyra-secrets/smtp-ca.pem\"\n\n[[accounts]]\ntenant_id = 7\naccount_id = \"billing\"\nhost = \"smtp-billing.example.test\"\nsecurity = \"starttls\"\nusername = \"tenant-seven-billing\"\npassword = \"replace-with-operator-secret\"\nfrom = \"Billing <billing@example.test>\"\n\n[[accounts]]\ntenant_id = 8\nhost = \"smtp-eight.example.test\"\nsecurity = \"implicit_tls\"\nfrom = \"Business <mail@example.test>\"\n".to_owned(),
+            "# Copy to mail-accounts.toml and set ZELYRA_MAIL_ACCOUNTS_FILE.\n# Protect the real file with mode 0600; never commit it.\n# account_id defaults to \"default\" for backward compatibility.\n\n[[accounts]]\ntenant_id = 7\naccount_id = \"default\"\nprovider = \"smtp\"\nhost = \"smtp.example.test\"\nsecurity = \"starttls\"\n# port defaults to 587 for starttls, 465 for implicit_tls, and 25 for local_plaintext.\nusername = \"tenant-seven-user\"\npassword = \"replace-with-operator-secret\"\nfrom = \"Business <mail@example.test>\"\n# In Compose, mount private CA files under ./secrets and use /run/zelyra-secrets/...\n# ca_certificate = \"/run/zelyra-secrets/smtp-ca.pem\"\n\n[[accounts]]\ntenant_id = 7\naccount_id = \"billing\"\nprovider = \"smtp\"\nhost = \"smtp-billing.example.test\"\nsecurity = \"starttls\"\nusername = \"tenant-seven-billing\"\npassword = \"replace-with-operator-secret\"\nfrom = \"Billing <billing@example.test>\"\n\n# API accounts use fixed HTTPS endpoints. Add api.mailjet.com or\n# mandrillapp.com to the project's explicit Network allow-list.\n[[accounts]]\ntenant_id = 8\naccount_id = \"transactional\"\nprovider = \"mailjet\"\napi_key = \"replace-with-mailjet-public-key\"\napi_secret = \"replace-with-mailjet-private-key\"\nfrom = \"Business <mail@example.test>\"\n\n[[accounts]]\ntenant_id = 9\nprovider = \"mandrill\"\napi_key = \"replace-with-mailchimp-transactional-api-key\"\nfrom = \"Business <mail@example.test>\"\n".to_owned(),
         ),
         // Keep the conventional module source directory present so the
         // generated Dockerfile can copy it even for a fresh single-file app.
@@ -9083,11 +9083,10 @@ fn project_mail_policy(path: &str) -> Result<Option<MailPolicy>, String> {
             if account.tenant_id <= 0 {
                 return Err("mail account tenant_id must be a positive integer".into());
             }
-            let host = account.host.take().unwrap_or_default();
             let from = account.from.take().unwrap_or_default();
-            if host.trim().is_empty() || from.trim().is_empty() {
+            if from.trim().is_empty() {
                 return Err(format!(
-                    "tenant {} mail account requires non-empty host and from",
+                    "tenant {} mail account requires a non-empty from address",
                     account.tenant_id
                 ));
             }
@@ -9101,48 +9100,126 @@ fn project_mail_policy(path: &str) -> Result<Option<MailPolicy>, String> {
                     account.tenant_id
                 ));
             }
-            if account.username.is_some() != account.password.is_some() {
-                return Err(format!(
-                    "tenant {} mail account username and password must be set together",
-                    account.tenant_id
-                ));
-            }
-            let security = account
-                .security
-                .take()
-                .unwrap_or_else(|| "implicit_tls".into());
-            let default_port = match security.as_str() {
-                "implicit_tls" => 465,
-                "starttls" => 587,
-                "local_plaintext" => 25,
+            let provider = account.provider.take().unwrap_or_else(|| "smtp".into());
+            let (host, port, security, username, password, ca_certificate_pem) = match provider
+                .as_str()
+            {
+                "smtp" => {
+                    let host = account.host.take().unwrap_or_default();
+                    if host.trim().is_empty() {
+                        return Err(format!(
+                            "tenant {} SMTP account requires a non-empty host",
+                            account.tenant_id
+                        ));
+                    }
+                    if account.api_key.is_some() || account.api_secret.is_some() {
+                        return Err("SMTP accounts cannot set API credentials".into());
+                    }
+                    if account.username.is_some() != account.password.is_some() {
+                        return Err(format!(
+                            "tenant {} SMTP account username and password must be set together",
+                            account.tenant_id
+                        ));
+                    }
+                    let security = account
+                        .security
+                        .take()
+                        .unwrap_or_else(|| "implicit_tls".into());
+                    let default_port = match security.as_str() {
+                        "implicit_tls" => 465,
+                        "starttls" => 587,
+                        "local_plaintext" => 25,
+                        _ => {
+                            return Err(format!(
+                                    "tenant {} SMTP security must be implicit_tls, starttls, or local_plaintext",
+                                    account.tenant_id
+                                ));
+                        }
+                    };
+                    let port = account.port.take().unwrap_or(default_port);
+                    if port == 0 {
+                        return Err(format!(
+                            "tenant {} SMTP port must be between 1 and 65535",
+                            account.tenant_id
+                        ));
+                    }
+                    let ca_certificate_pem = account
+                        .ca_certificate
+                        .take()
+                        .map(|certificate_path| {
+                            project_smtp_ca_certificate(
+                                path,
+                                certificate_path.to_string_lossy().as_ref(),
+                            )
+                        })
+                        .transpose()?;
+                    (
+                        host,
+                        port,
+                        security,
+                        account.username.take(),
+                        account.password.take(),
+                        ca_certificate_pem,
+                    )
+                }
+                "mailjet" | "mandrill" => {
+                    if account.host.is_some()
+                        || account.port.is_some()
+                        || account.security.is_some()
+                        || account.username.is_some()
+                        || account.password.is_some()
+                        || account.ca_certificate.is_some()
+                    {
+                        return Err(format!(
+                                "tenant {} API mail accounts use fixed HTTPS endpoints; remove SMTP host, port, security, username, password, and CA fields",
+                                account.tenant_id
+                            ));
+                    }
+                    if account.api_key.as_deref().is_none_or(str::is_empty) {
+                        return Err("API mail account requires api_key".into());
+                    }
+                    let api_key = account.api_key.take().expect("validated API key");
+                    let (host, security, username, password) = if provider == "mailjet" {
+                        if account.api_secret.as_deref().is_none_or(str::is_empty) {
+                            return Err("Mailjet account requires api_secret".into());
+                        }
+                        let api_secret = account
+                            .api_secret
+                            .take()
+                            .expect("validated Mailjet API secret");
+                        (
+                            "api.mailjet.com".to_owned(),
+                            "mailjet_api".to_owned(),
+                            Some(api_key),
+                            Some(api_secret),
+                        )
+                    } else {
+                        if account.api_secret.is_some() {
+                            return Err("Mailchimp Transactional uses api_key only".into());
+                        }
+                        (
+                            "mandrillapp.com".to_owned(),
+                            "mandrill_api".to_owned(),
+                            None,
+                            Some(api_key),
+                        )
+                    };
+                    (host, 443, security, username, password, None)
+                }
                 _ => {
                     return Err(format!(
-                        "tenant {} mail account security must be implicit_tls, starttls, or local_plaintext",
+                        "tenant {} mail provider must be smtp, mailjet, or mandrill",
                         account.tenant_id
                     ));
                 }
             };
-            let port = account.port.take().unwrap_or(default_port);
-            if port == 0 {
-                return Err(format!(
-                    "tenant {} mail account port must be between 1 and 65535",
-                    account.tenant_id
-                ));
-            }
-            let ca_certificate_pem = account
-                .ca_certificate
-                .take()
-                .map(|certificate_path| {
-                    project_smtp_ca_certificate(path, certificate_path.to_string_lossy().as_ref())
-                })
-                .transpose()?;
             let tenant_id = account.tenant_id;
             let mail_account = MailAccount {
                 host,
                 port,
                 security,
-                username: account.username.take(),
-                password: account.password.take(),
+                username,
+                password,
                 ca_certificate_pem,
                 from,
             };
@@ -9237,11 +9314,14 @@ struct TenantMailAccountsDocument {
 struct TenantMailAccountConfig {
     tenant_id: i64,
     account_id: Option<String>,
+    provider: Option<String>,
     host: Option<String>,
     port: Option<u16>,
     security: Option<String>,
     username: Option<String>,
     password: Option<String>,
+    api_key: Option<String>,
+    api_secret: Option<String>,
     ca_certificate: Option<PathBuf>,
     from: Option<String>,
 }
@@ -9250,6 +9330,8 @@ impl Drop for TenantMailAccountConfig {
     fn drop(&mut self) {
         self.username.zeroize();
         self.password.zeroize();
+        self.api_key.zeroize();
+        self.api_secret.zeroize();
     }
 }
 

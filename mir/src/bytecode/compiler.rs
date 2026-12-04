@@ -58,9 +58,9 @@ pub fn compile(program: &MirProgram, entry_name: &str) -> Result<BytecodeProgram
                     | "Database(read)"
                     | "Database(write)"
             ) && !(capability.starts_with("Email(")
-                && zelyra_runtime::project_grants_capability(
-                    &HashSet::from([capability.clone()]),
-                    "Email",
+                && matches!(
+                    zelyra_runtime::parse_capability_spec(capability),
+                    Some(zelyra_runtime::ParsedCapability::EmailScopes { .. })
                 ))
         }) {
             return Err(vec![bytecode_error(

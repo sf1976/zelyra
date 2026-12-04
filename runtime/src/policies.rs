@@ -99,6 +99,9 @@ impl fmt::Debug for MailPolicy {
 
 impl Drop for MailPolicy {
     fn drop(&mut self) {
+        if let Some(username) = &mut self.username {
+            zeroize::Zeroize::zeroize(username);
+        }
         if let Some(password) = &mut self.password {
             zeroize::Zeroize::zeroize(password);
         }

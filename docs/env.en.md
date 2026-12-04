@@ -235,9 +235,10 @@ automatically.
 
 ## Application email in 0.9.5
 
-The Zelyra email API uses the same SMTP variables as password recovery. Set
-`[capabilities].email = true` as well, and add the exact SMTP host to
-`[network].allowed_hosts`. The 0.9.5 mail outbox supports MariaDB, MySQL, and
+The Zelyra email API uses the SMTP variables below for SMTP and supports
+server-owned SMTP, Mailjet, or Mailchimp Transactional accounts through the
+private tenant account file. Set `[capabilities].email = true` as well, and add
+the exact SMTP or provider host to `[network].allowed_hosts`. The 0.9.5 mail outbox supports MariaDB, MySQL, and
 PostgreSQL and must be created explicitly with
 `zelyra outbox setup main.zyl`.
 `ZELYRA_MAIL_ACCOUNTS_FILE` applies only to application email; password
@@ -245,7 +246,7 @@ recovery continues to use the individual SMTP variables.
 
 | Variable | Default | Use and security classification |
 |---|---:|---|
-| `ZELYRA_MAIL_ACCOUNTS_FILE` | none | Optional path to the private TOML file with one SMTP account per tenant. Application email only; disables `ZELYRA_SMTP_*`. Regular non-symlink file, mode `0600` or stricter, at most 64 KiB. |
+| `ZELYRA_MAIL_ACCOUNTS_FILE` | none | Optional path to a private TOML file with server-owned SMTP or API accounts per tenant. Application email only; disables `ZELYRA_SMTP_*`. Regular non-symlink file, mode `0600` or stricter, at most 64 KiB. |
 | `ZELYRA_SMTP_HOST` | none | Required SMTP host when no tenant account file is set. |
 | `ZELYRA_SMTP_PORT` | `465` / `587` / `25` | Port for `implicit_tls` / `starttls` / `local_plaintext`; plaintext is limited to loopback without authentication. |
 | `ZELYRA_SMTP_SECURITY` | `implicit_tls` | `implicit_tls`, `starttls`, or `local_plaintext`; TLS failure never falls back to plaintext. |
@@ -255,8 +256,10 @@ recovery continues to use the individual SMTP variables.
 | `ZELYRA_SMTP_CA_CERT` | none | Optional PEM root certificate, relative to the project or absolute; regular non-symlink file up to 128 KiB. Public trust material; hostname checks remain enabled. |
 
 See the [email configuration](mail.en.md#tenant-bound-smtp-accounts) for the
-TOML schema, tenant binding, examples, and Compose paths. Keep the secret-bearing
-file outside version control.
+TOML schema, provider-specific credentials, tenant binding, examples, and
+Compose paths. API providers use fixed HTTPS endpoints and require the exact
+provider host in the project network allow-list. Keep the secret-bearing file
+outside version control.
 
 Set up the table and explicitly run a delivery worker:
 
@@ -266,7 +269,8 @@ zelyra outbox run main.zyl --handler zelyra.mail.send=deliver_mail --once
 ```
 
 `mail_queue` writes the message to the outbox inside a database transaction.
-The worker later sends it over SMTP. Delivery is at least once and may produce
+The worker later sends it over the configured SMTP relay or fixed provider API.
+Delivery is at least once and may produce
 duplicates. Configuration and a complete example are in
 [`mail.en.md`](mail.en.md).
 

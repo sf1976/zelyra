@@ -3276,7 +3276,19 @@ impl<'program, 'tx> Machine<'program, 'tx> {
                             "transactional mail queue call has an invalid argument count",
                         ));
                     }
-                    self.require_host_capability("Email", "email outbox", expression.span)?;
+                    if account_selected {
+                        for capabilities in [self.active_capabilities.last(), self.grants.as_ref()]
+                        {
+                            if !capabilities.is_some_and(email_account_queue_capability) {
+                                return Err(runtime_error(
+                                    expression.span,
+                                    "runtime capability denied: email account outbox requires an email account scope in the current function and project grants",
+                                ));
+                            }
+                        }
+                    } else {
+                        self.require_host_capability("Email", "email outbox", expression.span)?;
+                    }
                     self.require_host_capability(
                         "Database(write)",
                         "transactional mail queue write",
@@ -3735,6 +3747,17 @@ impl<'program, 'tx> Machine<'program, 'tx> {
 
 fn has_capability(capabilities: &HashSet<String>, required: &str) -> bool {
     zelyra_runtime::project_grants_capability(capabilities, required)
+}
+
+fn email_account_queue_capability(capabilities: &HashSet<String>) -> bool {
+    capabilities.iter().any(|capability| {
+        capability == "Email"
+            || matches!(
+                zelyra_runtime::parse_capability_spec(capability),
+                Some(zelyra_runtime::ParsedCapability::EmailScopes { accounts, .. })
+                    if !accounts.is_empty()
+            )
+    })
 }
 
 pub(crate) fn runtime_type_matches(expected: &Type, actual: &Type) -> bool {

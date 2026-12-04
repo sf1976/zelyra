@@ -154,6 +154,13 @@ retention/deletion across versions and restore, subject exports and documented
 provider/location approval. [Privacy acceptance](release-plans/1.9.7-storage.en.md)
 remains open; no blanket GDPR compliance is claimed.
 
+**1.9.7 email:** Fixed-endpoint HTTPS send adapters for Mailjet v3.1 and
+Mailchimp Transactional v1.4 now share the tenant account configuration and
+public-only host transport. Provider responses are bounded and failure details
+are redacted. Mock tests do not contact providers. Tenant role acceptance,
+provider acceptance, delivery webhooks, and the authorized delivery overview
+remain open; see [email scope](release-plans/1.9.7-email.en.md).
+
 **1.9.7 global CLI roles:** Global NULL grants are isolated from local rows,
 verified on MariaDB/PostgreSQL and serialized per target table through commit.
 Live cases cover eight parallel processes, shared targets across different

@@ -57,11 +57,13 @@ ZELYRA_MAIL_ACCOUNTS_FILE=secrets/mail-accounts.toml
 ```
 
 Each TOML account accepts `tenant_id` (positive integer), `account_id` (optional
-stable ID, defaults to `default`), `host` (required
+stable ID, defaults to `default`), `provider` (optional `smtp`, `mailjet`, or
+`mandrill`; defaults to `smtp`), `host` (required for SMTP only),
 hostname), `from` (required sender address), `port` (optional integer from 1 to
 65535), `security` (optional `implicit_tls`, `starttls`, or `local_plaintext`),
 `username` and `password` (optional strings, but set together), and
-`ca_certificate` (optional PEM file path). Account IDs are unique per tenant.
+`ca_certificate` (optional PEM file path). `provider` defaults to `smtp`.
+Account IDs are unique per tenant.
 Omitting `account_id` assigns `default` for backward compatibility. The file
 must contain 1 to 1,000 accounts and be no larger than 64 KiB. Unknown fields,
 symlinks, and group/world-readable modes are rejected. Without `port`, defaults
@@ -131,11 +133,57 @@ with the provider separately.
 
 Both profiles use the SMTP parameters shown above. Keep real credentials only
 in the local/server `.env` or a secret store. Tenant-specific accounts use
-`ZELYRA_MAIL_ACCOUNTS_FILE` instead. Provider HTTP APIs and an authorized
+`ZELYRA_MAIL_ACCOUNTS_FILE` instead. The fixed HTTP API adapters are described
+below; real-provider acceptance, signed delivery webhooks, and an authorized
 delivery overview remain open.
 
 Provider references: [Mailjet SMTP parameters](https://documentation.mailjet.com/hc/en-us/articles/360043229473-How-can-I-configure-my-SMTP-parameters),
 [Mailchimp Transactional SMTP](https://mailchimp.com/developer/transactional/docs/smtp-integration/).
+
+## Transactional HTTP API accounts (1.9.7 candidate)
+
+The tenant-account file also supports fixed-endpoint HTTPS adapters. These
+adapters use the same validated message and attachment limits as SMTP. Enable
+`email` and `database` in project capabilities and explicitly allow the exact
+provider host in `[network].allowed_hosts`; no endpoint or redirect can be
+selected by a message or account file.
+
+```toml
+[[accounts]]
+tenant_id = 8
+account_id = "transactional"
+provider = "mailjet"
+api_key = "replace-with-mailjet-public-key"
+api_secret = "replace-with-mailjet-private-key"
+from = "Company <mail@example.test>"
+
+[[accounts]]
+tenant_id = 9
+provider = "mandrill"
+api_key = "replace-with-mailchimp-transactional-api-key"
+from = "Company <mail@example.test>"
+```
+
+For Mailjet, the adapter uses Send API v3.1 with HTTPS Basic authentication
+(`api_key` as username and `api_secret` as password) at the fixed
+`https://api.mailjet.com/v3.1/send` endpoint. For Mailchimp Transactional, it
+posts the API key and message to the fixed
+`https://mandrillapp.com/api/1.4/messages/send.json` endpoint. Account files
+cannot override host, port, or TLS mode. Provider credentials remain in the
+private account file and are redacted from debug output. The worker uses the
+public-only HTTPS transport, validates certificates, disables proxies and
+redirects, applies a 10-second timeout, and caps response bodies at 32 KiB.
+Provider error bodies and credentials are not copied into application errors.
+
+These adapters currently treat the provider's successful acceptance response
+as a successful outbox attempt. A later bounce or final recipient delivery is
+not inferred from that response. Webhook signature verification, provider
+delivery-event ingestion and a role-authorized delivery overview remain open;
+no real provider account is contacted by automated tests. See the official
+[Mailjet Send API](https://dev.mailjet.com/docs/email-api/send-api-v31/send-basic-email),
+[Mailjet authentication](https://dev.mailjet.com/docs/email-api/email-api-overview/authentication),
+and [Mailchimp Transactional send API](https://mailchimp.com/developer/transactional/api/messages/send/)
+documentation.
 
 ## Queue and deliver
 

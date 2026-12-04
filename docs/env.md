@@ -252,9 +252,10 @@ vertrauenswürdig und werden nie automatisch in den Editor eingesetzt.
 
 ## Anwendungs-E-Mail ab 0.9.5
 
-Die Zelyra-Mail-API verwendet dieselben SMTP-Variablen wie die
-Passwortwiederherstellung. Zusätzlich muss `[capabilities].email = true`
-gesetzt sein. Der SMTP-Host muss exakt in `[network].allowed_hosts` stehen.
+Die Zelyra-Mail-API verwendet die SMTP-Variablen unten für SMTP und unterstützt
+serverseitige SMTP-, Mailjet- oder Mailchimp-Transactional-Konten in einer
+privaten Mandantenkonten-Datei. Zusätzlich muss `[capabilities].email = true`
+gesetzt sein. SMTP- oder Anbieterhost muss exakt in `[network].allowed_hosts` stehen.
 `ZELYRA_MAIL_ACCOUNTS_FILE` betrifft nur Anwendungs-E-Mail; die
 Passwortwiederherstellung verwendet weiterhin die einzelnen SMTP-Variablen.
 Die Mail-Outbox unterstützt in 0.9.5 MariaDB, MySQL und PostgreSQL und wird
@@ -262,7 +263,7 @@ separat mit `zelyra outbox setup main.zyl` eingerichtet.
 
 | Variable | Standard | Verwendung und Sicherheit |
 |---|---:|---|
-| `ZELYRA_MAIL_ACCOUNTS_FILE` | keiner | Optionaler Pfad zur privaten TOML-Datei mit einem SMTP-Konto je Mandant. Nur für Anwendungs-E-Mail; schaltet `ZELYRA_SMTP_*` ab. Reguläre Datei ohne Symlink, `0600` oder strenger, höchstens 64 KiB. |
+| `ZELYRA_MAIL_ACCOUNTS_FILE` | keiner | Optionaler Pfad zur privaten TOML-Datei mit serverseitigen SMTP- oder API-Konten je Mandant. Nur für Anwendungs-E-Mail; schaltet `ZELYRA_SMTP_*` ab. Reguläre Datei ohne Symlink, `0600` oder strenger, höchstens 64 KiB. |
 | `ZELYRA_SMTP_HOST` | keiner | Erforderlicher SMTP-Host für die Zustellung, wenn keine Mandantenkonten-Datei gesetzt ist. |
 | `ZELYRA_SMTP_PORT` | `465` / `587` / `25` | Port für `implicit_tls` / `starttls` / `local_plaintext`; Klartext ist nur am Loopback ohne Authentifizierung erlaubt. |
 | `ZELYRA_SMTP_SECURITY` | `implicit_tls` | `implicit_tls`, `starttls` oder `local_plaintext`; TLS-Fehler führen nie zu Klartext. |
@@ -271,9 +272,11 @@ separat mit `zelyra outbox setup main.zyl` eingerichtet.
 | `ZELYRA_SMTP_PASSWORD` | keiner | SMTP-Passwort. Secret; niemals ausgeben oder einchecken. |
 | `ZELYRA_SMTP_CA_CERT` | keiner | Optionales PEM-Wurzelzertifikat, relativ zum Projekt oder absolut; reguläre Datei ohne Symlink bis 128 KiB. Kein Secret; Hostnamen werden weiter geprüft. |
 
-Die TOML-Syntax, Tenant-Bindung, Beispiele und Compose-Pfade stehen in der
-[E-Mail-Konfiguration](mail.de.md#mandantengebundene-smtp-konten). Die Datei
-enthält Geheimnisse und muss außerhalb der Versionsverwaltung bleiben.
+TOML-Syntax, anbieterspezifische Zugangsdaten, Mandantenbindung, Beispiele und
+Compose-Pfade stehen in der [E-Mail-Konfiguration](mail.de.md#mandantengebundene-smtp-konten).
+API-Anbieter nutzen feste HTTPS-Endpunkte und erfordern den genauen Host in der
+Projekt-Netzwerkfreigabe. Die Datei enthält Secrets und bleibt außerhalb der
+Versionsverwaltung.
 
 Einrichten und ausdrückliches Zustellen:
 
@@ -283,7 +286,8 @@ zelyra outbox run main.zyl --handler zelyra.mail.send=deliver_mail --once
 ```
 
 `mail_queue` schreibt die Nachricht innerhalb einer Datenbanktransaktion in
-die Outbox. Der Worker stellt sie später über SMTP zu. Die Zustellung erfolgt
+die Outbox. Der Worker sendet sie später über das konfigurierte SMTP-Relay oder
+die feste Anbieter-API. Die Zustellung erfolgt
 mindestens einmal und kann Duplikate erzeugen. Konfiguration und vollständiges
 Beispiel stehen in [`mail.de.md`](mail.de.md).
 

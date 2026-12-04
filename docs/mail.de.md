@@ -61,7 +61,8 @@ ZELYRA_MAIL_ACCOUNTS_FILE=secrets/mail-accounts.toml
 
 Die TOML-Datei unterstützt je Eintrag `tenant_id` (positive Ganzzahl),
 `account_id` (optionale stabile Kennung, standardmäßig `default`),
-`host` (erforderlicher Hostname), `from` (erforderliche Absenderadresse),
+`provider` (optional `smtp`, `mailjet` oder `mandrill`, standardmäßig `smtp`),
+`host` (nur für SMTP erforderlich), `from` (erforderliche Absenderadresse),
 `port` (optionale Ganzzahl von 1 bis 65535), `security` (optional
 `implicit_tls`, `starttls` oder `local_plaintext`), `username` und `password`
 (optionale Zeichenketten, aber nur gemeinsam), sowie `ca_certificate` (optionaler
@@ -140,11 +141,56 @@ jeweiligen Anbieter separat eingerichtet sein.
 
 Beide Profile verwenden die oben gezeigten SMTP-Parameter; `.env` enthält echte
 Zugangsdaten nur lokal bzw. auf dem Server. Mandantenspezifische Konten nutzen
-stattdessen `ZELYRA_MAIL_ACCOUNTS_FILE`. Relay-HTTP-APIs und eine autorisierte
+stattdessen `ZELYRA_MAIL_ACCOUNTS_FILE`. Die festen HTTP-API-Adapter folgen
+unten; echte Anbieterabnahme, signierte Zustell-Webhooks und eine autorisierte
 Versandübersicht bleiben offen.
 
 Anbieterhinweise: [Mailjet SMTP-Parameter](https://documentation.mailjet.com/hc/en-us/articles/360043229473-How-can-I-configure-my-SMTP-parameters),
 [Mailchimp Transactional SMTP](https://mailchimp.com/developer/transactional/docs/smtp-integration/).
+
+## Transaktionale HTTPS-API-Konten (Kandidat 1.9.7)
+
+Die Mandantenkonten-Datei unterstützt außerdem HTTPS-Adapter mit festen
+Endpunkten. Sie verwenden dieselbe geprüfte Nachricht und dieselben
+Anhangsgrenzen wie SMTP. Erlaube `email` und `database` in den Projekt-
+Capabilities und exakt den Anbieterhost in `[network].allowed_hosts`. Weder
+Nachricht noch Kontendatei können Endpunkt oder Weiterleitung bestimmen.
+
+```toml
+[[accounts]]
+tenant_id = 8
+account_id = "transactional"
+provider = "mailjet"
+api_key = "mailjet-oeffentlicher-key-ersetzen"
+api_secret = "mailjet-geheimer-key-ersetzen"
+from = "Firma <mail@example.test>"
+
+[[accounts]]
+tenant_id = 9
+provider = "mandrill"
+api_key = "mailchimp-transactional-api-key-ersetzen"
+from = "Firma <mail@example.test>"
+```
+
+Mailjet verwendet die Send API v3.1 mit HTTPS-Basic-Authentifizierung
+(`api_key` als Benutzername und `api_secret` als Passwort) am festen Endpunkt
+`https://api.mailjet.com/v3.1/send`. Mailchimp Transactional sendet API-Key und
+Nachricht an `https://mandrillapp.com/api/1.4/messages/send.json`. Host, Port
+und TLS-Modus können in der Kontendatei nicht geändert werden. Zugangsdaten
+bleiben in der privaten Datei und werden in Debug-Ausgaben redigiert. Der
+Worker verwendet den Public-only-HTTPS-Transport, prüft Zertifikate, schaltet
+Proxys und Weiterleitungen ab, setzt ein Timeout von 10 Sekunden und begrenzt
+Antworten auf 32 KiB. Anbieterfehlertexte und Zugangsdaten werden nicht in
+Anwendungsfehler übernommen.
+
+Aktuell gilt eine erfolgreiche Annahmeantwort des Anbieters als erfolgreicher
+Outbox-Versuch. Daraus wird keine spätere Zustellung oder Bounce abgeleitet.
+Signaturprüfung und Verarbeitung von Zustell-Webhooks sowie eine rollen-
+geschützte Versandübersicht bleiben offen. Automatische Tests kontaktieren
+keine echten Anbieter-Konten. Maßgeblich sind die offiziellen Dokumente zur
+[Mailjet Send API](https://dev.mailjet.com/docs/email-api/send-api-v31/send-basic-email),
+[Mailjet-Authentifizierung](https://dev.mailjet.com/docs/email-api/email-api-overview/authentication)
+und zur [Mailchimp Transactional Send API](https://mailchimp.com/developer/transactional/api/messages/send/).
 
 ## Einreihen und zustellen
 

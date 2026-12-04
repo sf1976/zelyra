@@ -543,6 +543,17 @@ fn project_mail_policy_loads_private_tenant_accounts_without_secret_debug_output
             "tenant_id = 8\n",
             "host = \"smtp-eight.example.test\"\n",
             "from = \"Eight <mail@example.test>\"\n",
+            "\n[[accounts]]\n",
+            "tenant_id = 9\n",
+            "provider = \"mailjet\"\n",
+            "api_key = \"mailjet-public-test-key\"\n",
+            "api_secret = \"mailjet-private-test-secret\"\n",
+            "from = \"Nine <mail@example.test>\"\n",
+            "\n[[accounts]]\n",
+            "tenant_id = 10\n",
+            "provider = \"mandrill\"\n",
+            "api_key = \"mandrill-test-secret\"\n",
+            "from = \"Ten <mail@example.test>\"\n",
         ),
     )
     .unwrap();
@@ -562,7 +573,7 @@ fn project_mail_policy_loads_private_tenant_accounts_without_secret_debug_output
     let policy = project_mail_policy(entry.to_str().unwrap())
         .unwrap()
         .unwrap();
-    assert_eq!(policy.tenant_accounts.len(), 2);
+    assert_eq!(policy.tenant_accounts.len(), 4);
     let seven = policy
         .tenant_accounts
         .get(&7)
@@ -581,9 +592,36 @@ fn project_mail_policy_loads_private_tenant_accounts_without_secret_debug_output
         .unwrap();
     assert_eq!(seven_billing.host, "smtp-seven-billing.example.test");
     assert_eq!(policy.tenant_accounts.get(&7).unwrap().len(), 2);
+    let mailjet = policy
+        .tenant_accounts
+        .get(&9)
+        .unwrap()
+        .get("default")
+        .unwrap();
+    assert_eq!(mailjet.host, "api.mailjet.com");
+    assert_eq!(mailjet.port, 443);
+    assert_eq!(mailjet.security, "mailjet_api");
+    assert_eq!(mailjet.username.as_deref(), Some("mailjet-public-test-key"));
+    assert_eq!(
+        mailjet.password.as_deref(),
+        Some("mailjet-private-test-secret")
+    );
+    let mandrill = policy
+        .tenant_accounts
+        .get(&10)
+        .unwrap()
+        .get("default")
+        .unwrap();
+    assert_eq!(mandrill.host, "mandrillapp.com");
+    assert_eq!(mandrill.port, 443);
+    assert_eq!(mandrill.security, "mandrill_api");
+    assert_eq!(mandrill.username, None);
+    assert_eq!(mandrill.password.as_deref(), Some("mandrill-test-secret"));
     let debug = format!("{policy:?}");
     assert!(debug.contains("<redacted>"));
     assert!(!debug.contains("tenant-seven-secret"));
+    assert!(!debug.contains("mailjet-private-test-secret"));
+    assert!(!debug.contains("mandrill-test-secret"));
     fs::write(
         directory.join(".env"),
         concat!(
@@ -594,6 +632,27 @@ fn project_mail_policy_loads_private_tenant_accounts_without_secret_debug_output
     .unwrap();
     let mixed_configuration = project_mail_policy(entry.to_str().unwrap()).unwrap_err();
     assert!(mixed_configuration.contains("cannot be combined"));
+
+    fs::write(
+        &accounts,
+        concat!(
+            "[[accounts]]\n",
+            "tenant_id = 7\n",
+            "provider = \"mailjet\"\n",
+            "host = \"attacker.example\"\n",
+            "api_key = \"public-key\"\n",
+            "api_secret = \"private-key\"\n",
+            "from = \"Seven <mail@example.test>\"\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        directory.join(".env"),
+        "ZELYRA_MAIL_ACCOUNTS_FILE=mail-accounts.toml\n",
+    )
+    .unwrap();
+    let overridden_api_endpoint = project_mail_policy(entry.to_str().unwrap()).unwrap_err();
+    assert!(overridden_api_endpoint.contains("fixed HTTPS endpoints"));
 
     fs::remove_dir_all(directory).unwrap();
     for (key, value) in previous {

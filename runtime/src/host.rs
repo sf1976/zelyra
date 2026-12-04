@@ -492,7 +492,7 @@ impl HostServices for SystemHostServices {
         mail: &super::MailPolicy,
         network: &super::NetworkPolicy,
     ) -> Result<(), String> {
-        super::mail::deliver_outbox_message(event_id, payload_json, Some(mail), Some(network))
+        super::mail::deliver_outbox_message(event_id, payload_json, Some(mail), Some(network), self)
             .map_err(str::to_owned)
     }
 

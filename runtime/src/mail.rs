@@ -1,6 +1,7 @@
-use crate::{HostServices, MailPolicy, NetworkPolicy, RuntimeError, Value};
+use crate::{HostHttpResponse, HostServices, MailPolicy, NetworkPolicy, RuntimeError, Value};
 use zelyra_ast::Span;
 use zelyra_mail::{MailAttachment, MailMessage, SmtpClient, SmtpConfig, SmtpSecurity};
+use zeroize::Zeroize;
 
 type DecodedAttachment = (String, String, Vec<u8>);
 
@@ -199,6 +200,7 @@ pub(crate) fn deliver_outbox_message(
     payload_json: &str,
     mail: Option<&MailPolicy>,
     network: Option<&NetworkPolicy>,
+    host_services: &dyn HostServices,
 ) -> Result<(), &'static str> {
     let payload: serde_json::Value =
         zelyra_ast::json::parse(payload_json).map_err(|_| "invalid mail outbox payload")?;
@@ -219,6 +221,35 @@ pub(crate) fn deliver_outbox_message(
 
     validate_mail_network_policy(mail, network)?;
     let mail = mail.ok_or("SMTP configuration is incomplete")?;
+    match mail.security.as_deref() {
+        Some("mailjet_api") => {
+            return deliver_api_message(
+                event_id,
+                to,
+                subject,
+                text_body,
+                html_body,
+                &attachments,
+                mail,
+                host_services,
+                ApiProvider::Mailjet,
+            );
+        }
+        Some("mandrill_api") => {
+            return deliver_api_message(
+                event_id,
+                to,
+                subject,
+                text_body,
+                html_body,
+                &attachments,
+                mail,
+                host_services,
+                ApiProvider::Mandrill,
+            );
+        }
+        _ => {}
+    }
     let host = mail.host.as_deref().unwrap_or_default();
     let security_mode = SmtpSecurity::parse(mail.security.as_deref().unwrap_or("implicit_tls"))
         .map_err(|_| "SMTP configuration is invalid")?;
@@ -257,6 +288,201 @@ pub(crate) fn deliver_outbox_message(
             attachments: &attachments,
         })
         .map_err(|_| "SMTP delivery failed")
+}
+
+#[derive(Clone, Copy)]
+enum ApiProvider {
+    Mailjet,
+    Mandrill,
+}
+
+fn deliver_api_message(
+    _event_id: &str,
+    to: &str,
+    subject: &str,
+    text_body: &str,
+    html_body: Option<&str>,
+    attachments: &[MailAttachment<'_>],
+    mail: &MailPolicy,
+    host_services: &dyn HostServices,
+    provider: ApiProvider,
+) -> Result<(), &'static str> {
+    let from = mail
+        .from
+        .as_deref()
+        .ok_or("mail sender is not configured")?;
+    let (from_email, from_name) =
+        zelyra_mail::parse_mailbox_parts(from).map_err(|_| "mail sender is invalid")?;
+    let (to_email, to_name) =
+        zelyra_mail::parse_mailbox_parts(to).map_err(|_| "mail recipient is invalid")?;
+    let message = MailMessage {
+        to,
+        subject,
+        text_body,
+        html_body,
+        message_id: None,
+        attachments,
+    };
+    zelyra_mail::validate_message(&message).map_err(|_| "mail message is invalid")?;
+
+    let (url, mut headers, mut body) = match provider {
+        ApiProvider::Mailjet => {
+            let public_key = mail
+                .username
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .ok_or("mail provider credentials are incomplete")?;
+            let private_key = mail
+                .password
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .ok_or("mail provider credentials are incomplete")?;
+            let mut credentials = format!("{public_key}:{private_key}");
+            let authorization = format!(
+                "Basic {}",
+                super::base64_encode_bytes(credentials.as_bytes())
+            );
+            credentials.zeroize();
+            let headers = vec![
+                ("authorization".into(), authorization),
+                ("content-type".into(), "application/json".into()),
+            ];
+            let mut message = serde_json::Map::new();
+            let mut sender = serde_json::Map::new();
+            sender.insert("Email".into(), serde_json::json!(from_email));
+            if let Some(name) = from_name {
+                sender.insert("Name".into(), serde_json::json!(name));
+            }
+            message.insert("From".into(), serde_json::Value::Object(sender));
+            let mut recipient = serde_json::Map::new();
+            recipient.insert("Email".into(), serde_json::json!(to_email));
+            if let Some(name) = to_name {
+                recipient.insert("Name".into(), serde_json::json!(name));
+            }
+            message.insert(
+                "To".into(),
+                serde_json::Value::Array(vec![recipient.into()]),
+            );
+            message.insert("Subject".into(), serde_json::json!(subject));
+            message.insert("TextPart".into(), serde_json::json!(text_body));
+            if let Some(html) = html_body {
+                message.insert("HTMLPart".into(), serde_json::json!(html));
+            }
+            if !attachments.is_empty() {
+                message.insert(
+                    "Attachments".into(),
+                    serde_json::Value::Array(
+                        attachments
+                            .iter()
+                            .map(|attachment| {
+                                serde_json::json!({
+                                    "ContentType": attachment.content_type,
+                                    "Filename": attachment.filename,
+                                    "Base64Content": super::base64_encode_bytes(attachment.bytes),
+                                })
+                            })
+                            .collect(),
+                    ),
+                );
+            }
+            let body = serde_json::to_vec(&serde_json::json!({"Messages":[message]}))
+                .map_err(|_| "could not encode mail request")?;
+            ("https://api.mailjet.com/v3.1/send", headers, body)
+        }
+        ApiProvider::Mandrill => {
+            let key = mail
+                .password
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .ok_or("mail provider credentials are incomplete")?;
+            let mut message = serde_json::Map::new();
+            message.insert("from_email".into(), serde_json::json!(from_email));
+            if let Some(name) = from_name {
+                message.insert("from_name".into(), serde_json::json!(name));
+            }
+            let mut recipient = serde_json::Map::new();
+            recipient.insert("email".into(), serde_json::json!(to_email));
+            if let Some(name) = to_name {
+                recipient.insert("name".into(), serde_json::json!(name));
+            }
+            recipient.insert("type".into(), serde_json::json!("to"));
+            message.insert(
+                "to".into(),
+                serde_json::Value::Array(vec![recipient.into()]),
+            );
+            message.insert("subject".into(), serde_json::json!(subject));
+            message.insert("text".into(), serde_json::json!(text_body));
+            if let Some(html) = html_body {
+                message.insert("html".into(), serde_json::json!(html));
+            }
+            if !attachments.is_empty() {
+                message.insert(
+                    "attachments".into(),
+                    serde_json::Value::Array(
+                        attachments
+                            .iter()
+                            .map(|attachment| {
+                                serde_json::json!({
+                                    "type": attachment.content_type,
+                                    "name": attachment.filename,
+                                    "content": super::base64_encode_bytes(attachment.bytes),
+                                })
+                            })
+                            .collect(),
+                    ),
+                );
+            }
+            let body = serde_json::to_vec(&serde_json::json!({"key":key,"message":message}))
+                .map_err(|_| "could not encode mail request")?;
+            (
+                "https://mandrillapp.com/api/1.4/messages/send.json",
+                vec![("content-type".into(), "application/json".into())],
+                body,
+            )
+        }
+    };
+    let response =
+        host_services.http_request_public("POST", url, &headers, Some(&body), 10_000, 32 * 1024);
+    for (_, value) in &mut headers {
+        value.zeroize();
+    }
+    body.zeroize();
+    let response = response.map_err(|_| "mail provider request failed")?;
+    if api_response_accepted(provider, response) {
+        Ok(())
+    } else {
+        Err("mail provider rejected the message")
+    }
+}
+
+fn api_response_accepted(provider: ApiProvider, response: HostHttpResponse) -> bool {
+    let successful_status = match provider {
+        ApiProvider::Mailjet => (200..300).contains(&response.status),
+        ApiProvider::Mandrill => response.status == 200,
+    };
+    if !successful_status {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&response.body) else {
+        return false;
+    };
+    match provider {
+        ApiProvider::Mailjet => {
+            value
+                .get("Messages")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|messages| messages.first())
+                .and_then(|message| message.get("Status"))
+                .and_then(serde_json::Value::as_str)
+                == Some("success")
+        }
+        ApiProvider::Mandrill => value
+            .as_array()
+            .and_then(|messages| messages.first())
+            .and_then(|message| message.get("status"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|status| matches!(status, "sent" | "queued")),
+    }
 }
 
 /// Resolve the SMTP account using the tenant supplied independently from the
@@ -327,10 +553,25 @@ pub(crate) fn validate_mail_network_policy(
     let host = mail
         .host
         .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .ok_or("SMTP configuration is incomplete")?;
-    if !network.is_some_and(|policy| policy.allowed_hosts.iter().any(|allowed| allowed == host)) {
-        return Err("SMTP host is not allowed by the project network policy");
+        .filter(|value| !value.trim().is_empty());
+    let required_host = match mail.security.as_deref() {
+        Some("mailjet_api") if mail.port == Some(443) => "api.mailjet.com",
+        Some("mandrill_api") if mail.port == Some(443) => "mandrillapp.com",
+        Some("mailjet_api" | "mandrill_api") => {
+            return Err("mail provider API configuration is invalid");
+        }
+        _ => host.ok_or("SMTP configuration is incomplete")?,
+    };
+    if host.is_some_and(|host| host != required_host) {
+        return Err("mail provider host is invalid");
+    }
+    if !network.is_some_and(|policy| {
+        policy
+            .allowed_hosts
+            .iter()
+            .any(|allowed| allowed == required_host)
+    }) {
+        return Err("mail host is not allowed by the project network policy");
     }
     Ok(())
 }
@@ -368,6 +609,210 @@ fn parse_attachments(payload: &serde_json::Value) -> Result<Vec<DecodedAttachmen
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct ApiTestHost {
+        request: Mutex<Option<(String, Vec<(String, String)>, Vec<u8>)>>,
+        status: u16,
+        response_body: Vec<u8>,
+    }
+
+    impl HostServices for ApiTestHost {
+        fn unix_time_millis(&self) -> Result<i64, String> {
+            Ok(0)
+        }
+
+        fn environment_variable(&self, _name: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+
+        fn fill_random(&self, output: &mut [u8]) -> Result<(), String> {
+            output.fill(0);
+            Ok(())
+        }
+
+        fn http_request_public(
+            &self,
+            method: &str,
+            url: &str,
+            headers: &[(String, String)],
+            body: Option<&[u8]>,
+            timeout_ms: u64,
+            max_response_bytes: usize,
+        ) -> Result<HostHttpResponse, String> {
+            assert_eq!(method, "POST");
+            assert_eq!(timeout_ms, 10_000);
+            assert_eq!(max_response_bytes, 32 * 1024);
+            *self.request.lock().unwrap() = Some((
+                url.to_owned(),
+                headers.to_vec(),
+                body.unwrap_or_default().to_vec(),
+            ));
+            Ok(HostHttpResponse {
+                status: self.status,
+                headers: Vec::new(),
+                body: self.response_body.clone(),
+            })
+        }
+    }
+
+    fn account_mail(security: &str) -> MailPolicy {
+        let (host, username, password) = match security {
+            "mailjet_api" => (
+                "api.mailjet.com",
+                Some("mailjet-public".to_owned()),
+                Some("mailjet-private".to_owned()),
+            ),
+            "mandrill_api" => ("mandrillapp.com", None, Some("mandrill-secret".to_owned())),
+            _ => unreachable!(),
+        };
+        let mut mail = MailPolicy::default();
+        mail.host = Some(host.into());
+        mail.port = Some(443);
+        mail.security = Some(security.into());
+        mail.username = username;
+        mail.password = password;
+        mail.from = Some("Billing <billing@example.test>".into());
+        mail
+    }
+
+    fn api_test_host(response: &str) -> ApiTestHost {
+        ApiTestHost {
+            status: 200,
+            response_body: response.as_bytes().to_vec(),
+            ..ApiTestHost::default()
+        }
+    }
+
+    #[test]
+    fn mailjet_api_uses_fixed_https_request_with_bounded_message_and_auth() {
+        let host = api_test_host(r#"{"Messages":[{"Status":"success","To":[{"MessageID":123}]}]}"#);
+        let mail = account_mail("mailjet_api");
+        let pdf = b"%PDF-1.4\ninvoice\n%%EOF";
+        let attachments = [MailAttachment {
+            filename: "invoice.pdf",
+            content_type: "application/pdf",
+            bytes: pdf,
+        }];
+        deliver_api_message(
+            "event-01",
+            "Customer <customer@example.test>",
+            "Invoice 12",
+            "Invoice attached",
+            Some("<p>Invoice attached</p>"),
+            &attachments,
+            &mail,
+            &host,
+            ApiProvider::Mailjet,
+        )
+        .unwrap();
+        let (url, headers, body) = host.request.lock().unwrap().take().unwrap();
+        assert_eq!(url, "https://api.mailjet.com/v3.1/send");
+        let auth = headers
+            .iter()
+            .find(|(name, _)| name == "authorization")
+            .unwrap();
+        assert_eq!(
+            auth.1,
+            format!(
+                "Basic {}",
+                super::super::base64_encode_bytes(b"mailjet-public:mailjet-private")
+            )
+        );
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let message = &payload["Messages"][0];
+        assert_eq!(message["From"]["Email"], "billing@example.test");
+        assert_eq!(message["From"]["Name"], "Billing");
+        assert_eq!(message["To"][0]["Email"], "customer@example.test");
+        assert_eq!(message["To"][0]["Name"], "Customer");
+        assert_eq!(message["TextPart"], "Invoice attached");
+        assert_eq!(message["HTMLPart"], "<p>Invoice attached</p>");
+        assert_eq!(message["Attachments"][0]["Filename"], "invoice.pdf");
+        assert_eq!(
+            message["Attachments"][0]["Base64Content"],
+            super::super::base64_encode_bytes(pdf)
+        );
+        assert!(!String::from_utf8_lossy(&body).contains("mailjet-private"));
+    }
+
+    #[test]
+    fn mandrill_api_accepts_queued_and_rejects_provider_errors_without_echoing_them() {
+        let host = api_test_host(
+            r#"[{"email":"customer@example.test","status":"queued","_id":"provider-id"}]"#,
+        );
+        let mail = account_mail("mandrill_api");
+        deliver_api_message(
+            "event-02",
+            "customer@example.test",
+            "Status",
+            "Text",
+            None,
+            &[],
+            &mail,
+            &host,
+            ApiProvider::Mandrill,
+        )
+        .unwrap();
+        let (url, headers, body) = host.request.lock().unwrap().take().unwrap();
+        assert_eq!(url, "https://mandrillapp.com/api/1.4/messages/send.json");
+        assert!(headers
+            .iter()
+            .any(|(name, value)| { name == "content-type" && value == "application/json" }));
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["key"], "mandrill-secret");
+        assert_eq!(payload["message"]["from_email"], "billing@example.test");
+        assert_eq!(payload["message"]["from_name"], "Billing");
+        assert_eq!(payload["message"]["to"][0]["type"], "to");
+
+        let rejected = ApiTestHost {
+            status: 200,
+            response_body: br#"[{"email":"customer@example.test","status":"rejected","reject_reason":"private provider detail"}]"#.to_vec(),
+            ..ApiTestHost::default()
+        };
+        assert_eq!(
+            deliver_api_message(
+                "event-02",
+                "customer@example.test",
+                "Status",
+                "Text",
+                None,
+                &[],
+                &mail,
+                &rejected,
+                ApiProvider::Mandrill,
+            ),
+            Err("mail provider rejected the message")
+        );
+    }
+
+    #[test]
+    fn provider_network_allowlist_is_exact_and_provider_hosts_cannot_be_overridden() {
+        let mailjet = account_mail("mailjet_api");
+        let network = NetworkPolicy {
+            allowed_hosts: vec!["api.mailjet.com".into()],
+            timeout_ms: 10_000,
+            max_response_bytes: 32 * 1024,
+        };
+        assert_eq!(
+            validate_mail_network_policy(Some(&mailjet), Some(&network)),
+            Ok(())
+        );
+        let wrong_host = NetworkPolicy {
+            allowed_hosts: vec!["evil.example".into()],
+            ..network.clone()
+        };
+        assert_eq!(
+            validate_mail_network_policy(Some(&mailjet), Some(&wrong_host)),
+            Err("mail host is not allowed by the project network policy")
+        );
+        let mut overridden = mailjet;
+        overridden.host = Some("evil.example".into());
+        assert_eq!(
+            validate_mail_network_policy(Some(&overridden), Some(&wrong_host)),
+            Err("mail provider host is invalid")
+        );
+    }
 
     #[test]
     fn outbox_claim_uses_only_the_supplied_verified_tenant() {

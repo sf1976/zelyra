@@ -169,6 +169,13 @@ Versionen und Restore, Auskunftsexport und dokumentierte Anbieter-/Standortfreig
 Die [Datenschutz-Abnahme](release-plans/1.9.7-storage.de.md) ist offen;
 eine pauschale DSGVO-Konformität wird nicht zugesagt.
 
+**1.9.7 E-Mail:** Feste HTTPS-Versandadapter für Mailjet v3.1 und Mailchimp
+Transactional v1.4 verwenden nun dieselbe Mandantenkonten-Konfiguration und
+den Public-only-Hosttransport. Anbieterantworten sind begrenzt, Fehlerdetails
+redigiert. Mocktests kontaktieren keine Anbieter. Rollenabnahme je Mandant,
+Anbieterabnahme, Zustell-Webhooks und eine autorisierte Versandübersicht bleiben
+offen; siehe [E-Mail-Umfang](release-plans/1.9.7-email.de.md).
+
 **1.9.7 globale CLI-Rollen:** Globale NULL-Vergaben sind von lokalen
 Zuordnungen getrennt, auf MariaDB/PostgreSQL geprüft und pro Zieltabelle bis
 zum Commit serialisiert. Livefälle decken acht parallele Prozesse, gemeinsame
