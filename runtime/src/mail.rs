@@ -224,12 +224,13 @@ pub(crate) fn deliver_outbox_message(
     match mail.security.as_deref() {
         Some("mailjet_api") => {
             return deliver_api_message(
-                event_id,
-                to,
-                subject,
-                text_body,
-                html_body,
-                &attachments,
+                ApiMailContent {
+                    to,
+                    subject,
+                    text_body,
+                    html_body,
+                    attachments: &attachments,
+                },
                 mail,
                 host_services,
                 ApiProvider::Mailjet,
@@ -237,12 +238,13 @@ pub(crate) fn deliver_outbox_message(
         }
         Some("mandrill_api") => {
             return deliver_api_message(
-                event_id,
-                to,
-                subject,
-                text_body,
-                html_body,
-                &attachments,
+                ApiMailContent {
+                    to,
+                    subject,
+                    text_body,
+                    html_body,
+                    attachments: &attachments,
+                },
                 mail,
                 host_services,
                 ApiProvider::Mandrill,
@@ -296,13 +298,16 @@ enum ApiProvider {
     Mandrill,
 }
 
+struct ApiMailContent<'a> {
+    to: &'a str,
+    subject: &'a str,
+    text_body: &'a str,
+    html_body: Option<&'a str>,
+    attachments: &'a [MailAttachment<'a>],
+}
+
 fn deliver_api_message(
-    _event_id: &str,
-    to: &str,
-    subject: &str,
-    text_body: &str,
-    html_body: Option<&str>,
-    attachments: &[MailAttachment<'_>],
+    content: ApiMailContent<'_>,
     mail: &MailPolicy,
     host_services: &dyn HostServices,
     provider: ApiProvider,
@@ -314,14 +319,14 @@ fn deliver_api_message(
     let (from_email, from_name) =
         zelyra_mail::parse_mailbox_parts(from).map_err(|_| "mail sender is invalid")?;
     let (to_email, to_name) =
-        zelyra_mail::parse_mailbox_parts(to).map_err(|_| "mail recipient is invalid")?;
+        zelyra_mail::parse_mailbox_parts(content.to).map_err(|_| "mail recipient is invalid")?;
     let message = MailMessage {
-        to,
-        subject,
-        text_body,
-        html_body,
+        to: content.to,
+        subject: content.subject,
+        text_body: content.text_body,
+        html_body: content.html_body,
         message_id: None,
-        attachments,
+        attachments: content.attachments,
     };
     zelyra_mail::validate_message(&message).map_err(|_| "mail message is invalid")?;
 
@@ -362,16 +367,17 @@ fn deliver_api_message(
                 "To".into(),
                 serde_json::Value::Array(vec![recipient.into()]),
             );
-            message.insert("Subject".into(), serde_json::json!(subject));
-            message.insert("TextPart".into(), serde_json::json!(text_body));
-            if let Some(html) = html_body {
+            message.insert("Subject".into(), serde_json::json!(content.subject));
+            message.insert("TextPart".into(), serde_json::json!(content.text_body));
+            if let Some(html) = content.html_body {
                 message.insert("HTMLPart".into(), serde_json::json!(html));
             }
-            if !attachments.is_empty() {
+            if !content.attachments.is_empty() {
                 message.insert(
                     "Attachments".into(),
                     serde_json::Value::Array(
-                        attachments
+                        content
+                            .attachments
                             .iter()
                             .map(|attachment| {
                                 serde_json::json!({
@@ -409,16 +415,17 @@ fn deliver_api_message(
                 "to".into(),
                 serde_json::Value::Array(vec![recipient.into()]),
             );
-            message.insert("subject".into(), serde_json::json!(subject));
-            message.insert("text".into(), serde_json::json!(text_body));
-            if let Some(html) = html_body {
+            message.insert("subject".into(), serde_json::json!(content.subject));
+            message.insert("text".into(), serde_json::json!(content.text_body));
+            if let Some(html) = content.html_body {
                 message.insert("html".into(), serde_json::json!(html));
             }
-            if !attachments.is_empty() {
+            if !content.attachments.is_empty() {
                 message.insert(
                     "attachments".into(),
                     serde_json::Value::Array(
-                        attachments
+                        content
+                            .attachments
                             .iter()
                             .map(|attachment| {
                                 serde_json::json!({
@@ -610,9 +617,11 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    type CapturedRequest = (String, Vec<(String, String)>, Vec<u8>);
+
     #[derive(Default)]
     struct ApiTestHost {
-        request: Mutex<Option<(String, Vec<(String, String)>, Vec<u8>)>>,
+        request: Mutex<Option<CapturedRequest>>,
         status: u16,
         response_body: Vec<u8>,
     }
@@ -695,12 +704,13 @@ mod tests {
             bytes: pdf,
         }];
         deliver_api_message(
-            "event-01",
-            "Customer <customer@example.test>",
-            "Invoice 12",
-            "Invoice attached",
-            Some("<p>Invoice attached</p>"),
-            &attachments,
+            ApiMailContent {
+                to: "Customer <customer@example.test>",
+                subject: "Invoice 12",
+                text_body: "Invoice attached",
+                html_body: Some("<p>Invoice attached</p>"),
+                attachments: &attachments,
+            },
             &mail,
             &host,
             ApiProvider::Mailjet,
@@ -742,12 +752,13 @@ mod tests {
         );
         let mail = account_mail("mandrill_api");
         deliver_api_message(
-            "event-02",
-            "customer@example.test",
-            "Status",
-            "Text",
-            None,
-            &[],
+            ApiMailContent {
+                to: "customer@example.test",
+                subject: "Status",
+                text_body: "Text",
+                html_body: None,
+                attachments: &[],
+            },
             &mail,
             &host,
             ApiProvider::Mandrill,
@@ -771,12 +782,13 @@ mod tests {
         };
         assert_eq!(
             deliver_api_message(
-                "event-02",
-                "customer@example.test",
-                "Status",
-                "Text",
-                None,
-                &[],
+                ApiMailContent {
+                    to: "customer@example.test",
+                    subject: "Status",
+                    text_body: "Text",
+                    html_body: None,
+                    attachments: &[],
+                },
                 &mail,
                 &rejected,
                 ApiProvider::Mandrill,

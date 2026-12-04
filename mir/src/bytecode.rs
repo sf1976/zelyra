@@ -2013,8 +2013,7 @@ pub fn execute_with_host_services_and_policy_captured(
         limits,
         grants,
         runtime_policy,
-        None,
-        None,
+        BytecodeDatabaseContext::default(),
         BytecodeHostOutput {
             services: host_services,
             stream_console_output: false,
@@ -2039,8 +2038,10 @@ pub fn execute_with_database_and_host_services_and_policy_captured(
         limits,
         grants,
         runtime_policy,
-        Some(database),
-        None,
+        BytecodeDatabaseContext {
+            database: Some(database),
+            trusted_mail_tenant_id: None,
+        },
         BytecodeHostOutput {
             services: host_services,
             stream_console_output: false,
@@ -2065,8 +2066,10 @@ pub fn execute_with_tenant_database_and_host_services_and_policy_captured(
         limits,
         grants,
         runtime_policy,
-        Some(database.database),
-        Some(database.trusted_mail_tenant_id),
+        BytecodeDatabaseContext {
+            database: Some(database.database),
+            trusted_mail_tenant_id: Some(database.trusted_mail_tenant_id),
+        },
         BytecodeHostOutput {
             services: host_services,
             stream_console_output: false,
@@ -2091,8 +2094,7 @@ pub fn execute_with_host_services_and_policy_streaming_captured(
         limits,
         grants,
         runtime_policy,
-        None,
-        None,
+        BytecodeDatabaseContext::default(),
         BytecodeHostOutput {
             services: host_services,
             stream_console_output: true,
@@ -2117,8 +2119,10 @@ pub fn execute_with_database_and_host_services_and_policy_streaming_captured(
         limits,
         grants,
         runtime_policy,
-        Some(database),
-        None,
+        BytecodeDatabaseContext {
+            database: Some(database),
+            trusted_mail_tenant_id: None,
+        },
         BytecodeHostOutput {
             services: host_services,
             stream_console_output: true,
@@ -2132,8 +2136,7 @@ fn execute_with_database_context(
     limits: ExecutionLimits,
     grants: Option<&HashSet<String>>,
     runtime_policy: Option<&RuntimePolicy>,
-    database: Option<BytecodeDatabaseExecution<'_>>,
-    trusted_mail_tenant_id: Option<i64>,
+    database_context: BytecodeDatabaseContext<'_>,
     host_output: BytecodeHostOutput,
 ) -> ExecutionOutcome {
     let limits = bounded_execution_limits(limits);
@@ -2145,8 +2148,8 @@ fn execute_with_database_context(
             limits,
             grants,
             runtime_policy,
-            database,
-            trusted_mail_tenant_id,
+            database: database_context.database,
+            trusted_mail_tenant_id: database_context.trusted_mail_tenant_id,
             host_services: host_output.services,
             stream_console_output: host_output.stream_console_output,
             shared_steps: StepBudget::new(Some(limits.max_steps)),
@@ -2158,6 +2161,12 @@ fn execute_with_database_context(
 struct BytecodeHostOutput {
     services: Arc<dyn HostServices>,
     stream_console_output: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BytecodeDatabaseContext<'a> {
+    database: Option<BytecodeDatabaseExecution<'a>>,
+    trusted_mail_tenant_id: Option<i64>,
 }
 
 #[derive(Clone)]
