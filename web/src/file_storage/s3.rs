@@ -840,6 +840,177 @@ impl S3StorageBackend {
         ObjectPath::parse(&key)
             .map_err(|_| FileStorageError("S3 object reference is invalid".into()))
     }
+
+    fn read_file_metadata(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        max_size_bytes: u64,
+    ) -> Result<StoredFile, FileStorageError> {
+        if tenant_id < 0 || max_size_bytes == 0 || max_size_bytes > MAX_UPLOAD_BYTES {
+            return Err(FileStorageError(
+                "file tenant or size limit is invalid".into(),
+            ));
+        }
+        let manifest_path = self.object_path(tenant_id, file_ref, false, true)?;
+        let manifest_meta = self
+            .runtime
+            .block_on(self.store.head(&manifest_path))
+            .map_err(|_| FileStorageError("stored file manifest is unavailable".into()))?;
+        if manifest_meta.size == 0 || manifest_meta.size > S3_MANIFEST_MAX_BYTES {
+            return Err(FileStorageError("stored file manifest is invalid".into()));
+        }
+        let manifest = self
+            .runtime
+            .block_on(self.store.get_opts(
+                &manifest_path,
+                GetOptions {
+                    range: Some((0..manifest_meta.size).into()),
+                    version: manifest_meta.version.clone(),
+                    ..GetOptions::default()
+                },
+            ))
+            .map_err(|_| FileStorageError("stored file manifest is invalid".into()))?;
+        if manifest.meta.size != manifest_meta.size
+            || manifest.meta.version != manifest_meta.version
+        {
+            return Err(FileStorageError("stored file manifest is invalid".into()));
+        }
+        let manifest = self
+            .runtime
+            .block_on(manifest.bytes())
+            .map_err(|_| FileStorageError("stored file manifest is invalid".into()))?;
+        if manifest.len() as u64 != manifest_meta.size {
+            return Err(FileStorageError("stored file manifest is invalid".into()));
+        }
+        let metadata = parse_s3_file_manifest(file_ref, tenant_id, max_size_bytes, &manifest)?;
+        let object_path = self.object_path(tenant_id, file_ref, false, false)?;
+        let object_meta = self
+            .runtime
+            .block_on(self.store.head(&object_path))
+            .map_err(|_| FileStorageError("stored file is unavailable".into()))?;
+        if object_meta.size != metadata.size_bytes {
+            return Err(FileStorageError("stored file size is invalid".into()));
+        }
+        Ok(metadata)
+    }
+
+    fn list_file_metadata(
+        &self,
+        tenant_id: i64,
+        after_file_ref: Option<&str>,
+        limit: usize,
+        max_size_bytes: u64,
+    ) -> Result<super::FileStoragePage, FileStorageError> {
+        if tenant_id < 0 {
+            return Err(FileStorageError("file listing tenant is invalid".into()));
+        }
+        if limit == 0 || limit > super::MAX_FILE_LIST_PAGE_SIZE {
+            return Err(FileStorageError(format!(
+                "file listing limit must be between 1 and {}",
+                super::MAX_FILE_LIST_PAGE_SIZE
+            )));
+        }
+        if max_size_bytes == 0 || max_size_bytes > MAX_UPLOAD_BYTES {
+            return Err(FileStorageError("file size limit is invalid".into()));
+        }
+        if let Some(cursor) = after_file_ref {
+            if !is_canonical_uuid(cursor) {
+                return Err(FileStorageError("file listing cursor is invalid".into()));
+            }
+        }
+        let tenant_prefix = format!("{}/tenants/{tenant_id}/", self.prefix);
+        let list_prefix = ObjectPath::parse(format!("{}/tenants/{tenant_id}", self.prefix))
+            .map_err(|_| FileStorageError("S3 tenant namespace is invalid".into()))?;
+        let mut objects = self.store.list(Some(&list_prefix));
+        let mut file_refs = self.runtime.block_on(async {
+            let mut candidates = Vec::new();
+            let mut inspected = 0_usize;
+            while let Some(object) = objects
+                .try_next()
+                .await
+                .map_err(|_| FileStorageError("S3 file listing is unavailable".into()))?
+            {
+                inspected += 1;
+                if inspected > super::MAX_FILE_LIST_DIRECTORY_ENTRIES {
+                    return Err(FileStorageError(
+                        "tenant storage namespace exceeds the bounded listing scan".into(),
+                    ));
+                }
+                let path = object.location.as_ref();
+                let Some(name) = path.strip_prefix(&tenant_prefix) else {
+                    continue;
+                };
+                let Some(file_ref) = name.strip_suffix(".meta") else {
+                    continue;
+                };
+                if file_ref.contains('/') || !is_canonical_uuid(file_ref) {
+                    return Err(FileStorageError(
+                        "S3 tenant namespace contains an invalid metadata name".into(),
+                    ));
+                }
+                if after_file_ref.is_none_or(|cursor| file_ref > cursor) {
+                    candidates.push(file_ref.to_owned());
+                }
+            }
+            Ok::<_, FileStorageError>(candidates)
+        })?;
+        file_refs.sort_unstable();
+        let has_more = file_refs.len() > limit;
+        file_refs.truncate(limit);
+        let files = file_refs
+            .into_iter()
+            .map(|file_ref| self.read_file_metadata(tenant_id, &file_ref, max_size_bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        let next_cursor = if has_more {
+            files.last().map(|file| file.file_ref.clone())
+        } else {
+            None
+        };
+        Ok(super::FileStoragePage { files, next_cursor })
+    }
+}
+
+fn parse_s3_file_manifest(
+    file_ref: &str,
+    tenant_id: i64,
+    max_size_bytes: u64,
+    encoded: &[u8],
+) -> Result<StoredFile, FileStorageError> {
+    if encoded.len() as u64 > S3_MANIFEST_MAX_BYTES || !is_canonical_uuid(file_ref) {
+        return Err(FileStorageError("stored file manifest is invalid".into()));
+    }
+    let manifest = std::str::from_utf8(encoded)
+        .map_err(|_| FileStorageError("stored file manifest is invalid".into()))?;
+    let mut fields = manifest.lines();
+    let stored_ref = fields.next().unwrap_or_default();
+    let stored_tenant = fields.next().and_then(|value| value.parse::<i64>().ok());
+    let media_type = match fields.next().unwrap_or_default() {
+        "application/pdf" => "application/pdf",
+        "image/png" => "image/png",
+        "image/jpeg" => "image/jpeg",
+        _ => return Err(FileStorageError("stored file manifest is invalid".into())),
+    };
+    let size_bytes = fields
+        .next()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|size| *size > 0 && *size <= max_size_bytes && *size <= MAX_UPLOAD_BYTES)
+        .ok_or_else(|| FileStorageError("stored file manifest is invalid".into()))?;
+    let sha256 = fields.next().unwrap_or_default();
+    if fields.next().is_some()
+        || stored_ref != file_ref
+        || stored_tenant != Some(tenant_id)
+        || !is_sha256_hex(sha256)
+    {
+        return Err(FileStorageError("stored file manifest is invalid".into()));
+    }
+    Ok(StoredFile {
+        file_ref: file_ref.to_owned(),
+        tenant_id,
+        media_type,
+        size_bytes,
+        sha256: sha256.to_owned(),
+    })
 }
 
 fn validate_retention_transition(
@@ -1578,15 +1749,34 @@ fn object_lock_text_field(stack: &[Vec<u8>]) -> Option<ObjectLockTextField> {
 impl FileStorageBackend for S3StorageBackend {
     fn capabilities(&self) -> FileStorageCapabilities {
         FileStorageCapabilities {
-            metadata: false,
+            metadata: true,
             streaming_reads: true,
             streaming_writes: true,
-            listing: false,
+            listing: true,
             deletion: true,
             versioning: false,
             immutable_retention: false,
             atomic_publish: false,
         }
+    }
+
+    fn metadata_upload(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        max_size_bytes: u64,
+    ) -> Result<StoredFile, FileStorageError> {
+        self.read_file_metadata(tenant_id, file_ref, max_size_bytes)
+    }
+
+    fn list_uploads(
+        &self,
+        tenant_id: i64,
+        after_file_ref: Option<&str>,
+        limit: usize,
+        max_size_bytes: u64,
+    ) -> Result<super::FileStoragePage, FileStorageError> {
+        self.list_file_metadata(tenant_id, after_file_ref, limit, max_size_bytes)
     }
 
     fn current_file_object_version(
@@ -1761,67 +1951,13 @@ impl FileStorageBackend for S3StorageBackend {
         file_ref: &str,
         max_size_bytes: u64,
     ) -> Result<Box<dyn VerifiedFileStream>, FileStorageError> {
-        let manifest_path = self.object_path(tenant_id, file_ref, false, true)?;
-        let manifest_meta = self
-            .runtime
-            .block_on(self.store.head(&manifest_path))
-            .map_err(|_| FileStorageError("stored file manifest is unavailable".into()))?;
-        if manifest_meta.size == 0 || manifest_meta.size > S3_MANIFEST_MAX_BYTES {
-            return Err(FileStorageError("stored file manifest is invalid".into()));
-        }
-        let manifest_result = self
-            .runtime
-            .block_on(self.store.get_opts(
-                &manifest_path,
-                GetOptions {
-                    range: Some((0..manifest_meta.size).into()),
-                    version: manifest_meta.version.clone(),
-                    ..GetOptions::default()
-                },
-            ))
-            .map_err(|_| FileStorageError("stored file manifest is invalid".into()))?;
-        if manifest_result.meta.size != manifest_meta.size
-            || manifest_result.meta.version != manifest_meta.version
-        {
-            return Err(FileStorageError("stored file manifest is invalid".into()));
-        }
-        let manifest = self
-            .runtime
-            .block_on(manifest_result.bytes())
-            .map_err(|_| FileStorageError("stored file manifest is invalid".into()))?;
-        if manifest.len() as u64 != manifest_meta.size {
-            return Err(FileStorageError("stored file manifest is invalid".into()));
-        }
-        let manifest = std::str::from_utf8(&manifest)
-            .map_err(|_| FileStorageError("stored file manifest is invalid".into()))?;
-        let mut fields = manifest.lines();
-        let stored_ref = fields.next().unwrap_or_default();
-        let stored_tenant = fields.next().and_then(|value| value.parse::<i64>().ok());
-        let media_type = match fields.next().unwrap_or_default() {
-            "application/pdf" => "application/pdf",
-            "image/png" => "image/png",
-            "image/jpeg" => "image/jpeg",
-            _ => return Err(FileStorageError("stored file manifest is invalid".into())),
-        };
-        let size_bytes = fields
-            .next()
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|size| *size > 0 && *size <= max_size_bytes && *size <= MAX_UPLOAD_BYTES)
-            .ok_or_else(|| FileStorageError("stored file manifest is invalid".into()))?;
-        let sha256 = fields.next().unwrap_or_default();
-        if fields.next().is_some()
-            || stored_ref != file_ref
-            || stored_tenant != Some(tenant_id)
-            || !is_sha256_hex(sha256)
-        {
-            return Err(FileStorageError("stored file manifest is invalid".into()));
-        }
+        let metadata = self.read_file_metadata(tenant_id, file_ref, max_size_bytes)?;
         let object_path = self.object_path(tenant_id, file_ref, false, false)?;
         let object_meta = self
             .runtime
             .block_on(self.store.head(&object_path))
             .map_err(|_| FileStorageError("stored file is unavailable".into()))?;
-        if object_meta.size != size_bytes {
+        if object_meta.size != metadata.size_bytes {
             return Err(FileStorageError("stored file size is invalid".into()));
         }
         let object = self
@@ -1834,7 +1970,7 @@ impl FileStorageBackend for S3StorageBackend {
                 },
             ))
             .map_err(|_| FileStorageError("stored file is unavailable".into()))?;
-        if object.meta.size != size_bytes || object.meta.version != object_meta.version {
+        if object.meta.size != metadata.size_bytes || object.meta.version != object_meta.version {
             return Err(FileStorageError("stored file size is invalid".into()));
         }
         let temp_path = std::env::temp_dir().join(format!(
@@ -1858,7 +1994,7 @@ impl FileStorageBackend for S3StorageBackend {
                 size = size
                     .checked_add(chunk.len() as u64)
                     .ok_or_else(|| FileStorageError("stored file size is invalid".into()))?;
-                if size > size_bytes {
+                if size > metadata.size_bytes {
                     return Err(FileStorageError("stored file size is invalid".into()));
                 }
                 let prefix_len = 8_usize.saturating_sub(prefix.len()).min(chunk.len());
@@ -1868,7 +2004,7 @@ impl FileStorageBackend for S3StorageBackend {
                     FileStorageError("verified S3 download could not be staged locally".into())
                 })?;
             }
-            if size != size_bytes {
+            if size != metadata.size_bytes {
                 return Err(FileStorageError("stored file size is invalid".into()));
             }
             Ok::<_, FileStorageError>((format!("{:x}", digest.finalize()), prefix))
@@ -1881,8 +2017,8 @@ impl FileStorageBackend for S3StorageBackend {
                 return Err(error);
             }
         };
-        if !super::constant_time_hex_eq(&actual_sha256, sha256)
-            || detect_media_type(&prefix) != Some(media_type)
+        if !super::constant_time_hex_eq(&actual_sha256, &metadata.sha256)
+            || detect_media_type(&prefix) != Some(metadata.media_type)
         {
             drop(spool);
             let _ = std::fs::remove_file(&temp_path);
@@ -1908,13 +2044,7 @@ impl FileStorageBackend for S3StorageBackend {
             }
         };
         Ok(Box::new(VerifiedS3File {
-            metadata: StoredFile {
-                file_ref: file_ref.to_owned(),
-                tenant_id,
-                media_type,
-                size_bytes,
-                sha256: sha256.to_owned(),
-            },
+            metadata,
             file: Some(file),
             temp_path: Some(temp_path),
         }))
@@ -2146,6 +2276,22 @@ mod tests {
     use std::io::Cursor;
     use std::net::TcpListener;
     use std::thread;
+
+    #[test]
+    fn s3_file_manifest_parser_binds_reference_tenant_and_size() {
+        let file_ref = "550e8400-e29b-41d4-a716-446655440000";
+        let sha256 = "a".repeat(64);
+        let manifest = format!("{file_ref}\n17\napplication/pdf\n23\n{sha256}\n");
+        let metadata = parse_s3_file_manifest(file_ref, 17, 100, manifest.as_bytes()).unwrap();
+        assert_eq!(metadata.file_ref, file_ref);
+        assert_eq!(metadata.tenant_id, 17);
+        assert_eq!(metadata.media_type, "application/pdf");
+        assert_eq!(metadata.size_bytes, 23);
+        assert_eq!(metadata.sha256, sha256);
+        assert!(parse_s3_file_manifest(file_ref, 18, 100, manifest.as_bytes()).is_err());
+        assert!(parse_s3_file_manifest(file_ref, 17, 22, manifest.as_bytes()).is_err());
+        assert!(parse_s3_file_manifest("../outside", 17, 100, manifest.as_bytes()).is_err());
+    }
 
     #[test]
     fn object_lock_decoders_and_retention_changes_are_strict() {
@@ -2788,6 +2934,20 @@ mod tests {
         let expected = staged.metadata().clone();
         let published = staged.publish().expect("publish object and manifest");
         assert_eq!(published, expected);
+        assert!(backend.capabilities().metadata);
+        assert!(backend.capabilities().listing);
+        assert_eq!(
+            backend
+                .metadata_upload(17, &expected.file_ref, 1024)
+                .expect("read metadata without downloading object bytes"),
+            expected
+        );
+        let page = backend
+            .list_uploads(17, None, 10, 1024)
+            .expect("list metadata in the fixed tenant prefix");
+        assert_eq!(page.files.len(), 1);
+        assert_eq!(page.files[0], expected);
+        assert_eq!(page.next_cursor, None);
 
         let spool_prefix = format!(".zelyra-s3-verified-{}-", std::process::id());
         let spool_files = || -> HashSet<PathBuf> {
@@ -2829,6 +2989,12 @@ mod tests {
                 b"%PDF-1.7\ntamper storage contract".to_vec().into(),
             ))
             .expect("replace the object with tampered content");
+        assert_eq!(
+            backend
+                .metadata_upload(17, &expected.file_ref, 1024)
+                .expect("metadata lookup does not read object bodies"),
+            expected
+        );
         let spool_files_before_rejected_read = spool_files();
         assert!(backend
             .open_verified_upload(17, &expected.file_ref, 1024)
@@ -2878,6 +3044,21 @@ mod tests {
         ));
         let published = staged.publish().expect("publish S3 FileRef");
         assert_eq!(published, expected);
+        let capabilities = FileStorageBackend::capabilities(&backend);
+        assert!(capabilities.metadata);
+        assert!(capabilities.listing);
+        assert_eq!(
+            backend
+                .metadata_upload(29, &expected.file_ref, 1024)
+                .expect("read S3 FileRef metadata"),
+            expected
+        );
+        let page = backend
+            .list_uploads(29, None, 10, 1024)
+            .expect("list tenant S3 FileRef metadata");
+        assert_eq!(page.files.len(), 1);
+        assert_eq!(page.files[0], expected);
+        assert_eq!(page.next_cursor, None);
         let mut verified = backend
             .open_verified_upload(29, &expected.file_ref, 1024)
             .expect("verify FileRef from local S3 service");

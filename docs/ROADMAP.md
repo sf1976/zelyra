@@ -134,10 +134,10 @@ tenant mapping and a basic S3-compatible backend for private FileRefs. S3
 versioning and Object Lock bucket configuration are read without changing
 them; version-pinned retention and Legal Hold operations read provider state
 back without Governance bypass. A regression fixture confirms v1.9.6 local
-FileRef manifests and bytes remain readable without migration. FileRef-wide
-bounded local metadata lookup and cursor-based listing are implemented; S3
-reports those operations unsupported. FileRef-wide confirmation, account
-authorization/audit, additional S3 acceptance services,
+FileRef manifests and bytes remain readable without migration. Bounded local
+and tenant-prefix S3 metadata lookup and cursor-based listing are implemented;
+the S3 in-memory contract test passes. FileRef-wide confirmation, account
+authorization/audit, external S3 acceptance and additional S3 services,
 SFTP, HTTPS WebDAV, FTPS, explicit legacy FTP and optional `rclone` remain open.
 `zelyra serve` can select server-owned local or S3 accounts by tenant from a
 restricted TOML file. Production database upgrade acceptance, transfer states,

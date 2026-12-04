@@ -150,8 +150,9 @@ bleiben offen.
 Ein Regression-Fixture bestätigt, dass lokale FileRef-Manifeste und Dateien aus
 v1.9.6 ohne Migration weiter lesbar sind. Die Abnahme von Produktionsdatenbank-
 Upgrades bleibt offen.
-Das lokale Backend unterstützt begrenzten Metadatenzugriff und cursorbasiertes
-Auflisten; S3 weist diese Funktionen ausdrücklich als nicht unterstützt aus.
+Lokales Backend und S3 unterstützen begrenzten Metadatenzugriff und
+cursorbasiertes Auflisten. Der S3-In-Memory-Vertragstest besteht; externe
+S3-Abnahme bleibt offen.
 Weitere S3-Abnahmedienste, SFTP, HTTPS-WebDAV, FTPS, explizites Legacy-FTP und
 optionales `rclone` sind ebenfalls offen. Zur
 Abnahme gehören Transferstatus, Backup/Restore und Datenschutzanforderungen;
