@@ -67,7 +67,7 @@ pub use server::{serve_app, serve_app_listener};
 pub(crate) use server::{spawn_connection, MAX_CONCURRENT_CONNECTIONS};
 use state_guards::{
     evaluate_state_transition_guard, evaluate_state_transition_policy, execute_typed_form_action,
-    runtime_value_for_form_field,
+    localize_business_diagnostic, runtime_value_for_form_field,
 };
 use ui::*;
 
@@ -8806,7 +8806,7 @@ fn dispatch_form_with_language(
             if let Some(message) = error.strip_prefix("ZELYRA_CHILD_VALIDATION:") {
                 let child_error = FieldError {
                     field: String::new(),
-                    message: message.trim().to_owned(),
+                    message: localize_business_diagnostic(message.trim(), language),
                 };
                 return Response::html(
                     422,

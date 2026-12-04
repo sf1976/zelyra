@@ -5,8 +5,23 @@ use zelyra_runtime::Value as RuntimeValue;
 use crate::{
     audit_insert_queries_for, form_audit_details, parse_public_token_row, public_token_digest,
     public_token_select_query, public_token_target, runtime_value_for_column,
-    runtime_value_for_type, tenant_access_queries, FormRoute, TenantContext,
+    runtime_value_for_type, tenant_access_queries, FormRoute, TenantContext, UiLanguage,
 };
+
+pub(crate) fn localize_business_diagnostic(message: &str, language: UiLanguage) -> String {
+    let Some(creator_field) = message
+        .strip_prefix("E-BUSINESS-014: four-eyes rule violation; the authenticated user cannot approve a record they created (creator field `")
+        .and_then(|message| message.strip_suffix("`). Solution: use an independent approver."))
+    else {
+        return message.to_owned();
+    };
+    match language {
+        UiLanguage::English => message.to_owned(),
+        UiLanguage::German => format!(
+            "E-BUSINESS-014: Vier-Augen-Regel verletzt. Eine genehmigende Person darf keinen selbst erstellten Datensatz freigeben (Erstellerfeld `{creator_field}`). Lösung: Verwende eine unabhängige Genehmigungsinstanz."
+        ),
+    }
+}
 
 /// Enforce `requires role(...)` and `requires four_eyes(<creator_col>)` rules
 /// on a declarative `states` transition under the `SELECT ... FOR UPDATE` lock.
@@ -362,6 +377,24 @@ pub(crate) fn execute_typed_form_action(
 mod tests {
     use super::*;
     use zelyra_ast::{Span, TableStateMachineDef, TableStateTransitionDef};
+
+    #[test]
+    fn four_eyes_runtime_diagnostic_is_localized_without_changing_its_code() {
+        let message = "E-BUSINESS-014: four-eyes rule violation; the authenticated user cannot approve a record they created (creator field `created_by`). Solution: use an independent approver.";
+        let german = localize_business_diagnostic(message, UiLanguage::German);
+        assert!(german.starts_with("E-BUSINESS-014:"));
+        assert!(german.contains("Vier-Augen-Regel verletzt"));
+        assert!(german.contains("Erstellerfeld `created_by`"));
+        assert!(german.contains("unabhängige Genehmigungsinstanz"));
+        assert_eq!(
+            localize_business_diagnostic(message, UiLanguage::English),
+            message
+        );
+        assert_eq!(
+            localize_business_diagnostic("unrecognized policy error", UiLanguage::German),
+            "unrecognized policy error"
+        );
+    }
 
     fn sample_machine() -> TableStateMachineDef {
         TableStateMachineDef {
