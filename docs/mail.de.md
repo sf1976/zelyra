@@ -146,10 +146,10 @@ jeweiligen Anbieter separat eingerichtet sein.
 
 Beide Profile verwenden die oben gezeigten SMTP-Parameter; `.env` enthält echte
 Zugangsdaten nur lokal bzw. auf dem Server. Mandantenspezifische Konten nutzen
-stattdessen `ZELYRA_MAIL_ACCOUNTS_FILE`. Die festen HTTP-API-Adapter sowie die
-tenant-autorisierte Zustellübersicht und Retry-Routen folgen unten. Echte
-Anbieterabnahme, signierte Zustell-Webhooks und eine grafische Verwaltungsseite
-bleiben offen.
+stattdessen `ZELYRA_MAIL_ACCOUNTS_FILE`. Die festen HTTP-API-Adapter und
+signierten Mandrill-Zustell-Callbacks sowie die tenant-autorisierte
+Zustellübersicht und Retry-Routen folgen unten. Echte Anbieterabnahme und eine
+grafische Verwaltungsseite bleiben offen.
 
 Anbieterhinweise: [Mailjet SMTP-Parameter](https://documentation.mailjet.com/hc/en-us/articles/360043229473-How-can-I-configure-my-SMTP-parameters),
 [Mailchimp Transactional SMTP](https://mailchimp.com/developer/transactional/docs/smtp-integration/).
@@ -179,6 +179,24 @@ mandrill_webhook_url = "https://mail.example.test/__zelyra/mail/webhooks/mandril
 mandrill_webhook_key = "mandrill-webhook-signierschluessel-ersetzen"
 from = "Firma <mail@example.test>"
 ```
+
+`tenant_id` ist die erforderliche nichtnegative Mandanten-ID. `provider` ist
+`mailjet` oder `mandrill`; `account_id` ist optional (Standard `default`) und
+muss je Mandant eindeutig sein. `api_key` ist für beide Anbieter erforderlich;
+Mailjet benötigt zusätzlich `api_secret`. Die beiden Webhook-Felder sind
+optional und nur für Mandrill erlaubt:
+
+| Feld | Typ, Standard und Bedingung | Sicherheit und Präzedenz |
+|---|---|---|
+| `mandrill_webhook_url` | HTTPS-URL mit festem Pfad `/__zelyra/mail/webhooks/mandrill`, maximal 2.048 Byte; kein Standardwert. Zusammen mit dem Schlüssel setzen. Ein Query-String ist erlaubt und muss exakt der Anbieterregistrierung entsprechen. | Betreiberkontrollierte Mandantenkonten-Datei (`ZELYRA_MAIL_ACCOUNTS_FILE`); Requests können den Wert nicht überschreiben. Reguläre Datei ohne Symlink, Modus `0600` oder strenger. Wird von `zelyra serve` gelesen. |
+| `mandrill_webhook_key` | Zeichenfolge mit 1–512 Byte; kein Standardwert. Zusammen mit der URL erforderlich. | Geheimer Signierschlüssel, getrennt von `api_key`; Debug-Ausgaben redigieren ihn, beim Verwerfen wird er überschrieben. Nur gültige Providersignaturen autorisieren Callback-Verarbeitung. |
+
+Beide Felder fehlen standardmäßig. Sie haben keine eigene Projekt-/Umgebungs-
+Präzedenz; allein die serverseitige Kontendatei ist ihre Quelle. Die Callback-
+Route benötigt keine Benutzerrolle, weil jede Anfrage mit der konfigurierten
+HMAC-Signatur authentifiziert wird. Führe nach einem Upgrade einer bestehenden
+Outbox `zelyra outbox setup main.zyl` aus, damit die Provider-Ereignistabelle
+angelegt wird.
 
 Mailjet verwendet die Send API v3.1 mit HTTPS-Basic-Authentifizierung
 (`api_key` als Benutzername und `api_secret` als Passwort) am festen Endpunkt
