@@ -203,7 +203,6 @@ fn single_capability_satisfies(held: &str, required: &str) -> bool {
             ParsedCapability::FileSystemScope(req_scope),
         ) => scope_contains(&held_scope, &req_scope),
         (ParsedCapability::Simple(h), ParsedCapability::EmailScopes { .. }) => h == "Email",
-        (ParsedCapability::EmailScopes { .. }, ParsedCapability::Simple(r)) => r == "Email",
         (
             ParsedCapability::EmailScopes {
                 templates: held_templates,
@@ -1146,10 +1145,10 @@ fn check_capability_expr(
                     }
                 }
                 if name == "mail_queue_account" {
-                    if let Some(ExprKind::String(account)) =
-                        args.first().map(|argument| &argument.kind)
-                    {
-                        if crate::mail::is_safe_email_account_id(account) {
+                    match args.first().map(|argument| &argument.kind) {
+                        Some(ExprKind::String(account))
+                            if crate::mail::is_safe_email_account_id(account) =>
+                        {
                             require_capability(
                                 &format!("Email(accounts: [{account}])"),
                                 "selected tenant email account",
@@ -1160,6 +1159,15 @@ fn check_capability_expr(
                                 uses,
                             );
                         }
+                        _ => require_capability(
+                            "Email",
+                            "dynamic tenant email account selection",
+                            expression.span,
+                            function,
+                            declared,
+                            errors,
+                            uses,
+                        ),
                     }
                 }
                 if let Some(callee) = functions.get(name.as_str()) {
@@ -1254,10 +1262,11 @@ pub fn builtin_capability_requirements(name: &str) -> &'static [(&'static str, &
         "http_get" | "http_request" | "http_json" | "http_result" => {
             &[("Network", "network access")]
         }
-        "mail_queue" | "mail_queue_account" => &[
+        "mail_queue" => &[
             ("Email", "email delivery"),
             ("Database(write)", "transactional mail queue write"),
         ],
+        "mail_queue_account" => &[("Database(write)", "transactional mail queue write")],
         "validated_insert" => &[("Database(write)", "validated table insert")],
         "mail_queue_template" => &[(
             "Database(write: [_zelyra_outbox])",
