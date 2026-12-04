@@ -4373,14 +4373,14 @@ dependencies = [
 
 [[package]]
 name = "zelyra-ast"
-version = "1.9.6"
+version = "1.9.7"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "zelyra-cli"
-version = "1.9.6"
+version = "1.9.7"
 dependencies = [
  "blake2 0.10.6",
  "chrono",
@@ -4421,7 +4421,7 @@ dependencies = [
 
 [[package]]
 name = "zelyra-database"
-version = "1.9.6"
+version = "1.9.7"
 dependencies = [
  "bytes",
  "mysql",
@@ -4442,7 +4442,7 @@ dependencies = [
 
 [[package]]
 name = "zelyra-forms"
-version = "1.9.6"
+version = "1.9.7"
 dependencies = [
  "zelyra-ast",
  "zelyra-database",
@@ -4452,7 +4452,7 @@ dependencies = [
 
 [[package]]
 name = "zelyra-hir"
-version = "1.9.6"
+version = "1.9.7"
 dependencies = [
  "zelyra-ast",
  "zelyra-database",
@@ -4462,14 +4462,14 @@ dependencies = [
 
 [[package]]
 name = "zelyra-lexer"
-version = "1.9.6"
+version = "1.9.7"
 dependencies = [
  "zelyra-ast",
 ]
 
 [[package]]
 name = "zelyra-mail"
-version = "1.9.6"
+version = "1.9.7"
 dependencies = [
  "lettre",
  "rustls",
@@ -4477,7 +4477,7 @@ dependencies = [
 
 [[package]]
 name = "zelyra-mir"
-version = "1.9.6"
+version = "1.9.7"
 dependencies = [
  "zelyra-ast",
  "zelyra-database",
@@ -4489,7 +4489,7 @@ dependencies = [
 
 [[package]]
 name = "zelyra-parser"
-version = "1.9.6"
+version = "1.9.7"
 dependencies = [
  "zelyra-ast",
  "zelyra-lexer",
@@ -4497,7 +4497,7 @@ dependencies = [
 
 [[package]]
 name = "zelyra-proof"
-version = "1.9.6"
+version = "1.9.7"
 dependencies = [
  "ring",
  "serde",
@@ -4507,7 +4507,7 @@ dependencies = [
 
 [[package]]
 name = "zelyra-runtime"
-version = "1.9.6"
+version = "1.9.7"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4532,7 +4532,7 @@ dependencies = [
 
 [[package]]
 name = "zelyra-web"
-version = "1.9.6"
+version = "1.9.7"
 dependencies = [
  "argon2 0.5.3",
  "base64 0.22.1",

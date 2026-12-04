@@ -1,5 +1,17 @@
 ## Unreleased
 
+## 1.9.7 — Shared Business Capabilities
+
+- Add calendar bindings, availability and capacity primitives, tenant-scoped
+  views, and a transactional booking example. / Kalenderbindungen,
+  Verfügbarkeits- und Kapazitätsfunktionen, mandantengebundene Ansichten und
+  ein transaktionales Buchungsbeispiel ergänzen.
+- Extend tenant storage, privacy and retention operations, email delivery
+  administration, tenant authorization, SQL checking, and bilingual
+  diagnostics. / Mandantenspeicher, Datenschutz und Aufbewahrung,
+  E-Mail-Verwaltung, Mandantenrechte, SQL-Prüfung und zweisprachige Diagnosen
+  erweitern.
+
 ## 1.9.6 — Tenant-Aware Business Actions and Public Pages
 
 - Add read-only public-token pages with verified tenant and record identity,
