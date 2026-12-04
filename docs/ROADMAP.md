@@ -2836,3 +2836,7 @@ consideration; public tokens, provider adapters and browser acceptance remain op
 
 The calendar example also accepts caller-provided reminder subject and body via
 `queue_booking_reminders_with_message`; this does not add a template editor.
+
+Authenticated calendar views can export their selected window with `format=ical`;
+the export uses tenant authorization and audit, omits customer data, and does
+not implement public feed tokens or provider synchronization.

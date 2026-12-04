@@ -2957,3 +2957,7 @@ Browserabnahme bleiben offen.
 Das Kalenderbeispiel akzeptiert über `queue_booking_reminders_with_message`
 auch vom Aufrufer gelieferte Betreff- und Erinnerungstexte; ein Vorlageneditor
 ist damit nicht enthalten.
+
+Authentifizierte Kalenderansichten exportieren ihren Zeitraum mit `format=ical`;
+der Export nutzt Mandantenrechte und Audit, lässt Kundendaten weg und ergänzt
+weder öffentliche Feed-Tokens noch Anbieter-Synchronisierung.

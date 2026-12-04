@@ -304,6 +304,7 @@ pub(super) struct ViewRequest {
     pub date: NaiveDate,
     pub resource_id: Option<i64>,
     pub print: bool,
+    pub ical: bool,
 }
 
 pub(super) fn parse_view_request(target: &str) -> Result<ViewRequest, ()> {
@@ -314,6 +315,7 @@ pub(super) fn parse_view_request(target: &str) -> Result<ViewRequest, ()> {
         date: Utc::now().date_naive(),
         resource_id: None,
         print: false,
+        ical: false,
     };
     for (key, value) in query {
         match key.as_str() {
@@ -352,6 +354,12 @@ pub(super) fn parse_view_request(target: &str) -> Result<ViewRequest, ()> {
                     return Err(());
                 }
                 request.print = true;
+            }
+            "format" => {
+                if value != "ical" {
+                    return Err(());
+                }
+                request.ical = true;
             }
             _ => return Err(()),
         }
@@ -606,10 +614,30 @@ pub(super) fn api_route(
                     &audit_table,
                     audit_chain,
                     actor,
-                    "calendar.view.viewed",
+                    if view.ical { "calendar.feed.exported" } else { "calendar.view.viewed" },
                     &details,
                 ) {
                     return no_store(unavailable_html());
+                }
+                if view.ical {
+                    let entries = events.iter().filter(|event| event.occupying).map(|event| {
+                        zelyra_runtime::Value::Tuple(vec![
+                            zelyra_runtime::Value::String(format!("{}-{}-{}@zelyra", tenant_id, binding.calendar, event.id)),
+                            zelyra_runtime::Value::Timestamp(event.starts.and_utc().timestamp_millis()),
+                            zelyra_runtime::Value::Timestamp(event.ends.and_utc().timestamp_millis()),
+                            zelyra_runtime::Value::String(format!("Booking #{}", event.id)),
+                            zelyra_runtime::Value::String(format!("Resource {}", event.resource)),
+                        ])
+                    }).collect();
+                    let result = zelyra_runtime::execute_pure_builtin("calendar_icalendar_result", vec![
+                        zelyra_runtime::Value::Array(entries), zelyra_runtime::Value::Timestamp(Utc::now().timestamp_millis()),
+                    ], zelyra_ast::Span::default());
+                    let Ok(zelyra_runtime::Value::Result(Ok(feed))) = result else { return no_store(unavailable_html()); };
+                    let zelyra_runtime::Value::String(feed) = *feed else { return no_store(unavailable_html()); };
+                    let mut response = Response::html(200, feed);
+                    response.content_type = "text/calendar; charset=utf-8".into();
+                    response.headers.push(("X-Content-Type-Options".into(), "nosniff".into()));
+                    return no_store(response);
                 }
                 let title = format!("Calendar {}", binding.calendar);
                 let html = render_view(

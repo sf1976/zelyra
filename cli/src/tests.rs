@@ -2166,6 +2166,26 @@ fn calendar_views_http_dispatch_renders_tenant_scoped_views_and_audits() {
             .any(|(k, v)| k.eq_ignore_ascii_case("content-security-policy")
                 && v.contains("default-src 'none'")));
     }
+    let feed = app.dispatch(&req("cal-one", 11, "view=day&date=2026-12-04&format=ical"));
+    assert_eq!(feed.status, 200);
+    assert!(feed.content_type.starts_with("text/calendar"));
+    assert!(feed.headers.iter().any(
+        |(key, value)| key.eq_ignore_ascii_case("cache-control") && value.contains("no-store")
+    ));
+    assert!(feed.body.contains("BEGIN:VCALENDAR\r\n"));
+    assert_eq!(feed.body.matches("BEGIN:VEVENT\r\n").count(), 1);
+    assert!(feed.body.contains("DTSTART:20261204T090000Z\r\n"));
+    assert!(!feed.body.contains("secret-customer"));
+    assert!(!feed.body.contains("other-tenant"));
+    assert_eq!(app.dispatch(&req("cal-two", 11, "format=ical")).status, 403);
+    assert_eq!(app.dispatch(&req("cal-one", 12, "format=ical")).status, 403);
+    let feed_audit = zelyra_database::execute_query(
+        &database_url,
+        "SELECT COUNT(*) FROM cal_audit WHERE event = 'calendar.feed.exported'",
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(feed_audit.rows[0][0], "1");
     let other_resource = app.dispatch(&req(
         "cal-one",
         11,
@@ -2183,6 +2203,11 @@ fn calendar_views_http_dispatch_renders_tenant_scoped_views_and_audits() {
     .unwrap();
     assert_eq!(audit.rows[0][0], "6");
     apply("DROP TABLE cal_audit;");
+    assert_eq!(
+        app.dispatch(&req("cal-one", 11, "view=day&date=2026-12-04&format=ical"))
+            .status,
+        503
+    );
     assert_eq!(
         app.dispatch(&req("cal-one", 11, "view=day&date=2026-12-04"))
             .status,
