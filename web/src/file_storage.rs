@@ -5,6 +5,7 @@
 //! Callers must validate the upload policy and commit metadata before exposing
 //! the returned opaque reference.
 
+use chrono::{DateTime, Utc};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -44,6 +45,24 @@ pub struct StoredFile {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileStoragePage {
     pub files: Vec<StoredFile>,
+    pub next_cursor: Option<String>,
+}
+
+/// One version of a content or manifest object belonging to an S3 FileRef.
+/// Delete markers are included because they hide prior retained versions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct S3FileVersion {
+    pub object: S3FileObjectKind,
+    pub version_id: String,
+    pub last_modified: DateTime<Utc>,
+    pub size_bytes: Option<u64>,
+    pub is_latest: bool,
+    pub is_delete_marker: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct S3FileVersionPage {
+    pub versions: Vec<S3FileVersion>,
     pub next_cursor: Option<String>,
 }
 
@@ -146,6 +165,21 @@ pub trait FileStorageBackend: std::fmt::Debug + Send + Sync {
     ) -> Result<FileStoragePage, FileStorageError> {
         Err(FileStorageError(
             "storage backend does not support listing".into(),
+        ))
+    }
+
+    /// Lists bounded, tenant-scoped provider versions for both stored objects
+    /// that make up an S3 FileRef. A cursor is opaque and must be passed back
+    /// unchanged to continue the same FileRef listing.
+    fn list_file_versions(
+        &self,
+        _tenant_id: i64,
+        _file_ref: &str,
+        _after: Option<&str>,
+        _limit: usize,
+    ) -> Result<S3FileVersionPage, FileStorageError> {
+        Err(FileStorageError(
+            "storage backend does not support object version history".into(),
         ))
     }
 

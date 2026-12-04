@@ -1,9 +1,12 @@
 use super::{
     create_private_file, detect_media_type, is_canonical_uuid, is_sha256_hex, open_private_file,
-    random_uuid, FileStorageBackend, FileStorageCapabilities, FileStorageError, StagedFileUpload,
-    StoredFile, VerifiedFileStream, MAX_UPLOAD_BYTES,
+    random_uuid, FileStorageBackend, FileStorageCapabilities, FileStorageError, S3FileVersion,
+    S3FileVersionPage, StagedFileUpload, StoredFile, VerifiedFileStream, MAX_UPLOAD_BYTES,
 };
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use base64::{
+    engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use chrono::{DateTime, SecondsFormat, Utc};
 use futures_util::TryStreamExt;
 use md5::{Digest as _, Md5};
@@ -34,6 +37,60 @@ use zeroize::Zeroize;
 const S3_PART_SIZE: usize = 8 * 1024 * 1024;
 const S3_MANIFEST_MAX_BYTES: u64 = 512;
 const S3_BUCKET_CONFIG_RESPONSE_MAX_BYTES: usize = 16 * 1024;
+const S3_VERSION_LIST_RESPONSE_MAX_BYTES: usize = 1024 * 1024;
+const S3_VERSION_LIST_MAX_PAGE_SIZE: usize = 128;
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct S3VersionListCursor {
+    prefix: String,
+    key_marker: String,
+    version_id_marker: String,
+}
+
+#[derive(serde::Deserialize)]
+struct S3VersionListXml {
+    #[serde(rename = "$value", default)]
+    entries: Vec<S3VersionListXmlEntry>,
+}
+
+#[derive(serde::Deserialize)]
+enum S3VersionListXmlEntry {
+    #[serde(rename = "Name")]
+    Name(String),
+    #[serde(rename = "Prefix")]
+    Prefix(String),
+    #[serde(rename = "KeyMarker")]
+    KeyMarker(String),
+    #[serde(rename = "VersionIdMarker")]
+    VersionIdMarker(String),
+    #[serde(rename = "Version")]
+    Version(S3VersionXmlEntry),
+    #[serde(rename = "DeleteMarker")]
+    DeleteMarker(S3VersionXmlEntry),
+    #[serde(rename = "IsTruncated")]
+    IsTruncated(bool),
+    #[serde(rename = "NextKeyMarker")]
+    NextKeyMarker(String),
+    #[serde(rename = "NextVersionIdMarker")]
+    NextVersionIdMarker(String),
+    #[serde(rename = "MaxKeys")]
+    MaxKeys(usize),
+}
+
+#[derive(serde::Deserialize)]
+struct S3VersionXmlEntry {
+    #[serde(rename = "Key")]
+    key: String,
+    #[serde(rename = "VersionId")]
+    version_id: String,
+    #[serde(rename = "LastModified")]
+    last_modified: String,
+    #[serde(rename = "Size", default)]
+    size_bytes: Option<u64>,
+    #[serde(rename = "IsLatest")]
+    is_latest: bool,
+}
 
 /// Read-only status returned by S3's GetBucketVersioning operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -393,6 +450,119 @@ impl S3StorageBackend {
     pub fn bucket_object_lock_status(&self) -> Result<S3ObjectLockStatus, FileStorageError> {
         let (status, body) = self.get_bucket_configuration("object-lock")?;
         parse_s3_object_lock_response(status, &body)
+    }
+
+    /// Lists the provider's content and manifest versions for one FileRef.
+    /// The signed request is restricted to that tenant-owned key prefix, and
+    /// the provider response is checked against the exact two FileRef keys.
+    pub fn list_file_versions(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<S3FileVersionPage, FileStorageError> {
+        if !(1..=S3_VERSION_LIST_MAX_PAGE_SIZE).contains(&limit) {
+            return Err(FileStorageError(format!(
+                "S3 version listing limit must be between 1 and {S3_VERSION_LIST_MAX_PAGE_SIZE}"
+            )));
+        }
+        let content_path = self.file_object_path(tenant_id, file_ref, S3FileObjectKind::Content)?;
+        let manifest_path =
+            self.file_object_path(tenant_id, file_ref, S3FileObjectKind::Manifest)?;
+        let content_key = content_path.as_ref().to_owned();
+        let manifest_key = manifest_path.as_ref().to_owned();
+        let cursor = after
+            .map(|cursor| {
+                if cursor.len() > 4096 {
+                    return Err(FileStorageError(
+                        "S3 version listing cursor is invalid".into(),
+                    ));
+                }
+                let bytes = URL_SAFE_NO_PAD
+                    .decode(cursor)
+                    .map_err(|_| FileStorageError("S3 version listing cursor is invalid".into()))?;
+                let cursor: S3VersionListCursor = serde_json::from_slice(&bytes)
+                    .map_err(|_| FileStorageError("S3 version listing cursor is invalid".into()))?;
+                if cursor.prefix != content_key
+                    || ![content_key.as_str(), manifest_key.as_str()]
+                        .contains(&cursor.key_marker.as_str())
+                    || !valid_list_version_marker(&cursor.version_id_marker)
+                {
+                    return Err(FileStorageError(
+                        "S3 version listing cursor is invalid".into(),
+                    ));
+                }
+                Ok(cursor)
+            })
+            .transpose()?;
+
+        let mut query = vec![
+            ("versions".to_owned(), String::new()),
+            ("prefix".to_owned(), content_key.clone()),
+            ("max-keys".to_owned(), limit.to_string()),
+        ];
+        if let Some(cursor) = &cursor {
+            query.push(("key-marker".to_owned(), cursor.key_marker.clone()));
+            query.push((
+                "version-id-marker".to_owned(),
+                cursor.version_id_marker.clone(),
+            ));
+        }
+        let expected_query = query
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect::<Vec<_>>();
+        let options = SignedUrlOptions::default().with_query(query.iter().cloned());
+        let signed_url = self
+            .runtime
+            .block_on(self.signer.signed_url_opts(
+                Method::GET,
+                &ObjectPath::from(""),
+                Duration::from_secs(60),
+                &options,
+            ))
+            .map_err(|_| FileStorageError("S3 version listing could not be signed".into()))?;
+        self.validate_management_url(&signed_url, &expected_query)?;
+        let (status, body) = self.runtime.block_on(async {
+            let response = self
+                .management_client
+                .get(signed_url)
+                .send()
+                .await
+                .map_err(|_| FileStorageError("S3 version history is unavailable".into()))?;
+            if response
+                .content_length()
+                .is_some_and(|size| size > S3_VERSION_LIST_RESPONSE_MAX_BYTES as u64)
+            {
+                return Err(FileStorageError(
+                    "S3 version history response is too large".into(),
+                ));
+            }
+            let status = response.status().as_u16();
+            let mut body = Vec::new();
+            let mut stream = response.bytes_stream();
+            while let Some(chunk) = stream
+                .try_next()
+                .await
+                .map_err(|_| FileStorageError("S3 version history is unavailable".into()))?
+            {
+                let new_len = body
+                    .len()
+                    .checked_add(chunk.len())
+                    .filter(|length| *length <= S3_VERSION_LIST_RESPONSE_MAX_BYTES)
+                    .ok_or_else(|| {
+                        FileStorageError("S3 version history response is too large".into())
+                    })?;
+                body.reserve(new_len - body.len());
+                body.extend_from_slice(&chunk);
+            }
+            Ok::<_, FileStorageError>((status, body))
+        })?;
+        if status != 200 {
+            return Err(FileStorageError("S3 version history is unavailable".into()));
+        }
+        parse_s3_version_list(&body, &content_key, &manifest_key, limit, cursor.as_ref())
     }
 
     /// Returns the provider-issued version ID for one object in a private
@@ -971,6 +1141,144 @@ impl S3StorageBackend {
     }
 }
 
+fn parse_s3_version_list(
+    body: &[u8],
+    content_key: &str,
+    manifest_key: &str,
+    limit: usize,
+    expected_cursor: Option<&S3VersionListCursor>,
+) -> Result<S3FileVersionPage, FileStorageError> {
+    let invalid = || FileStorageError("S3 version history response is invalid".into());
+    let response: S3VersionListXml =
+        quick_xml::de::from_reader(io::Cursor::new(body)).map_err(|_| invalid())?;
+    let mut prefix = None;
+    let mut is_truncated = None;
+    let mut next_key_marker = None;
+    let mut next_version_id_marker = None;
+    let mut echoed_key_marker = None;
+    let mut echoed_version_id_marker = None;
+    let mut echoed_max_keys = None;
+    let mut entries = Vec::new();
+    for item in response.entries {
+        match item {
+            S3VersionListXmlEntry::Prefix(value) => {
+                if prefix.replace(value).is_some() {
+                    return Err(invalid());
+                }
+            }
+            S3VersionListXmlEntry::KeyMarker(value) => {
+                if echoed_key_marker.replace(value).is_some() {
+                    return Err(invalid());
+                }
+            }
+            S3VersionListXmlEntry::VersionIdMarker(value) => {
+                if echoed_version_id_marker.replace(value).is_some() {
+                    return Err(invalid());
+                }
+            }
+            S3VersionListXmlEntry::MaxKeys(value) => {
+                if echoed_max_keys.replace(value).is_some() {
+                    return Err(invalid());
+                }
+            }
+            S3VersionListXmlEntry::IsTruncated(value) => {
+                if is_truncated.replace(value).is_some() {
+                    return Err(invalid());
+                }
+            }
+            S3VersionListXmlEntry::NextKeyMarker(value) => {
+                if next_key_marker.replace(value).is_some() {
+                    return Err(invalid());
+                }
+            }
+            S3VersionListXmlEntry::NextVersionIdMarker(value) => {
+                if next_version_id_marker.replace(value).is_some() {
+                    return Err(invalid());
+                }
+            }
+            S3VersionListXmlEntry::Version(entry) => entries.push((entry, false)),
+            S3VersionListXmlEntry::DeleteMarker(entry) => entries.push((entry, true)),
+            S3VersionListXmlEntry::Name(name) => {
+                if name.is_empty() {
+                    return Err(invalid());
+                }
+            }
+        }
+    }
+    let is_truncated = is_truncated.ok_or_else(invalid)?;
+    if prefix.as_deref() != Some(content_key) || entries.len() > limit {
+        return Err(invalid());
+    }
+    let expected_key_marker = expected_cursor.map_or("", |cursor| cursor.key_marker.as_str());
+    let expected_version_id_marker =
+        expected_cursor.map_or("", |cursor| cursor.version_id_marker.as_str());
+    if echoed_key_marker
+        .as_deref()
+        .is_some_and(|marker| marker != expected_key_marker)
+        || echoed_version_id_marker
+            .as_deref()
+            .is_some_and(|marker| marker != expected_version_id_marker)
+        || echoed_max_keys.is_some_and(|max_keys| max_keys != limit)
+    {
+        return Err(invalid());
+    }
+    let mut versions = Vec::with_capacity(entries.len());
+    for (entry, is_delete_marker) in entries {
+        let object = match entry.key.as_str() {
+            key if key == content_key => S3FileObjectKind::Content,
+            key if key == manifest_key => S3FileObjectKind::Manifest,
+            _ => {
+                return Err(FileStorageError(
+                    "S3 version history contains an object outside this FileRef".into(),
+                ));
+            }
+        };
+        if !valid_list_version_marker(&entry.version_id)
+            || (is_delete_marker && entry.size_bytes.is_some())
+            || (!is_delete_marker && entry.size_bytes.is_none())
+            || entry.size_bytes.is_some_and(|size| match object {
+                S3FileObjectKind::Content => size > MAX_UPLOAD_BYTES,
+                S3FileObjectKind::Manifest => size == 0 || size > S3_MANIFEST_MAX_BYTES,
+            })
+        {
+            return Err(invalid());
+        }
+        let last_modified = DateTime::parse_from_rfc3339(&entry.last_modified)
+            .map_err(|_| invalid())?
+            .with_timezone(&Utc);
+        versions.push(S3FileVersion {
+            object,
+            version_id: entry.version_id,
+            last_modified,
+            size_bytes: entry.size_bytes,
+            is_latest: entry.is_latest,
+            is_delete_marker,
+        });
+    }
+    let next_cursor = if is_truncated {
+        let key_marker = next_key_marker
+            .filter(|key| [content_key, manifest_key].contains(&key.as_str()))
+            .ok_or_else(|| FileStorageError("S3 version history cursor is invalid".into()))?;
+        let version_id_marker = next_version_id_marker
+            .filter(|version| valid_list_version_marker(version))
+            .ok_or_else(|| FileStorageError("S3 version history cursor is invalid".into()))?;
+        let cursor = S3VersionListCursor {
+            prefix: content_key.to_owned(),
+            key_marker,
+            version_id_marker,
+        };
+        let bytes = serde_json::to_vec(&cursor)
+            .map_err(|_| FileStorageError("S3 version history cursor is invalid".into()))?;
+        Some(URL_SAFE_NO_PAD.encode(bytes))
+    } else {
+        None
+    };
+    Ok(S3FileVersionPage {
+        versions,
+        next_cursor,
+    })
+}
+
 fn parse_s3_file_manifest(
     file_ref: &str,
     tenant_id: i64,
@@ -1048,6 +1356,10 @@ fn validate_object_version_id(version_id: &str) -> Result<(), FileStorageError> 
         ));
     }
     Ok(())
+}
+
+fn valid_list_version_marker(version_id: &str) -> bool {
+    !version_id.is_empty() && version_id.len() <= 1024 && !version_id.chars().any(char::is_control)
 }
 
 async fn read_bounded_s3_response(
@@ -1754,7 +2066,7 @@ impl FileStorageBackend for S3StorageBackend {
             streaming_writes: true,
             listing: true,
             deletion: true,
-            versioning: false,
+            versioning: true,
             immutable_retention: false,
             atomic_publish: false,
         }
@@ -1777,6 +2089,16 @@ impl FileStorageBackend for S3StorageBackend {
         max_size_bytes: u64,
     ) -> Result<super::FileStoragePage, FileStorageError> {
         self.list_file_metadata(tenant_id, after_file_ref, limit, max_size_bytes)
+    }
+
+    fn list_file_versions(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<S3FileVersionPage, FileStorageError> {
+        S3StorageBackend::list_file_versions(self, tenant_id, file_ref, after, limit)
     }
 
     fn current_file_object_version(
@@ -2291,6 +2613,49 @@ mod tests {
         assert!(parse_s3_file_manifest(file_ref, 18, 100, manifest.as_bytes()).is_err());
         assert!(parse_s3_file_manifest(file_ref, 17, 22, manifest.as_bytes()).is_err());
         assert!(parse_s3_file_manifest("../outside", 17, 100, manifest.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn s3_version_history_parser_binds_exact_file_ref_keys_and_cursor() {
+        let content_key = "zelyra/tenants/29/550e8400-e29b-41d4-a716-446655440000";
+        let manifest_key = format!("{content_key}.meta");
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>test</Name><Prefix>{content_key}</Prefix><KeyMarker></KeyMarker><VersionIdMarker></VersionIdMarker><MaxKeys>2</MaxKeys><Version><Key>{content_key}</Key><VersionId>content-v2</VersionId><IsLatest>true</IsLatest><LastModified>2026-12-04T01:00:00.000Z</LastModified><ETag>&quot;hash&quot;</ETag><Size>23</Size><StorageClass>STANDARD</StorageClass><Owner><ID>ignored-owner</ID></Owner></Version><DeleteMarker><Key>{manifest_key}</Key><VersionId>manifest-delete</VersionId><IsLatest>true</IsLatest><LastModified>2026-12-04T01:01:00.000Z</LastModified></DeleteMarker><IsTruncated>true</IsTruncated><NextKeyMarker>{content_key}</NextKeyMarker><NextVersionIdMarker>content-v1</NextVersionIdMarker></ListVersionsResult>"
+        );
+        let page =
+            parse_s3_version_list(xml.as_bytes(), content_key, &manifest_key, 2, None).unwrap();
+        assert_eq!(page.versions.len(), 2);
+        assert_eq!(page.versions[0].object, S3FileObjectKind::Content);
+        assert_eq!(page.versions[0].version_id, "content-v2");
+        assert_eq!(page.versions[0].size_bytes, Some(23));
+        assert!(page.versions[0].is_latest);
+        assert_eq!(page.versions[1].object, S3FileObjectKind::Manifest);
+        assert_eq!(page.versions[1].version_id, "manifest-delete");
+        assert_eq!(page.versions[1].size_bytes, None);
+        assert!(page.versions[1].is_delete_marker);
+        let cursor = page.next_cursor.expect("truncated page has a cursor");
+        let cursor: S3VersionListCursor =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(cursor).expect("base64 cursor"))
+                .expect("serialized cursor");
+        assert_eq!(cursor.prefix, content_key);
+        assert_eq!(cursor.key_marker, content_key);
+        assert_eq!(cursor.version_id_marker, "content-v1");
+
+        let foreign_key = xml.replace(
+            &format!("<Key>{content_key}</Key>"),
+            "<Key>zelyra/tenants/30/foreign</Key>",
+        );
+        assert!(
+            parse_s3_version_list(foreign_key.as_bytes(), content_key, &manifest_key, 2, None)
+                .is_err()
+        );
+        let too_many = format!(
+            "<ListVersionsResult><Prefix>{content_key}</Prefix><IsTruncated>false</IsTruncated><Version><Key>{content_key}</Key><VersionId>v1</VersionId><IsLatest>true</IsLatest><LastModified>2026-12-04T01:00:00Z</LastModified><Size>1</Size></Version></ListVersionsResult>"
+        );
+        assert!(
+            parse_s3_version_list(too_many.as_bytes(), content_key, &manifest_key, 0, None)
+                .is_err()
+        );
     }
 
     #[test]
@@ -2837,6 +3202,123 @@ mod tests {
     }
 
     #[test]
+    fn s3_version_history_uses_a_tenant_bound_signed_cursor() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local S3 test endpoint");
+        let endpoint_port = listener.local_addr().unwrap().port();
+        let file_ref = "550e8400-e29b-41d4-a716-446655440000";
+        let content_key = format!("zelyra/tenants/29/{file_ref}");
+        let manifest_key = format!("{content_key}.meta");
+        let pages = [
+            format!(
+                "<ListVersionsResult><Prefix>{content_key}</Prefix><Version><Key>{content_key}</Key><VersionId>content-v2</VersionId><IsLatest>true</IsLatest><LastModified>2026-12-04T01:00:00Z</LastModified><Size>23</Size></Version><IsTruncated>true</IsTruncated><NextKeyMarker>{content_key}</NextKeyMarker><NextVersionIdMarker>content-v1</NextVersionIdMarker></ListVersionsResult>"
+            ),
+            format!(
+                "<ListVersionsResult><Prefix>{content_key}</Prefix><Version><Key>{manifest_key}</Key><VersionId>manifest-v1</VersionId><IsLatest>true</IsLatest><LastModified>2026-12-04T01:01:00Z</LastModified><Size>128</Size></Version><IsTruncated>false</IsTruncated></ListVersionsResult>"
+            ),
+        ];
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for body in pages {
+                let (mut connection, _) = listener.accept().expect("accept signed S3 request");
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let count = connection.read(&mut chunk).expect("read HTTP request");
+                    assert_ne!(count, 0, "request ended before HTTP headers");
+                    request.extend_from_slice(&chunk[..count]);
+                    assert!(request.len() < 16 * 1024, "request headers exceeded limit");
+                }
+                let request = String::from_utf8(request).expect("HTTP request is UTF-8");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                connection
+                    .write_all(response.as_bytes())
+                    .expect("send S3 version list");
+                requests.push(request);
+            }
+            requests
+        });
+        let backend = S3StorageBackend {
+            store: Arc::new(InMemory::new()),
+            signer: Arc::new(
+                AmazonS3Builder::new()
+                    .with_region("us-east-1")
+                    .with_bucket_name("test-bucket")
+                    .with_access_key_id("test-access-key")
+                    .with_secret_access_key("test-secret-key")
+                    .with_endpoint(format!("http://127.0.0.1:{endpoint_port}"))
+                    .with_allow_http(true)
+                    .build()
+                    .expect("configure test S3 signer"),
+            ),
+            management_client: build_s3_management_client(
+                "127.0.0.1",
+                &[format!("127.0.0.1:{endpoint_port}").parse().unwrap()],
+                None,
+            )
+            .expect("configure test S3 management client"),
+            endpoint_host: "127.0.0.1".into(),
+            endpoint_port,
+            allow_http: true,
+            runtime: shared_runtime().expect("storage runtime"),
+            prefix: "zelyra".into(),
+        };
+
+        let first = backend.list_file_versions(29, file_ref, None, 1).unwrap();
+        assert_eq!(first.versions.len(), 1);
+        assert_eq!(first.versions[0].version_id, "content-v2");
+        let second = backend
+            .list_file_versions(29, file_ref, first.next_cursor.as_deref(), 1)
+            .unwrap();
+        assert_eq!(second.versions.len(), 1);
+        assert_eq!(second.versions[0].object, S3FileObjectKind::Manifest);
+        assert_eq!(second.versions[0].version_id, "manifest-v1");
+        assert!(second.next_cursor.is_none());
+
+        let requests = server.join().expect("S3 version server completed");
+        for request in &requests {
+            let request_line = request.lines().next().expect("HTTP request line");
+            assert!(request_line.starts_with("GET /test-bucket/?"));
+            assert!(request_line.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+        }
+        let query = |request: &str| {
+            let target = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .expect("request target");
+            Url::parse(&format!("http://127.0.0.1:{endpoint_port}{target}"))
+                .expect("signed target URL")
+                .query_pairs()
+                .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                .collect::<Vec<_>>()
+        };
+        for (request, expected_marker) in requests.iter().zip([None, Some("content-v1")]) {
+            let query = query(request);
+            assert!(query
+                .iter()
+                .any(|(key, value)| key == "versions" && value.is_empty()));
+            assert!(query
+                .iter()
+                .any(|(key, value)| key == "prefix" && value == &content_key));
+            assert!(query
+                .iter()
+                .any(|(key, value)| key == "max-keys" && value == "1"));
+            assert_eq!(
+                query
+                    .iter()
+                    .find(|(key, _)| key == "version-id-marker")
+                    .map(|(_, value)| value.as_str()),
+                expected_marker
+            );
+        }
+        assert!(backend.list_file_versions(30, file_ref, None, 1).is_err());
+        assert!(backend.list_file_versions(29, "../other", None, 1).is_err());
+    }
+
+    #[test]
     fn https_backend_setup_installs_the_shared_rustls_provider() {
         let backend = S3StorageBackend::new(
             S3StorageConfig::new(
@@ -3099,12 +3581,30 @@ mod tests {
         let capabilities = FileStorageBackend::capabilities(&backend);
         assert!(capabilities.metadata);
         assert!(capabilities.listing);
+        assert!(capabilities.versioning);
         assert_eq!(
             backend
                 .metadata_upload(29, &expected.file_ref, 1024)
                 .expect("read S3 FileRef metadata"),
             expected
         );
+        let version_history = backend
+            .list_file_versions(29, &expected.file_ref, None, 10)
+            .expect("list versions of both objects in an S3 FileRef");
+        assert_eq!(version_history.versions.len(), 2);
+        assert!(version_history
+            .versions
+            .iter()
+            .any(|version| version.object == S3FileObjectKind::Content && version.is_latest));
+        assert!(version_history
+            .versions
+            .iter()
+            .any(|version| version.object == S3FileObjectKind::Manifest && version.is_latest));
+        assert!(version_history.next_cursor.is_none());
+        let foreign_versions = backend
+            .list_file_versions(30, &expected.file_ref, None, 10)
+            .expect("a different tenant has a separate FileRef namespace");
+        assert!(foreign_versions.versions.is_empty());
         let first_page = backend
             .list_uploads(29, None, 2, 1024)
             .expect("list the first tenant S3 FileRef page");

@@ -141,8 +141,11 @@ FileRefs. S3-Versionierungsstatus und Object-Lock-Bucketkonfiguration können
 schreibgeschützt abgefragt werden; Manifest und Inhalt werden auf gemeldete
 Objektversionen festgelegt. Versionsgebundene Retention und Legal-Hold-Bausteine
 setzen Sperren ohne Governance-Bypass und lesen den bestätigten Zustand zurück.
-FileRef-weite Vorschau, Bestätigung, Rollenprüfung, Audit, Versionshistorie und
-Abnahme der Anbieter-Garantien bleiben offen.
+Ein begrenztes, schreibgeschütztes Auflisten der Versionen einer
+Mandanten-FileRef einschließlich Delete-Markern ist implementiert. Änderung,
+Wiederherstellung und dauerhaftes Löschen von Versionen bleiben offen. FileRef-
+weite Vorschau/Bestätigung, Rollenprüfung, Audit und Abnahme der Anbieter-
+Garantien bleiben ebenfalls offen.
 `zelyra serve` kann ein serverseitiges gemeinsames S3-Konto oder getrennte
 lokale/S3-Konten je Mandant aus einer restriktiv berechtigten TOML-Datei
 auswählen. Rollenprüfung, Audit, Rotation und Deaktivierung dieser Konten
@@ -151,8 +154,8 @@ Ein Regression-Fixture bestätigt, dass lokale FileRef-Manifeste und Dateien aus
 v1.9.6 ohne Migration weiter lesbar sind. Die Abnahme von Produktionsdatenbank-
 Upgrades bleibt offen.
 Lokales Backend und S3 unterstützen begrenzten Metadatenzugriff und
-cursorbasiertes Auflisten. Der S3-In-Memory-Vertragstest besteht; externe
-S3-Abnahme bleibt offen.
+cursorbasiertes Auflisten. Der S3-In-Memory-Vertragstest und der lokale
+S3Mock-Test der Versionshistorie bestehen; externe S3-Abnahme bleibt offen.
 Weitere S3-Abnahmedienste, SFTP, HTTPS-WebDAV, FTPS, explizites Legacy-FTP und
 optionales `rclone` sind ebenfalls offen. Zur
 Abnahme gehören Transferstatus, Backup/Restore und Datenschutzanforderungen;
