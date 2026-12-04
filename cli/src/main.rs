@@ -1117,7 +1117,17 @@ console = false
         ("secrets/.keep", String::new()),
         (
             "secrets/storage-accounts.example.toml",
-            "# Copy to storage-accounts.toml and set ZELYRA_STORAGE_BACKEND=tenant_accounts.\n# Keep real credentials in the ignored storage-accounts.toml file.\n\n[[accounts]]\ntenant_id = 7\nbackend = \"s3\"\nendpoint = \"https://s3.eu-central-1.amazonaws.com\"\nregion = \"eu-central-1\"\nbucket = \"company-private-files\"\naccess_key_id = \"replace-with-operator-key\"\nsecret_access_key = \"replace-with-operator-secret\"\nprefix = \"tenant-7\"\nallow_private_endpoint = false\nallow_local_http = false\n# ca_certificate = \"secrets/s3-ca.pem\"\n\n# Local accounts are also supported:\n# [[accounts]]\n# tenant_id = 8\n# backend = \"local\"\n# root = \"storage/tenant-8\"\n\n# SFTP accounts require a verified SHA-256 host-key pin:\n# [[accounts]]\n# tenant_id = 9\n# backend = \"sftp\"\n# root = \"/srv/zelyra\"\n# sftp_host = \"sftp.internal.example\"\n# sftp_port = 22\n# sftp_username = \"tenant-nine\"\n# sftp_password = \"replace-with-operator-secret\"\n# sftp_host_key_sha256 = \"SHA256:replace-with-verified-fingerprint\"\n".to_owned(),
+            "# Copy to storage-accounts.toml and set ZELYRA_STORAGE_BACKEND=tenant_accounts.\n# Keep real credentials in the ignored storage-accounts.toml file.\n\n[[accounts]]\ntenant_id = 7\nbackend = \"s3\"\nendpoint = \"https://s3.eu-central-1.amazonaws.com\"\nregion = \"eu-central-1\"\nbucket = \"company-private-files\"\naccess_key_id = \"replace-with-operator-key\"\nsecret_access_key = \"replace-with-operator-secret\"\nprefix = \"tenant-7\"\nallow_private_endpoint = false\nallow_local_http = false\n# ca_certificate = \"secrets/s3-ca.pem\"\n\n# Local accounts are also supported:\n# [[accounts]]\n# tenant_id = 8\n# backend = \"local\"\n# root = \"storage/tenant-8\"\n\n# SFTP accounts require a verified SHA-256 host-key pin:\n# [[accounts]]\n# tenant_id = 9\n# backend = \"sftp\"\n# root = \"/srv/zelyra\"\n# sftp_host = \"sftp.internal.example\"\n# sftp_port = 22\n# sftp_username = \"tenant-nine\"\n# sftp_password = \"replace-with-operator-secret\"\n# sftp_host_key_sha256 = \"SHA256:replace-with-verified-fingerprint\"\n
+# WebDAV uses HTTPS with a server-owned account; local HTTP is for loopback tests only:
+# [[accounts]]
+# tenant_id = 10
+# backend = \"webdav\"
+# root = \"/zelyra\"
+# webdav_endpoint = \"https://webdav.internal.example/dav/\"
+# webdav_username = \"tenant-ten\"
+# webdav_password = \"replace-with-operator-secret\"
+# webdav_allow_local_http = false
+".to_owned(),
         ),
         (
             "secrets/mail-accounts.example.toml",
@@ -10555,7 +10565,7 @@ fn project_upload_storage_config(
 ) -> Result<zelyra_web::file_storage::UploadStorageConfig, String> {
     use zelyra_web::file_storage::{
         FileStorageBackend, S3StorageBackend, S3StorageConfig, SftpStorageBackend,
-        TenantStorageRegistry, UploadStorageConfig,
+        TenantStorageRegistry, UploadStorageConfig, WebDavStorageBackend,
     };
 
     let backend =
@@ -10666,6 +10676,7 @@ fn project_upload_storage_config(
                     TenantStorageBackendKind::Local => {
                         if account.has_s3_settings()
                             || account.has_sftp_settings()
+                            || account.has_webdav_settings()
                             || account.root.is_none()
                         {
                             return Err(format!(
@@ -10686,9 +10697,12 @@ fn project_upload_storage_config(
                         Arc::new(local)
                     }
                     TenantStorageBackendKind::S3 => {
-                        if account.root.is_some() || account.has_sftp_settings() {
+                        if account.root.is_some()
+                            || account.has_sftp_settings()
+                            || account.has_webdav_settings()
+                        {
                             return Err(format!(
-                                "tenant {} S3 storage must not set `root` or SFTP fields",
+                                "tenant {} S3 storage must not set `root`, SFTP, or WebDAV fields",
                                 account.tenant_id
                             ));
                         }
@@ -10740,6 +10754,7 @@ fn project_upload_storage_config(
                     }
                     TenantStorageBackendKind::Sftp => {
                         if account.has_s3_settings()
+                            || account.has_webdav_settings()
                             || account.root.is_none()
                             || account.sftp_host.is_none()
                             || account.sftp_port.is_none()
@@ -10775,6 +10790,44 @@ fn project_upload_storage_config(
                             )
                         })?;
                         Arc::new(sftp)
+                    }
+                    TenantStorageBackendKind::Webdav => {
+                        if account.has_s3_settings()
+                            || account.has_sftp_settings()
+                            || account.root.is_none()
+                            || account.webdav_endpoint.is_none()
+                            || account.webdav_username.is_none()
+                            || account.webdav_password.is_none()
+                        {
+                            return Err(format!(
+                                "tenant {} WebDAV storage requires root, webdav_endpoint, webdav_username, and webdav_password only",
+                                account.tenant_id
+                            ));
+                        }
+                        let mut password =
+                            Zeroizing::new(account.required_webdav_secret("webdav_password")?);
+                        let root = account
+                            .root
+                            .take()
+                            .expect("validated WebDAV root")
+                            .to_string_lossy()
+                            .into_owned();
+                        let mut config = zelyra_web::file_storage::WebDavStorageConfig::new(
+                            account.required_webdav("webdav_endpoint")?,
+                            account.required_webdav("webdav_username")?,
+                            std::mem::take(&mut *password),
+                            root,
+                        );
+                        if account.webdav_allow_local_http.unwrap_or(false) {
+                            config = config.with_local_http(true);
+                        }
+                        let webdav = WebDavStorageBackend::new(config).map_err(|error| {
+                            format!(
+                                "tenant {} WebDAV storage is invalid: {error}",
+                                account.tenant_id
+                            )
+                        })?;
+                        Arc::new(webdav)
                     }
                 };
                 registry
@@ -10860,6 +10913,10 @@ struct TenantStorageAccountConfig {
     sftp_username: Option<String>,
     sftp_password: Option<String>,
     sftp_host_key_sha256: Option<String>,
+    webdav_endpoint: Option<String>,
+    webdav_username: Option<String>,
+    webdav_password: Option<String>,
+    webdav_allow_local_http: Option<bool>,
 }
 
 impl Drop for TenantStorageAccountConfig {
@@ -10867,6 +10924,7 @@ impl Drop for TenantStorageAccountConfig {
         self.access_key_id.zeroize();
         self.secret_access_key.zeroize();
         self.sftp_password.zeroize();
+        self.webdav_password.zeroize();
     }
 }
 
@@ -10889,6 +10947,40 @@ impl TenantStorageAccountConfig {
             || self.sftp_username.is_some()
             || self.sftp_password.is_some()
             || self.sftp_host_key_sha256.is_some()
+    }
+
+    fn has_webdav_settings(&self) -> bool {
+        self.webdav_endpoint.is_some()
+            || self.webdav_username.is_some()
+            || self.webdav_password.is_some()
+            || self.webdav_allow_local_http.is_some()
+    }
+
+    fn required_webdav(&mut self, field: &str) -> Result<String, String> {
+        match field {
+            "webdav_endpoint" => self.webdav_endpoint.take(),
+            "webdav_username" => self.webdav_username.take(),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            format!(
+                "tenant {} WebDAV account requires `{field}`",
+                self.tenant_id
+            )
+        })
+    }
+
+    fn required_webdav_secret(&mut self, field: &str) -> Result<String, String> {
+        match field {
+            "webdav_password" => self.webdav_password.take(),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            format!(
+                "tenant {} WebDAV account requires `{field}`",
+                self.tenant_id
+            )
+        })
     }
 
     fn required_sftp(&mut self, field: &str) -> Result<String, String> {
@@ -10935,6 +11027,7 @@ enum TenantStorageBackendKind {
     Local,
     S3,
     Sftp,
+    Webdav,
 }
 
 fn read_tenant_storage_accounts(

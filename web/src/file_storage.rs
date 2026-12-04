@@ -21,12 +21,14 @@ mod backup;
 pub use backup::BackupSummary;
 mod s3;
 mod sftp;
+mod webdav;
 pub use s3::{
     S3BucketVersioningStatus, S3DefaultRetention, S3FileObjectKind, S3ObjectLockStatus,
     S3ObjectRetention, S3ObjectVersionLockStatus, S3RetentionMode, S3RetentionPeriod,
     S3StorageBackend, S3StorageConfig,
 };
 pub use sftp::{SftpStorageBackend, SftpStorageConfig};
+pub use webdav::{WebDavStorageBackend, WebDavStorageConfig};
 
 const MAX_UPLOAD_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_FILE_LIST_PAGE_SIZE: usize = 128;

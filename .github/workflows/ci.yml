@@ -249,6 +249,25 @@ jobs:
       - name: Remove local SFTP acceptance service
         if: always()
         run: docker rm --force zelyra-sftp-acceptance || true
+      - name: Start pinned local WebDAV acceptance service
+        run: |
+          docker run --detach --name zelyra-webdav-acceptance --publish 127.0.0.1:8081:8081 \
+            --mount type=tmpfs,destination=/data \
+            rclone/rclone@sha256:34c729127386abec1c610b2aa024e39b4498dc2b4a72a0798ae21fbdc1b0493b \
+            serve webdav /data --addr :8081 --baseurl dav --user tenant --pass accept-pass-197
+          curl --silent --show-error --fail --user tenant:accept-pass-197 --output /dev/null \
+            --retry 30 --retry-connrefused --retry-delay 1 --retry-max-time 30 \
+            http://127.0.0.1:8081/dav/
+      - name: Verify WebDAV tenant FileRef round trip
+        env:
+          ZELYRA_TEST_WEBDAV_ENDPOINT: http://127.0.0.1:8081/dav/
+          ZELYRA_TEST_WEBDAV_USERNAME: tenant
+          ZELYRA_TEST_WEBDAV_PASSWORD: accept-pass-197
+          ZELYRA_TEST_WEBDAV_ROOT: /zelyra
+        run: cargo test --locked -p zelyra-web file_storage::webdav::tests::webdav_backend_roundtrips_verified_tenant_files -- --ignored --exact --nocapture
+      - name: Remove local WebDAV acceptance service
+        if: always()
+        run: docker rm --force zelyra-webdav-acceptance || true
       - name: Wait for local S3-compatible service
         run: curl --silent --show-error --output /dev/null --retry 30 --retry-connrefused --retry-delay 2 --retry-max-time 60 http://127.0.0.1:9090/
       - name: Verify S3 FileRef contract against a local provider
