@@ -21,6 +21,9 @@ zelyra-web = { path = "../web" }
 [workspace]
 members = ["."]
 
+[patch.crates-io]
+russh-sftp = { path = "../vendor/russh-sftp" }
+
 [[bin]]
 name = "lexer_parser"
 path = "fuzz_targets/lexer_parser.rs"
