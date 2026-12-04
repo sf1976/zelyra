@@ -160,8 +160,13 @@ public-only host transport. Provider responses are bounded and failure details
 are redacted. Mock tests verify distinct provider selection for two trusted
 tenants without contacting providers. API requests also carry the opaque
 outbox event ID as Mailjet `CustomID` or Mandrill metadata for future
-correlation; mocked tests verify the request fields. Webhook event ingestion
-remains open. A database-backed HTTP acceptance test
+correlation; mocked tests verify the request fields. Mandrill has a configured
+HTTPS callback route with HMAC signature verification, exact tenant/account/
+recipient correlation, replay idempotency, and payload-free delivery status.
+Its database-backed HTTP acceptance passes locally on MariaDB and PostgreSQL,
+including invalid signatures and cross-tenant callback rejection. Mailjet
+callbacks remain unsupported because its documented callback authentication is
+not a signature. A database-backed HTTP acceptance test
 now passes locally on MariaDB 11.4.13 and PostgreSQL 16.15: it checks
 tenant-specific role grants and immediate revocation, denial before enqueue,
 selection between two accounts for one tenant, a distinct account for a second
@@ -175,8 +180,8 @@ passes locally on MariaDB 11.4.13 and PostgreSQL 16.15; the PR CI rerun is
 pending. A separate `POST /__zelyra/mail/delivery/{event_id}/retry` route
 requires `mail.delivery.retry`; live acceptance on both databases verifies
 audit, immediate permission denial, tenant isolation, and retry of exhausted
-events only. Provider acceptance, signed delivery webhooks, graphical
-administration and broad acceptance remain open; see
+events only. Real provider acceptance, Mailjet callback support, callback
+retention, graphical administration and broad acceptance remain open; see
 [email scope](release-plans/1.9.7-email.en.md).
 
 **1.9.7 global CLI roles:** Global NULL grants are isolated from local rows,

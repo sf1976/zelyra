@@ -4508,12 +4508,14 @@ dependencies = [
 name = "zelyra-runtime"
 version = "1.9.6"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "chrono-tz",
  "mime",
  "num-bigint 0.4.8",
  "pulldown-cmark",
  "rand_core 0.6.4",
+ "ring",
  "rustls",
  "serde_json",
  "sha2 0.10.9",

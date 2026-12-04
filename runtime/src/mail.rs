@@ -1,9 +1,62 @@
 use crate::{HostHttpResponse, HostServices, MailPolicy, NetworkPolicy, RuntimeError, Value};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use ring::hmac;
+use std::collections::BTreeMap;
 use zelyra_ast::Span;
 use zelyra_mail::{MailAttachment, MailMessage, SmtpClient, SmtpConfig, SmtpSecurity};
 use zeroize::Zeroize;
 
 type DecodedAttachment = (String, String, Vec<u8>);
+
+/// Verify a Mailchimp Transactional (Mandrill) webhook signature.
+///
+/// Mandrill signs the exact configured callback URL followed by every
+/// URL-decoded form key and value in key order. The callback URL is therefore
+/// supplied from trusted server configuration, never reconstructed from the
+/// incoming Host header or request target.
+pub fn verify_mandrill_webhook_signature(
+    configured_webhook_url: &str,
+    form_body: &str,
+    signature_base64: &str,
+    signing_key: &str,
+) -> bool {
+    if configured_webhook_url.len() > 2048
+        || !configured_webhook_url.starts_with("https://")
+        || configured_webhook_url.contains(['#', '\r', '\n'])
+        || form_body.len() > 2 * 1024 * 1024
+        || signing_key.is_empty()
+        || signing_key.len() > 512
+        || signature_base64.len() > 128
+    {
+        return false;
+    }
+    let parameters = url::form_urlencoded::parse(form_body.as_bytes())
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect::<Vec<_>>();
+    if parameters.is_empty() || parameters.len() > 32 {
+        return false;
+    }
+    let mut sorted = BTreeMap::new();
+    for (key, value) in parameters {
+        if sorted.insert(key, value).is_some() {
+            return false;
+        }
+    }
+    if !sorted.contains_key("mandrill_events") {
+        return false;
+    }
+    let mut signed = configured_webhook_url.as_bytes().to_vec();
+    for (key, value) in sorted {
+        signed.extend_from_slice(key.as_bytes());
+        signed.extend_from_slice(value.as_bytes());
+    }
+    let Ok(signature) = BASE64.decode(signature_base64) else {
+        return false;
+    };
+    let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, signing_key.as_bytes());
+    hmac::verify(&key, &signed, &signature).is_ok()
+}
 
 pub fn supports_mail_outbox_database(database_url: &str) -> bool {
     database_url.starts_with("mariadb://")
@@ -636,6 +689,43 @@ mod tests {
 
     type CapturedRequest = (String, Vec<(String, String)>, Vec<u8>);
 
+    #[test]
+    fn mandrill_webhook_signature_verifies_decoded_sorted_form_fields() {
+        let webhook_url = "https://mail.example.test/__zelyra/mail/webhooks/mandrill";
+        let signing_key = "operator-controlled-webhook-key";
+        let body = "opaque=ab%2Bcd&mandrill_events=%5B%7B%22event%22%3A%22send%22%7D%5D";
+        let mut canonical = webhook_url.as_bytes().to_vec();
+        canonical.extend_from_slice(b"mandrill_events[{\"event\":\"send\"}]");
+        canonical.extend_from_slice(b"opaqueab+cd");
+        let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, signing_key.as_bytes());
+        let signature = BASE64.encode(hmac::sign(&key, &canonical).as_ref());
+
+        assert!(verify_mandrill_webhook_signature(
+            webhook_url,
+            body,
+            &signature,
+            signing_key,
+        ));
+        assert!(!verify_mandrill_webhook_signature(
+            "https://other.example.test/__zelyra/mail/webhooks/mandrill",
+            body,
+            &signature,
+            signing_key,
+        ));
+        assert!(!verify_mandrill_webhook_signature(
+            webhook_url,
+            "mandrill_events=%5B%5D&mandrill_events=%5B%5D",
+            &signature,
+            signing_key,
+        ));
+        assert!(!verify_mandrill_webhook_signature(
+            webhook_url,
+            "opaque=ab%2Bcd",
+            &signature,
+            signing_key,
+        ));
+    }
+
     #[derive(Default)]
     struct ApiTestHost {
         request: Mutex<Option<CapturedRequest>>,
@@ -885,6 +975,8 @@ mod tests {
                     password: Some(password.into()),
                     ca_certificate_pem: None,
                     from: from.into(),
+                    mandrill_webhook_url: None,
+                    mandrill_webhook_key: None,
                 }
             };
         let mut policy = MailPolicy::default();

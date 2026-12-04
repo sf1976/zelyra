@@ -175,6 +175,8 @@ from = "Firma <mail@example.test>"
 tenant_id = 9
 provider = "mandrill"
 api_key = "mailchimp-transactional-api-key-ersetzen"
+mandrill_webhook_url = "https://mail.example.test/__zelyra/mail/webhooks/mandrill"
+mandrill_webhook_key = "mandrill-webhook-signierschluessel-ersetzen"
 from = "Firma <mail@example.test>"
 ```
 
@@ -194,9 +196,32 @@ Mailjet-`CustomID` oder im Mandrill-Feld
 Nachrichten-Payload und bestätigt selbst keine Empfängerzustellung. Siehe die
 Anbieterdokumentation zu [Mailjet Custom IDs](https://dev.mailjet.com/docs/email-api/send-api-v31/tag-email-messages)
 und [Mailchimp-Transactional-Metadaten](https://mailchimp.com/developer/transactional/docs/tags-metadata/).
+Das Callback-Verfahren steht in der Dokumentation zu
+[Mailchimp-Transactional-Webhooks](https://mailchimp.com/developer/transactional/guides/track-respond-activity-webhooks/).
+Mailjet empfiehlt HTTPS mit Basic-Authentifizierung für Callbacks
+([Webhook-Überblick](https://dev.mailjet.com/docs/email-api/webhooks/webhooks-overview));
+Zelyra nimmt diese unsignierten Callbacks nicht an.
 
-Aktuell gilt eine erfolgreiche Annahmeantwort des Anbieters als erfolgreicher
-Outbox-Versuch. Daraus wird keine spätere Zustellung oder Bounce abgeleitet.
+Der Outbox-Status `delivered` bedeutet, dass der Anbieter den Sendeversuch
+angenommen hat; er beweist keine Zustellung beim Empfänger. Für Mailchimp
+Transactional (Mandrill) können `mandrill_webhook_url` und
+`mandrill_webhook_key` gemeinsam konfiguriert werden. Registriere exakt diese
+HTTPS-URL bei Mandrill, einschließlich eines etwaigen Query-Strings. Der
+Schlüssel stammt aus der Webhook-Konfiguration und ist getrennt von `api_key`;
+er wird redigiert und beim Freigeben des Kontospeichers überschrieben. Der feste
+Callback `POST /__zelyra/mail/webhooks/mandrill` prüft
+`X-Mandrill-Signature` anhand der konfigurierten URL und der URL-dekodierten
+Form-Felder nach Mandrills HMAC-SHA1-Verfahren. Der eingehende Host-Header wird
+nicht als URL-Grundlage verwendet. Requests sind auf 1 MiB und Batches auf
+1.000 Ereignisse begrenzt. Gespeichert werden nur finale Ereignisse
+`delivered`, `hard_bounce`/`soft_bounce`, `reject` und `spam` samt Anbieterzeit.
+Die Korrelation über `metadata.zelyra_outbox_event_id` prüft Tenant, Konto und
+Empfänger; Wiederholungen sind idempotent. Ereignis-Payload und Empfängeradresse
+werden nicht in die Provider-Ereignistabelle kopiert. Nach einem Upgrade einer
+bestehenden Outbox führe `zelyra outbox setup main.zyl` erneut aus, damit die
+Tabelle angelegt wird. Mailjet-Callbacks werden nicht angenommen, weil Mailjet
+keine signierten Requests dafür bereitstellt.
+
 Eine tenant-autorisierte, payloadfreie Zustellübersicht ist unter
 `GET /__zelyra/mail/delivery` verfügbar, wenn das Projekt tenant-scoped Tabellen
 und eine `auth`-Route mit Audit-Tabelle definiert. Weise der Tenant-Rolle
@@ -204,12 +229,14 @@ und eine `auth`-Route mit Audit-Tabelle definiert. Weise der Tenant-Rolle
 `tenant_id` oder den Header `X-Zelyra-Tenant`; Zelyra prüft die aktive
 Mitgliedschaft vor der Abfrage. `limit` ist standardmäßig 50 und auf 1..100
 begrenzt; `offset` ist standardmäßig 0 und auf 1.000.000 begrenzt. Die Antwort
-enthält nur Ereignis-ID, Outbox-Status, Versuchszahl und Zeitstempel; Empfänger,
+enthält nur Ereignis-ID, Outbox-Status, Versuchszahl, Provider-Callbackstatus
+und Zeitstempel; Empfänger,
 Betreff, Nachrichtentext, Anhänge und Anbieterehlertexte fehlen. Erfolgreiche
 Abrufe werden als `mail.delivery.view` in der konfigurierten Audit-Tabelle
-protokolliert. Jede Antwort nutzt `Cache-Control: no-store`. Der Status
-`delivered` bedeutet, dass der Worker einen erfolgreichen Anbieterversuch
-gespeichert hat; er belegt keine endgültige Zustellung beim Empfänger. Diese
+protokolliert. Jede Antwort nutzt `Cache-Control: no-store`. Das Feld
+`providerStatus` erscheint erst nach einem unterstützten signierten Callback
+und unterscheidet Zustellung, Bounce, Ablehnung und Spam von der Annahme durch
+den Anbieter. Diese
 API erfordert unter PostgreSQL eine unverknüpfte Audit-Tabelle; verkettetes
 PostgreSQL-Audit wird weiterhin nicht unterstützt. Die Übersicht bleibt
 schreibgeschützt; Wiederholungen verwenden eine separate Route, eine grafische
@@ -221,8 +248,8 @@ der Audit-Tabelle und setzt den Zähler nur zurück, wenn das Ereignis erschöpf
 unverleast und diesem Tenant zugeordnet ist. Sie liefert `202` bei Einreihung
 und dasselbe `404` bei fehlender, nicht geeigneter oder fremder Ereignis-ID.
 Anschließend gilt die normale begrenzte Worker-Retry-Policy.
-Signaturprüfung und Verarbeitung von Zustell-Webhooks sowie echte Anbieterabnahme
-bleiben offen. Automatische Tests kontaktieren keine echten Anbieter-Konten.
+Echte Anbieterabnahme bleibt offen. Automatische Tests kontaktieren keine
+echten Anbieter-Konten.
 Maßgeblich sind die offiziellen Dokumente zur
 [Mailjet Send API](https://dev.mailjet.com/docs/email-api/send-api-v31/send-basic-email),
 [Mailjet-Authentifizierung](https://dev.mailjet.com/docs/email-api/email-api-overview/authentication)

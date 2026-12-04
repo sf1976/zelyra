@@ -13,6 +13,8 @@ tenant_a_name="mail-account-a-${suffix}"
 tenant_b_name="mail-account-b-${suffix}"
 subject="mail-account-authorization-${suffix}"
 session_token="mail-account-session-${suffix}"
+mandrill_webhook_url="https://mail.example.test/__zelyra/mail/webhooks/mandrill"
+mandrill_webhook_key="mandrill-webhook-test-only-${suffix}"
 temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/zelyra-mail-account-e2e.XXXXXX")"
 server_pid=""
 
@@ -65,7 +67,8 @@ cleanup() {
         kill "${server_pid}" 2>/dev/null || true
         wait "${server_pid}" 2>/dev/null || true
     fi
-    sql "DELETE FROM _zelyra_outbox WHERE payload LIKE '%${subject}%';
+    sql "DELETE FROM _zelyra_mail_delivery_events WHERE outbox_event_id IN (SELECT event_id FROM _zelyra_outbox WHERE payload LIKE '%${subject}%');
+DELETE FROM _zelyra_outbox WHERE payload LIKE '%${subject}%';
 DELETE FROM auth_sessions WHERE user_id IN (SELECT id FROM users WHERE email = '${email}');
 DELETE FROM role_permissions WHERE role = 'mail_account_operator';
 DELETE FROM user_roles WHERE role = 'mail_account_operator';
@@ -236,10 +239,10 @@ cat >"${temp_dir}/project/secrets/mail-accounts.toml" <<'TOML'
 [[accounts]]
 tenant_id = 1
 account_id = "billing"
-host = "smtp-a.example.test"
-security = "starttls"
-username = "tenant-a-user"
-password = "test-placeholder-only"
+provider = "mandrill"
+api_key = "mandrill-api-placeholder-only"
+mandrill_webhook_url = "MANDRILL_WEBHOOK_URL"
+mandrill_webhook_key = "MANDRILL_WEBHOOK_KEY"
 from = "billing@example.test"
 
 [[accounts]]
@@ -266,7 +269,7 @@ chmod 600 "${temp_dir}/project/secrets/mail-accounts.toml"
 
 export DATABASE_URL="${database_url}"
 export ZELYRA_MAIL_ACCOUNTS_FILE="${temp_dir}/project/secrets/mail-accounts.toml"
-echo "[1/8] create tenant, role, session and outbox schema"
+echo "[1/9] create tenant, role, session and outbox schema"
 "${zelyra_bin}" db setup "${temp_dir}/project/main.zyl"
 "${zelyra_bin}" outbox setup "${temp_dir}/project/main.zyl"
 token_hash="$(python3 - "${session_token}" <<'PY'
@@ -289,17 +292,20 @@ SELECT id, '${token_hash}', '2099-01-01 00:00:00' FROM users WHERE email = '${em
 tenant_a="$(sql "SELECT id FROM tenants WHERE name = '${tenant_a_name}'" | tr -d '[:space:]')"
 tenant_b="$(sql "SELECT id FROM tenants WHERE name = '${tenant_b_name}'" | tr -d '[:space:]')"
 [[ -n "${tenant_a}" && -n "${tenant_b}" && "${tenant_a}" != "${tenant_b}" ]]
-python3 - "${temp_dir}/project/secrets/mail-accounts.toml" "${tenant_a}" "${tenant_b}" <<'PY'
+python3 - "${temp_dir}/project/secrets/mail-accounts.toml" "${tenant_a}" "${tenant_b}" \
+    "${mandrill_webhook_url}" "${mandrill_webhook_key}" <<'PY'
 from pathlib import Path
 import sys
 path = Path(sys.argv[1])
 text = path.read_text(encoding="utf-8").replace("tenant_id = 1", f"tenant_id = {sys.argv[2]}", 1)
 text = text.replace("tenant_id = 2", f"tenant_id = {sys.argv[3]}", 1)
 text = text.replace("tenant_id = 1", f"tenant_id = {sys.argv[2]}", 1)
+text = text.replace("MANDRILL_WEBHOOK_URL", sys.argv[4])
+text = text.replace("MANDRILL_WEBHOOK_KEY", sys.argv[5])
 path.write_text(text, encoding="utf-8")
 PY
 
-echo "[2/8] start the server with tenant-bound accounts"
+echo "[2/9] start the server with tenant-bound accounts"
 "${zelyra_bin}" serve "${temp_dir}/project/main.zyl" "${address}" >"${temp_dir}/server.log" 2>&1 &
 server_pid=$!
 for _ in $(seq 1 40); do
@@ -339,12 +345,49 @@ retry_status() {
         "${base_url}/__zelyra/mail/delivery/${event_id}/retry?tenant_id=${tenant_id}"
 }
 
-echo "[3/8] reject a tenant with no role permission"
+prepare_mandrill_callback() {
+    local event_id="$1"
+    python3 - "${temp_dir}" "${event_id}" "${mandrill_webhook_url}" \
+        "${mandrill_webhook_key}" <<'PY'
+import base64, hashlib, hmac, json, sys, time
+from pathlib import Path
+from urllib.parse import urlencode
+directory, event_id, callback_url, key = sys.argv[1:]
+events = json.dumps([{
+    "event": "delivered",
+    "ts": int(time.time()),
+    "msg": {
+        "email": "customer@example.test",
+        "metadata": {"zelyra_outbox_event_id": event_id},
+    },
+}], separators=(",", ":"))
+form = urlencode({"mandrill_events": events})
+canonical = callback_url + "mandrill_events" + events
+signature = base64.b64encode(
+    hmac.new(key.encode(), canonical.encode(), hashlib.sha1).digest()
+).decode()
+Path(directory, "webhook.form").write_text(form, encoding="ascii")
+Path(directory, "webhook.signature").write_text(signature, encoding="ascii")
+PY
+}
+
+mandrill_webhook_status() {
+    local signature="$1"
+    curl --silent --show-error --output "${temp_dir}/webhook.json" \
+        --dump-header "${temp_dir}/webhook.headers" \
+        --write-out '%{http_code}' --request POST \
+        --header 'Content-Type: application/x-www-form-urlencoded' \
+        --header "X-Mandrill-Signature: ${signature}" \
+        --data-binary "@${temp_dir}/webhook.form" \
+        "${base_url}/__zelyra/mail/webhooks/mandrill"
+}
+
+echo "[3/9] reject a tenant with no role permission"
 status="$(request_status "${tenant_b}")"
 [[ "${status}" == "403" ]]
 [[ "$(sql "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%${subject}%'" | tr -d '[:space:]')" == "0" ]]
 
-echo "[4/8] allow the authorized tenant and bind the selected provider account"
+echo "[4/9] allow the authorized tenant and bind the selected provider account"
 sql "INSERT INTO user_roles (user_id, tenant_id, role) SELECT id, ${tenant_b}, 'mail_account_operator' FROM users WHERE email = '${email}'; INSERT INTO role_permissions (tenant_id, role, permission) VALUES (${tenant_b}, 'mail_account_operator', 'billing.email.send')" >/dev/null
 status="$(request_status "${tenant_a}")"
 if [[ "${status}" != "200" ]]; then
@@ -367,11 +410,11 @@ other_queued="$(sql "SELECT payload FROM _zelyra_outbox WHERE payload LIKE '%${s
 [[ "${other_queued}" == *"\"tenant_id\":${tenant_b}"* ]]
 [[ "${other_queued}" == *"\"account_id\":\"other\""* ]]
 
-echo "[5/8] deny the mail delivery overview without its tenant permission"
+echo "[5/9] deny the mail delivery overview without its tenant permission"
 status="$(overview_status "${tenant_a}")"
 [[ "${status}" == "403" ]]
 
-echo "[6/8] list payload-free delivery status only for the selected tenant and audit access"
+echo "[6/9] list payload-free delivery status only for the selected tenant and audit access"
 sql "INSERT INTO role_permissions (tenant_id, role, permission) VALUES (${tenant_a}, 'mail_account_operator', 'mail.delivery.view'), (${tenant_b}, 'mail_account_operator', 'mail.delivery.view')" >/dev/null
 status="$(overview_status "${tenant_a}")"
 if [[ "${status}" != "200" ]]; then
@@ -386,7 +429,7 @@ from pathlib import Path
 data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 assert data["total"] == 2, data
 assert len(data["events"]) == 2, data
-assert all({"id", "status", "attempts", "createdAt", "availableAt", "deliveredAt", "exhaustedAt"} == set(event) for event in data["events"]), data
+assert all({"id", "status", "attempts", "createdAt", "availableAt", "deliveredAt", "providerStatus", "providerStatusAt", "exhaustedAt"} == set(event) for event in data["events"]), data
 serialized = json.dumps(data)
 assert set(data) == {"total", "offset", "events"}
 for private in ("customer@example.test", sys.argv[2], "Transactional account authorization acceptance"):
@@ -415,15 +458,48 @@ PY
 [[ "$(sql "SELECT COUNT(*) FROM auth_audit_log WHERE event = 'mail.delivery.view' AND details LIKE '%tenant_id=${tenant_a}%'" | tr -d '[:space:]')" == "1" ]]
 [[ "$(sql "SELECT COUNT(*) FROM auth_audit_log WHERE event = 'mail.delivery.view' AND details LIKE '%tenant_id=${tenant_b}%'" | tr -d '[:space:]')" == "1" ]]
 
-echo "[7/8] requeue an exhausted mail event only for its verified tenant and audit the request"
+echo "[7/9] accept signed Mandrill callbacks once and bind them to their account and recipient"
 if [[ "${db_scheme}" == postgres* ]]; then
     tenant_json="payload::jsonb ->> 'tenant_id'"
+    account_json="payload::jsonb ->> 'account_id'"
 else
     tenant_json="JSON_UNQUOTE(JSON_EXTRACT(payload, '$.tenant_id'))"
+    account_json="JSON_UNQUOTE(JSON_EXTRACT(payload, '$.account_id'))"
 fi
 event_a="$(sql "SELECT event_id FROM _zelyra_outbox WHERE event_type = 'zelyra.mail.send' AND ${tenant_json} = '${tenant_a}' ORDER BY created_at LIMIT 1" | tr -d '[:space:]')"
 event_b="$(sql "SELECT event_id FROM _zelyra_outbox WHERE event_type = 'zelyra.mail.send' AND ${tenant_json} = '${tenant_b}' ORDER BY created_at LIMIT 1" | tr -d '[:space:]')"
 [[ -n "${event_a}" && -n "${event_b}" ]]
+mandrill_event="$(sql "SELECT event_id FROM _zelyra_outbox WHERE event_type = 'zelyra.mail.send' AND ${tenant_json} = '${tenant_a}' AND ${account_json} = 'billing' ORDER BY created_at LIMIT 1" | tr -d '[:space:]')"
+[[ -n "${mandrill_event}" ]]
+prepare_mandrill_callback "${mandrill_event}"
+status="$(mandrill_webhook_status invalid-signature)"
+[[ "${status}" == "401" ]]
+signature="$(cat "${temp_dir}/webhook.signature")"
+status="$(mandrill_webhook_status "${signature}")"
+[[ "${status}" == "200" ]]
+status="$(mandrill_webhook_status "${signature}")"
+[[ "${status}" == "200" ]]
+[[ "$(sql "SELECT COUNT(*) FROM _zelyra_mail_delivery_events WHERE outbox_event_id = '${mandrill_event}'" | tr -d '[:space:]')" == "1" ]]
+prepare_mandrill_callback "${event_b}"
+signature="$(cat "${temp_dir}/webhook.signature")"
+status="$(mandrill_webhook_status "${signature}")"
+[[ "${status}" == "200" ]]
+grep -q '"accepted":0' "${temp_dir}/webhook.json"
+status="$(overview_status "${tenant_a}")"
+[[ "${status}" == "200" ]]
+python3 - "${temp_dir}/overview.json" "${mandrill_event}" <<'PY'
+import json, sys
+from pathlib import Path
+data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+event = next(event for event in data["events"] if event["id"] == sys.argv[2])
+assert event["providerStatus"] == "delivered", event
+assert event["providerStatusAt"], event
+PY
+status="$(overview_status "${tenant_b}")"
+[[ "${status}" == "200" ]]
+! grep -q '"providerStatus":"delivered"' "${temp_dir}/overview.json"
+
+echo "[8/9] requeue an exhausted mail event only for its verified tenant and audit the request"
 if [[ "${db_scheme}" == postgres* ]]; then
     sql "UPDATE _zelyra_outbox SET exhausted_at = CURRENT_TIMESTAMP, attempts = 8, last_error = 'attempt_limit' WHERE event_id IN ('${event_a}', '${event_b}')" >/dev/null
 else
@@ -453,7 +529,7 @@ sql "DELETE FROM role_permissions WHERE tenant_id = ${tenant_a} AND role = 'mail
 status="$(retry_status "${tenant_a}" "${event_a}")"
 [[ "${status}" == "403" ]]
 
-echo "[8/8] reject a forged cross-tenant account and immediately honor role revocation"
+echo "[9/9] reject a forged cross-tenant account and immediately honor role revocation"
 status="$(request_status "${tenant_b}")"
 if [[ "${status}" != "500" ]]; then
     echo "error: tenant without the selected SMTP account returned HTTP ${status}" >&2

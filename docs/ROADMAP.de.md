@@ -175,9 +175,14 @@ den Public-only-Hosttransport. Anbieterantworten sind begrenzt, Fehlerdetails
 redigiert. Mocktests prüfen unterschiedliche Anbieter für zwei verifizierte
 Mandanten, ohne Anbieter zu kontaktieren. API-Anfragen übertragen außerdem die
 opake Outbox-Ereignis-ID als Mailjet-`CustomID` oder Mandrill-Metadatum zur
-späteren Korrelation; Mocktests prüfen diese Request-Felder. Webhook-Ereignisse
-werden weiterhin nicht verarbeitet. Ein datenbankgestützter HTTP-
-Abnahmetest besteht lokal mit MariaDB 11.4.13 und PostgreSQL 16.15: Er prüft
+späteren Korrelation; Mocktests prüfen diese Request-Felder. Mandrill besitzt
+eine konfigurierte HTTPS-Callback-Route mit HMAC-Signaturprüfung, genauer
+Tenant-/Konto-/Empfängerzuordnung, idempotenter Wiederholung und payloadfreiem
+Zustellstatus. Die datenbankgestützte HTTP-Abnahme besteht lokal auf MariaDB
+und PostgreSQL, einschließlich ungültiger Signaturen und Ablehnung
+tenantfremder Callbacks. Mailjet-Callbacks bleiben mangels dokumentierter
+Request-Signatur nicht unterstützt. Ein datenbankgestützter HTTP-Abnahmetest
+besteht lokal mit MariaDB 11.4.13 und PostgreSQL 16.15: Er prüft
 mandantenspezifische Rollen und sofortigen Widerruf, Ablehnung vor dem Einreihen,
 die Auswahl zwischen zwei Konten eines Mandanten, ein anderes Konto für einen
 zweiten Mandanten, kontenübergreifende Ablehnung sowie Mandanten- und Konto-ID
@@ -191,8 +196,9 @@ besteht lokal mit MariaDB 11.4.13 und PostgreSQL 16.15; die erneute PR-CI läuft
 noch aus. Die separate Route `POST /__zelyra/mail/delivery/{event_id}/retry`
 verlangt `mail.delivery.retry`; Live-Abnahmen auf beiden Datenbanken prüfen
 Audit, sofortige Rechteprüfung, Tenant-Isolation und Wiederholungen ausschließlich
-erschöpfter Ereignisse. Anbieterabnahme, signierte Zustell-Webhooks, grafische
-Verwaltung und breite Abnahme bleiben offen; siehe
+erschöpfter Ereignisse. Echte Anbieterabnahme, Mailjet-Callbacks, Aufbewahrung
+der Callback-Ereignisse, grafische Verwaltung und breite Abnahme bleiben offen;
+siehe
 [E-Mail-Umfang](release-plans/1.9.7-email.de.md).
 
 **1.9.7 globale CLI-Rollen:** Globale NULL-Vergaben sind von lokalen

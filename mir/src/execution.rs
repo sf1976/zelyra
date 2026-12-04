@@ -6838,6 +6838,8 @@ fn main() -> Int {
                     password: Some("secret".into()),
                     ca_certificate_pem: None,
                     from: "billing@example.test".into(),
+                    mandrill_webhook_url: None,
+                    mandrill_webhook_key: None,
                 },
             )]),
         );

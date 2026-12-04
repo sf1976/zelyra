@@ -312,6 +312,7 @@ mod step_budget;
 pub use mail::{
     is_safe_email_account_id, prepare_mail_queue_query, prepare_mail_queue_query_for_account,
     prepare_mail_queue_query_for_tenant, supports_mail_outbox_database,
+    verify_mandrill_webhook_signature,
 };
 pub use markdown::{markdown_toc, render_markdown};
 pub use operators::{evaluate_binary_value, evaluate_unary_value, index_collection_value};

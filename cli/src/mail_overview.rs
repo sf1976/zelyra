@@ -106,6 +106,8 @@ pub(super) fn api_route(
                             "createdAt": event.created_at,
                             "availableAt": event.available_at,
                             "deliveredAt": event.delivered_at,
+                            "providerStatus": event.provider_status,
+                            "providerStatusAt": event.provider_status_at,
                             "exhaustedAt": event.exhausted_at,
                         })
                     })

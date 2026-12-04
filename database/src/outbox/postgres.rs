@@ -40,6 +40,22 @@ pub(super) fn ensure(database_url: &str) -> Result<(), DatabaseError> {
         "CREATE INDEX IF NOT EXISTS idx_zelyra_outbox_pending ON _zelyra_outbox (delivered_at, available_at, created_at)",
         Vec::new(),
     )?;
+    execute_query(
+        database_url,
+        "CREATE TABLE IF NOT EXISTS _zelyra_mail_delivery_events (\
+            fingerprint CHAR(64) PRIMARY KEY, \
+            outbox_event_id VARCHAR(128) NOT NULL, \
+            event_status VARCHAR(16) NOT NULL, \
+            event_at TIMESTAMPTZ(6) NOT NULL, \
+            received_at TIMESTAMPTZ(6) NOT NULL DEFAULT CURRENT_TIMESTAMP\
+        )",
+        Vec::new(),
+    )?;
+    execute_query(
+        database_url,
+        "CREATE INDEX IF NOT EXISTS idx_zelyra_mail_delivery_event ON _zelyra_mail_delivery_events (outbox_event_id, event_at)",
+        Vec::new(),
+    )?;
     Ok(())
 }
 
@@ -456,6 +472,51 @@ pub(super) fn requeue_tenant_mail(
     })
 }
 
+pub(super) fn record_mandrill_delivery_events(
+    database_url: &str,
+    events: &[MandrillDeliveryEvent],
+) -> Result<usize, DatabaseError> {
+    with_decision_transaction(database_url, |transaction| {
+        let mut matched = 0;
+        for event in events {
+            let result = transaction.execute(&Query {
+                sql: format!(
+                    "SELECT event_type, \
+                     COALESCE(payload::jsonb ->> 'tenant_id', ''), \
+                     COALESCE(payload::jsonb ->> 'account_id', 'default'), \
+                     COALESCE(payload::jsonb ->> 'to', '') \
+                     FROM {TABLE} WHERE event_id = :event_id FOR UPDATE"
+                ),
+                params: vec![(
+                    "event_id".into(),
+                    QueryValue::String(event.event_id.clone()),
+                )],
+            })?;
+            let Some(row) = result.rows.first() else {
+                continue;
+            };
+            if row.len() != 4
+                || row[0] != "zelyra.mail.send"
+                || row[1] != event.tenant_id.to_string()
+                || row[2] != event.account_id
+                || !row[3].eq_ignore_ascii_case(&event.recipient)
+            {
+                continue;
+            }
+            transaction.execute(&Query {
+                sql: "INSERT INTO _zelyra_mail_delivery_events \
+                    (fingerprint, outbox_event_id, event_status, event_at) \
+                    VALUES (:fingerprint, :event_id, :status, :event_at) \
+                    ON CONFLICT (fingerprint) DO NOTHING"
+                    .into(),
+                params: mandrill_delivery_event_params(event),
+            })?;
+            matched += 1;
+        }
+        Ok(matched)
+    })
+}
+
 pub(super) fn inspect(
     database_url: &str,
     limit: usize,
@@ -527,7 +588,14 @@ pub(super) fn inspect(
          CASE WHEN event_type = 'zelyra.schedule.command' THEN LEFT(COALESCE(payload::jsonb ->> 'schedule_name', ''), 128) ELSE '' END AS schedule_name, \
          CASE WHEN event_type = 'zelyra.schedule.command' THEN LEFT(COALESCE(payload::jsonb ->> 'scheduled_at', ''), 32) ELSE '' END AS scheduled_at, \
          CASE WHEN event_type = 'zelyra.mail.send' THEN LEFT(COALESCE(payload::jsonb ->> 'to', ''), 254) ELSE '' END AS recipient, \
-         CASE WHEN event_type = 'zelyra.mail.send' THEN LEFT(COALESCE(payload::jsonb #>> '{{attachments,0,filename}}', ''), 255) ELSE '' END AS attachment_name \
+         CASE WHEN event_type = 'zelyra.mail.send' THEN LEFT(COALESCE(payload::jsonb #>> '{{attachments,0,filename}}', ''), 255) ELSE '' END AS attachment_name, \
+         COALESCE((SELECT event_status FROM _zelyra_mail_delivery_events \
+           WHERE outbox_event_id = {TABLE}.event_id \
+           ORDER BY event_at DESC, received_at DESC, fingerprint DESC LIMIT 1), '') AS provider_status, \
+         COALESCE(TO_CHAR((SELECT event_at FROM _zelyra_mail_delivery_events \
+           WHERE outbox_event_id = {TABLE}.event_id \
+           ORDER BY event_at DESC, received_at DESC, fingerprint DESC LIMIT 1) AT TIME ZONE 'UTC', \
+           'YYYY-MM-DD HH24:MI:SS.US'), '') AS provider_status_at \
          FROM {TABLE}{where_clause} ORDER BY created_at DESC, event_id DESC LIMIT :limit OFFSET :offset"
     );
     params.extend([
@@ -539,7 +607,7 @@ pub(super) fn inspect(
         .rows
         .into_iter()
         .map(|row| {
-            if row.len() != 15 {
+            if row.len() != 17 {
                 return Err(error("database returned an invalid outbox inspection row"));
             }
             validate_event_id(&row[0])?;
@@ -565,6 +633,8 @@ pub(super) fn inspect(
                 scheduled_at: safe_schedule_time(&row[12]),
                 recipient: (!row[13].is_empty()).then(|| row[13].clone()),
                 attachment_name: (!row[14].is_empty()).then(|| row[14].clone()),
+                provider_status: (!row[15].is_empty()).then(|| row[15].clone()),
+                provider_status_at: (!row[16].is_empty()).then(|| row[16].clone()),
             })
         })
         .collect::<Result<Vec<_>, _>>()?;

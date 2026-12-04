@@ -686,6 +686,8 @@ fn project_mail_policy_loads_private_tenant_accounts_without_secret_debug_output
             "tenant_id = 10\n",
             "provider = \"mandrill\"\n",
             "api_key = \"mandrill-test-secret\"\n",
+            "mandrill_webhook_url = \"https://mail.example.test/__zelyra/mail/webhooks/mandrill?tenant=10\"\n",
+            "mandrill_webhook_key = \"mandrill-webhook-test-secret\"\n",
             "from = \"Ten <mail@example.test>\"\n",
         ),
     )
@@ -707,6 +709,21 @@ fn project_mail_policy_loads_private_tenant_accounts_without_secret_debug_output
         .unwrap()
         .unwrap();
     assert_eq!(policy.tenant_accounts.len(), 4);
+    let mandrill = policy
+        .tenant_accounts
+        .get(&10)
+        .unwrap()
+        .get("default")
+        .unwrap();
+    assert_eq!(
+        mandrill.mandrill_webhook_url.as_deref(),
+        Some("https://mail.example.test/__zelyra/mail/webhooks/mandrill?tenant=10")
+    );
+    assert_eq!(
+        mandrill.mandrill_webhook_key.as_deref(),
+        Some("mandrill-webhook-test-secret")
+    );
+    assert!(!format!("{mandrill:?}").contains("mandrill-webhook-test-secret"));
     let seven = policy
         .tenant_accounts
         .get(&7)
@@ -794,6 +811,23 @@ fn project_mail_policy_loads_private_tenant_accounts_without_secret_debug_output
         } else {
             env::remove_var(key);
         }
+    }
+}
+
+#[test]
+fn mandrill_webhook_url_is_https_and_uses_the_fixed_callback_route() {
+    let path = "/__zelyra/mail/webhooks/mandrill";
+    assert!(validate_mandrill_webhook_url(&format!("https://mail.example.test{path}")).is_ok());
+    for invalid in [
+        format!("http://mail.example.test{path}"),
+        format!("https://user:password@mail.example.test{path}"),
+        "https://mail.example.test/other".to_owned(),
+        format!("https://mail.example.test{path}#fragment"),
+    ] {
+        assert!(
+            validate_mandrill_webhook_url(&invalid).is_err(),
+            "{invalid}"
+        );
     }
 }
 

@@ -47,6 +47,10 @@ pub struct MailAccount {
     pub password: Option<String>,
     pub ca_certificate_pem: Option<Vec<u8>>,
     pub from: String,
+    /// Exact public HTTPS callback URL registered with Mailchimp Transactional.
+    pub mandrill_webhook_url: Option<String>,
+    /// Per-webhook signing key from Mailchimp Transactional, redacted and zeroized.
+    pub mandrill_webhook_key: Option<String>,
 }
 
 impl fmt::Debug for MailAccount {
@@ -63,6 +67,14 @@ impl fmt::Debug for MailAccount {
                 &self.ca_certificate_pem.as_ref().map(|_| "<configured>"),
             )
             .field("from", &self.from)
+            .field(
+                "mandrill_webhook_url",
+                &self.mandrill_webhook_url.as_ref().map(|_| "<configured>"),
+            )
+            .field(
+                "mandrill_webhook_key",
+                &self.mandrill_webhook_key.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -74,6 +86,9 @@ impl Drop for MailAccount {
         }
         if let Some(password) = &mut self.password {
             zeroize::Zeroize::zeroize(password);
+        }
+        if let Some(key) = &mut self.mandrill_webhook_key {
+            zeroize::Zeroize::zeroize(key);
         }
     }
 }

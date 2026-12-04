@@ -6444,6 +6444,8 @@ fn tenant_mail_delivery_requires_matching_verified_tenant_and_selects_its_accoun
         password: Some("smtp-secret".into()),
         ca_certificate_pem: None,
         from: from.into(),
+        mandrill_webhook_url: None,
+        mandrill_webhook_key: None,
     };
     let mut policy = MailPolicy::default();
     policy.tenant_accounts = HashMap::from([

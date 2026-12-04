@@ -66,6 +66,24 @@ pub struct OutboxEventSummary {
     pub scheduled_at: Option<String>,
     pub recipient: Option<String>,
     pub attachment_name: Option<String>,
+    /// Latest signature-verified provider result, absent before a callback.
+    pub provider_status: Option<String>,
+    /// Provider event time in UTC, absent before a callback.
+    pub provider_status_at: Option<String>,
+}
+
+/// A signature-verified Mandrill delivery result correlated to its queued
+/// tenant account and recipient. The fingerprint is a SHA-256 digest of the
+/// normalized provider event identity and contains no recipient data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MandrillDeliveryEvent {
+    pub event_id: String,
+    pub tenant_id: i64,
+    pub account_id: String,
+    pub recipient: String,
+    pub status: String,
+    pub occurred_at_unix_seconds: i64,
+    pub fingerprint: String,
 }
 
 /// One bounded page of metadata; payload bodies and attachment bytes are excluded.
@@ -236,6 +254,107 @@ pub fn inspect_mail_tenant_page(
         None,
         Some(tenant_id),
     )
+}
+
+/// Store a bounded batch of authenticated Mandrill delivery results. Unknown,
+/// expired, cross-tenant, cross-account, or recipient-mismatched event IDs are
+/// ignored. Fingerprints make provider retries idempotent.
+pub fn record_mandrill_delivery_events(
+    database_url: &str,
+    events: &[MandrillDeliveryEvent],
+) -> Result<usize, DatabaseError> {
+    if events.len() > 1_000 {
+        return Err(DatabaseError {
+            message: "Mandrill webhook event batch exceeds 1000 events".into(),
+        });
+    }
+    for event in events {
+        validate_event_id(&event.event_id)?;
+        if event.tenant_id <= 0
+            || event.account_id.is_empty()
+            || event.account_id.len() > 64
+            || !event.account_id.as_bytes()[0].is_ascii_alphanumeric()
+            || !event
+                .account_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            || event.recipient.is_empty()
+            || event.recipient.len() > 254
+            || !matches!(
+                event.status.as_str(),
+                "delivered" | "bounced" | "rejected" | "spam"
+            )
+            || event.occurred_at_unix_seconds < 0
+            || event.occurred_at_unix_seconds > 253_402_300_799
+            || event.fingerprint.len() != 64
+            || !event
+                .fingerprint
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(DatabaseError {
+                message: "Mandrill webhook event is invalid".into(),
+            });
+        }
+    }
+    if crate::is_postgres_url(database_url) {
+        return postgres::record_mandrill_delivery_events(database_url, events);
+    }
+    crate::with_mariadb_transaction(database_url, |transaction| {
+        let mut matched = 0;
+        for event in events {
+            let result = transaction.execute(&Query {
+                sql: "SELECT `event_type`, \
+                    COALESCE(JSON_UNQUOTE(JSON_EXTRACT(`payload`, '$.tenant_id')), ''), \
+                    COALESCE(JSON_UNQUOTE(JSON_EXTRACT(`payload`, '$.account_id')), 'default'), \
+                    COALESCE(JSON_UNQUOTE(JSON_EXTRACT(`payload`, '$.to')), '') \
+                    FROM `_zelyra_outbox` WHERE `event_id` = :event_id FOR UPDATE"
+                    .into(),
+                params: vec![(
+                    "event_id".into(),
+                    QueryValue::String(event.event_id.clone()),
+                )],
+            })?;
+            let Some(row) = result.rows.first() else {
+                continue;
+            };
+            if row.len() != 4
+                || row[0] != "zelyra.mail.send"
+                || row[1] != event.tenant_id.to_string()
+                || row[2] != event.account_id
+                || !row[3].eq_ignore_ascii_case(&event.recipient)
+            {
+                continue;
+            }
+            transaction.execute(&Query {
+                sql: "INSERT IGNORE INTO `_zelyra_mail_delivery_events` \
+                    (`fingerprint`, `outbox_event_id`, `event_status`, `event_at`) \
+                    VALUES (:fingerprint, :event_id, :status, :event_at)"
+                    .into(),
+                params: mandrill_delivery_event_params(event),
+            })?;
+            matched += 1;
+        }
+        Ok(matched)
+    })
+}
+
+fn mandrill_delivery_event_params(event: &MandrillDeliveryEvent) -> Vec<(String, QueryValue)> {
+    vec![
+        (
+            "fingerprint".into(),
+            QueryValue::String(event.fingerprint.clone()),
+        ),
+        (
+            "event_id".into(),
+            QueryValue::String(event.event_id.clone()),
+        ),
+        ("status".into(), QueryValue::String(event.status.clone())),
+        (
+            "event_at".into(),
+            QueryValue::Timestamp(event.occurred_at_unix_seconds * 1_000),
+        ),
+    ]
 }
 
 /// Requeue one exhausted mail event only when its stored tenant binding
@@ -499,6 +618,19 @@ pub fn ensure_mariadb_outbox(database_url: &str) -> Result<(), DatabaseError> {
             Vec::new(),
         )?;
     }
+    execute_mariadb_query(
+        database_url,
+        "CREATE TABLE IF NOT EXISTS `_zelyra_mail_delivery_events` (\
+            `fingerprint` CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,\
+            `outbox_event_id` VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,\
+            `event_status` VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,\
+            `event_at` DATETIME(6) NOT NULL,\
+            `received_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
+            PRIMARY KEY (`fingerprint`),\
+            KEY `idx_zelyra_mail_delivery_event` (`outbox_event_id`, `event_at`)\
+        ) ENGINE=InnoDB",
+        Vec::new(),
+    )?;
     Ok(())
 }
 
@@ -1163,7 +1295,15 @@ fn inspect_mariadb_outbox_page_filtered(
                 ELSE '' END AS `recipient`, \
             CASE WHEN `event_type` = 'zelyra.mail.send' THEN \
                 LEFT(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(`payload`, '$.attachments[0].filename')), ''), 255) \
-                ELSE '' END AS `attachment_name` \
+                ELSE '' END AS `attachment_name`, \
+            COALESCE((SELECT `event_status` FROM `_zelyra_mail_delivery_events` \
+                WHERE `outbox_event_id` = `_zelyra_outbox`.`event_id` \
+                ORDER BY `event_at` DESC, `received_at` DESC, `fingerprint` DESC LIMIT 1), '') \
+                AS `provider_status`, \
+            COALESCE(DATE_FORMAT((SELECT `event_at` FROM `_zelyra_mail_delivery_events` \
+                WHERE `outbox_event_id` = `_zelyra_outbox`.`event_id` \
+                ORDER BY `event_at` DESC, `received_at` DESC, `fingerprint` DESC LIMIT 1), \
+                '%Y-%m-%d %H:%i:%s.%f'), '') AS `provider_status_at` \
          FROM `_zelyra_outbox`{where_clause} ORDER BY `created_at` DESC, `event_id` DESC \
          LIMIT :limit OFFSET :offset"
     );
@@ -1179,7 +1319,7 @@ fn inspect_mariadb_outbox_page_filtered(
         .rows
         .into_iter()
         .map(|row| {
-            if row.len() != 15 {
+            if row.len() != 17 {
                 return Err(DatabaseError {
                     message: "database returned an invalid outbox inspection row".into(),
                 });
@@ -1209,6 +1349,8 @@ fn inspect_mariadb_outbox_page_filtered(
                 scheduled_at: safe_schedule_time(&row[12]),
                 recipient: (!row[13].is_empty()).then(|| row[13].clone()),
                 attachment_name: (!row[14].is_empty()).then(|| row[14].clone()),
+                provider_status: (!row[15].is_empty()).then(|| row[15].clone()),
+                provider_status_at: (!row[16].is_empty()).then(|| row[16].clone()),
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -1370,6 +1512,7 @@ fn validate_lease_duration(seconds: u64) -> Result<(), DatabaseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::env;
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1725,6 +1868,107 @@ mod tests {
         );
         assert_eq!(safe_schedule_time("2026-10-17T12:01:30Z"), None);
         assert_eq!(safe_schedule_time("2026-99-99T99:99:00Z"), None);
+    }
+
+    #[test]
+    fn mandrill_delivery_events_are_tenant_bound_idempotent_and_ordered() {
+        let Ok(database_url) = env::var("ZELYRA_DB_TIMEOUT_TEST_URL") else {
+            eprintln!("skipping Mandrill outbox test: test URL is not configured");
+            return;
+        };
+        let _guard = MARIADB_OUTBOX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let event_id = format!("mandrill-{suffix}");
+        ensure_mariadb_outbox(&database_url).unwrap();
+        enqueue_mariadb_event_once(
+            &database_url,
+            &OutboxEvent::new(
+                &event_id,
+                "zelyra.mail.send",
+                &serde_json::json!({
+                    "tenant_id": 7,
+                    "account_id": "billing",
+                    "to": "buyer@example.test"
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let delivery = |status: &str, at: i64, fingerprint: char| MandrillDeliveryEvent {
+            event_id: event_id.clone(),
+            tenant_id: 7,
+            account_id: "billing".into(),
+            recipient: "buyer@example.test".into(),
+            status: status.into(),
+            occurred_at_unix_seconds: at,
+            fingerprint: format!(
+                "{:x}",
+                Sha256::digest(format!("{suffix}:{status}:{at}:{fingerprint}").as_bytes())
+            ),
+        };
+        let delivered = delivery("delivered", 1_800_000_000, 'a');
+        assert_eq!(
+            record_mandrill_delivery_events(&database_url, std::slice::from_ref(&delivered))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            record_mandrill_delivery_events(&database_url, &[delivered]).unwrap(),
+            1
+        );
+        assert_eq!(
+            record_mandrill_delivery_events(
+                &database_url,
+                &[delivery("bounced", 1_800_000_001, 'b')]
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            record_mandrill_delivery_events(
+                &database_url,
+                &[delivery("delivered", 1_799_999_999, 'c')]
+            )
+            .unwrap(),
+            1
+        );
+        let mut foreign = delivery("spam", 1_800_000_002, 'd');
+        foreign.tenant_id = 8;
+        let mut wrong_recipient = delivery("spam", 1_800_000_002, 'e');
+        wrong_recipient.recipient = "other@example.test".into();
+        assert_eq!(
+            record_mandrill_delivery_events(&database_url, &[foreign, wrong_recipient]).unwrap(),
+            0
+        );
+        let page = inspect_mail_tenant_page(&database_url, 7, 10, 0).unwrap();
+        let summary = page
+            .events
+            .iter()
+            .find(|event| event.id == event_id)
+            .unwrap();
+        assert_eq!(summary.provider_status.as_deref(), Some("bounced"));
+        assert_eq!(
+            summary.provider_status_at.as_deref(),
+            Some("2027-01-15 08:00:01.000000")
+        );
+        crate::execute_query(
+            &database_url,
+            "DELETE FROM _zelyra_mail_delivery_events WHERE outbox_event_id = :event_id",
+            vec![("event_id".into(), QueryValue::String(event_id.clone()))],
+        )
+        .unwrap();
+        crate::execute_query(
+            &database_url,
+            "DELETE FROM _zelyra_outbox WHERE event_id = :event_id",
+            vec![("event_id".into(), QueryValue::String(event_id))],
+        )
+        .unwrap();
     }
 
     #[test]

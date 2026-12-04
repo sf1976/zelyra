@@ -167,6 +167,8 @@ from = "Company <mail@example.test>"
 tenant_id = 9
 provider = "mandrill"
 api_key = "replace-with-mailchimp-transactional-api-key"
+mandrill_webhook_url = "https://mail.example.test/__zelyra/mail/webhooks/mandrill"
+mandrill_webhook_key = "replace-with-mandrill-webhook-signing-key"
 from = "Company <mail@example.test>"
 ```
 
@@ -186,22 +188,43 @@ provider-side correlation value contains no message payload and does not itself
 mark recipient delivery. See the provider documentation for
 [Mailjet custom IDs](https://dev.mailjet.com/docs/email-api/send-api-v31/tag-email-messages)
 and [Mailchimp Transactional metadata](https://mailchimp.com/developer/transactional/docs/tags-metadata/).
+The callback protocol is documented in
+[Mailchimp Transactional webhooks](https://mailchimp.com/developer/transactional/guides/track-respond-activity-webhooks/).
+Mailjet currently recommends HTTPS with Basic authentication for callbacks
+([webhook overview](https://dev.mailjet.com/docs/email-api/webhooks/webhooks-overview));
+Zelyra does not accept those unsigned callbacks.
 
-These adapters currently treat the provider's successful acceptance response
-as a successful outbox attempt. A later bounce or final recipient delivery is
-not inferred from that response. A tenant-authorized, payload-free delivery
-overview API is available at `GET /__zelyra/mail/delivery` when the project
+An outbox status of `delivered` means the provider accepted the send attempt; it
+does not prove final recipient delivery. Mailchimp Transactional (Mandrill)
+accounts may configure both `mandrill_webhook_url` and
+`mandrill_webhook_key`. Register that exact HTTPS URL in Mandrill, including
+any query string. The key is the webhook signing key from Mandrill and is
+separate from `api_key`; it is redacted and zeroized. The fixed callback
+`POST /__zelyra/mail/webhooks/mandrill` checks `X-Mandrill-Signature` against
+the configured URL and URL-decoded form fields using Mandrill's HMAC-SHA1
+scheme. It does not trust the incoming Host header. Requests are limited to
+1 MiB and batches to 1,000 events. The handler records only final `delivered`,
+`hard_bounce`/`soft_bounce`, `reject`, and `spam` results with provider
+timestamps. It correlates the opaque `metadata.zelyra_outbox_event_id` to the
+stored tenant, account, and recipient; repeated callbacks are idempotent, and
+event payloads and recipient addresses are not copied into the provider-event
+table. Run `zelyra outbox setup main.zyl` after upgrading an existing outbox to
+create that table. Mailjet callbacks are not accepted because its callback
+authentication is not a signed request.
+
+A tenant-authorized, payload-free delivery overview API is available at
+`GET /__zelyra/mail/delivery` when the project
 defines tenant-scoped tables and an `auth` route with an audit table. Grant
 `mail.delivery.view` to the tenant role. Select a tenant with the verified
 `tenant_id` query parameter or `X-Zelyra-Tenant` header; Zelyra verifies active
 membership before querying. `limit` defaults to 50 and is bounded to 1..100;
 `offset` defaults to 0 and is bounded to 1,000,000. The response includes only
-event ID, outbox status, attempt count, and timestamps; it omits recipient,
+event ID, outbox status, attempt count, provider callback status and timestamps; it omits recipient,
 subject, message body, attachments, and provider error text. Successful reads
 are recorded as `mail.delivery.view` in the configured audit table, and every
-response is `Cache-Control: no-store`. The `delivered` status means the worker
-recorded a successful provider attempt; it does not prove final recipient
-delivery. PostgreSQL projects must use an unchained audit table for this API;
+response is `Cache-Control: no-store`. The `providerStatus` field appears only
+after a supported signed callback and distinguishes final delivery, bounce,
+rejection, and spam from provider acceptance. PostgreSQL projects must use an unchained audit table for this API;
 PostgreSQL chained audit remains unsupported. This API has no requeue action or
 graphical administration page; retry is a separate permission-checked route.
 An exhausted mail event can be manually retried with
@@ -211,8 +234,7 @@ records the retry request in the configured audit table, and resets the
 attempt counter only when the event is exhausted, unleased, and bound to that
 tenant. It returns `202` when queued and the same `404` for missing, ineligible,
 or other-tenant event IDs. The normal bounded worker retry policy then applies.
-Webhook signature verification, provider delivery-event ingestion, and
-real-provider acceptance remain open; automated tests do not contact real
+Real-provider acceptance remains open; automated tests do not contact real
 provider accounts. See the official
 [Mailjet Send API](https://dev.mailjet.com/docs/email-api/send-api-v31/send-basic-email),
 [Mailjet authentication](https://dev.mailjet.com/docs/email-api/email-api-overview/authentication),

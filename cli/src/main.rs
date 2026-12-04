@@ -76,6 +76,7 @@ mod language_service;
 mod laravel_migrator;
 mod lsp;
 mod mail_overview;
+mod mail_webhook;
 mod module_cli;
 mod module_init;
 mod module_settings;
@@ -9102,9 +9103,16 @@ fn project_mail_policy(path: &str) -> Result<Option<MailPolicy>, String> {
                 ));
             }
             let provider = account.provider.take().unwrap_or_else(|| "smtp".into());
-            let (host, port, security, username, password, ca_certificate_pem) = match provider
-                .as_str()
-            {
+            let (
+                host,
+                port,
+                security,
+                username,
+                password,
+                ca_certificate_pem,
+                mandrill_webhook_url,
+                mandrill_webhook_key,
+            ) = match provider.as_str() {
                 "smtp" => {
                     let host = account.host.take().unwrap_or_default();
                     if host.trim().is_empty() {
@@ -9113,8 +9121,14 @@ fn project_mail_policy(path: &str) -> Result<Option<MailPolicy>, String> {
                             account.tenant_id
                         ));
                     }
-                    if account.api_key.is_some() || account.api_secret.is_some() {
-                        return Err("SMTP accounts cannot set API credentials".into());
+                    if account.api_key.is_some()
+                        || account.api_secret.is_some()
+                        || account.mandrill_webhook_url.is_some()
+                        || account.mandrill_webhook_key.is_some()
+                    {
+                        return Err(
+                            "SMTP accounts cannot set API credentials or webhook settings".into(),
+                        );
                     }
                     if account.username.is_some() != account.password.is_some() {
                         return Err(format!(
@@ -9161,6 +9175,8 @@ fn project_mail_policy(path: &str) -> Result<Option<MailPolicy>, String> {
                         account.username.take(),
                         account.password.take(),
                         ca_certificate_pem,
+                        None,
+                        None,
                     )
                 }
                 "mailjet" | "mandrill" => {
@@ -9180,7 +9196,16 @@ fn project_mail_policy(path: &str) -> Result<Option<MailPolicy>, String> {
                         return Err("API mail account requires api_key".into());
                     }
                     let api_key = account.api_key.take().expect("validated API key");
+                    let mut mandrill_webhook_url = None;
+                    let mut mandrill_webhook_key = None;
                     let (host, security, username, password) = if provider == "mailjet" {
+                        if account.mandrill_webhook_url.is_some()
+                            || account.mandrill_webhook_key.is_some()
+                        {
+                            return Err(
+                                "Mailjet accounts cannot set Mandrill webhook settings".into()
+                            );
+                        }
                         if account.api_secret.as_deref().is_none_or(str::is_empty) {
                             return Err("Mailjet account requires api_secret".into());
                         }
@@ -9198,6 +9223,26 @@ fn project_mail_policy(path: &str) -> Result<Option<MailPolicy>, String> {
                         if account.api_secret.is_some() {
                             return Err("Mailchimp Transactional uses api_key only".into());
                         }
+                        let webhook_url = account.mandrill_webhook_url.take();
+                        let webhook_key = account.mandrill_webhook_key.take();
+                        if webhook_url.is_some() != webhook_key.is_some() {
+                            return Err(
+                                "Mandrill webhook_url and webhook_key must be set together".into(),
+                            );
+                        }
+                        if let Some(url) = webhook_url.as_deref() {
+                            validate_mandrill_webhook_url(url)?;
+                            if webhook_key
+                                .as_deref()
+                                .is_none_or(|key| key.trim().is_empty() || key.len() > 512)
+                            {
+                                return Err(
+                                    "Mandrill webhook_key must contain 1 to 512 bytes".into()
+                                );
+                            }
+                        }
+                        mandrill_webhook_url = webhook_url;
+                        mandrill_webhook_key = webhook_key;
                         (
                             "mandrillapp.com".to_owned(),
                             "mandrill_api".to_owned(),
@@ -9205,7 +9250,16 @@ fn project_mail_policy(path: &str) -> Result<Option<MailPolicy>, String> {
                             Some(api_key),
                         )
                     };
-                    (host, 443, security, username, password, None)
+                    (
+                        host,
+                        443,
+                        security,
+                        username,
+                        password,
+                        None,
+                        mandrill_webhook_url,
+                        mandrill_webhook_key,
+                    )
                 }
                 _ => {
                     return Err(format!(
@@ -9223,6 +9277,8 @@ fn project_mail_policy(path: &str) -> Result<Option<MailPolicy>, String> {
                 password,
                 ca_certificate_pem,
                 from,
+                mandrill_webhook_url,
+                mandrill_webhook_key,
             };
             if tenant_accounts
                 .entry(tenant_id)
@@ -9304,6 +9360,24 @@ fn project_mail_policy(path: &str) -> Result<Option<MailPolicy>, String> {
 
 const MAX_TENANT_MAIL_CONFIG_BYTES: u64 = 64 * 1024;
 
+fn validate_mandrill_webhook_url(value: &str) -> Result<(), String> {
+    let url = url::Url::parse(value)
+        .map_err(|_| "Mandrill webhook_url must be a valid HTTPS URL".to_owned())?;
+    if value.len() > 2_048
+        || url.scheme() != "https"
+        || url.host_str().is_none_or(str::is_empty)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/__zelyra/mail/webhooks/mandrill"
+    {
+        return Err(
+            "Mandrill webhook_url must be HTTPS, contain no credentials or fragment, and use /__zelyra/mail/webhooks/mandrill".into(),
+        );
+    }
+    Ok(())
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TenantMailAccountsDocument {
@@ -9323,6 +9397,8 @@ struct TenantMailAccountConfig {
     password: Option<String>,
     api_key: Option<String>,
     api_secret: Option<String>,
+    mandrill_webhook_url: Option<String>,
+    mandrill_webhook_key: Option<String>,
     ca_certificate: Option<PathBuf>,
     from: Option<String>,
 }
@@ -9333,6 +9409,7 @@ impl Drop for TenantMailAccountConfig {
         self.password.zeroize();
         self.api_key.zeroize();
         self.api_secret.zeroize();
+        self.mandrill_webhook_key.zeroize();
     }
 }
 
@@ -13994,6 +14071,12 @@ fn generated_api_routes(
     if let Some(route) =
         mail_overview::retry_api_route(program, auth_route, database_url, capability_grants)
     {
+        routes.push(route);
+    }
+    if let Some(route) = mail_webhook::api_route(
+        runtime_policy.and_then(|policy| policy.mail.as_ref()),
+        database_url_from_program(program),
+    ) {
         routes.push(route);
     }
     routes
