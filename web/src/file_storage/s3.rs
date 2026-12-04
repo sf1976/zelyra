@@ -2942,12 +2942,36 @@ mod tests {
                 .expect("read metadata without downloading object bytes"),
             expected
         );
-        let page = backend
-            .list_uploads(17, None, 10, 1024)
+        let mut expected_files = vec![expected.clone()];
+        for bytes in [
+            b"%PDF-1.7\nsecond object".as_slice(),
+            b"%PDF-1.7\nthird object".as_slice(),
+        ] {
+            let mut reader = Cursor::new(bytes);
+            let staged = backend
+                .stage_upload(17, &mut reader, 1024, &["application/pdf".into()])
+                .expect("stage another object in the same tenant namespace");
+            expected_files.push(staged.publish().expect("publish second FileRef"));
+        }
+        expected_files.sort_by(|left, right| left.file_ref.cmp(&right.file_ref));
+        let first_page = backend
+            .list_uploads(17, None, 2, 1024)
             .expect("list metadata in the fixed tenant prefix");
-        assert_eq!(page.files.len(), 1);
-        assert_eq!(page.files[0], expected);
-        assert_eq!(page.next_cursor, None);
+        assert_eq!(first_page.files, expected_files[..2]);
+        assert_eq!(
+            first_page.next_cursor.as_deref(),
+            Some(expected_files[1].file_ref.as_str())
+        );
+        let second_page = backend
+            .list_uploads(17, first_page.next_cursor.as_deref(), 2, 1024)
+            .expect("continue listing after the last returned FileRef");
+        assert_eq!(second_page.files, expected_files[2..]);
+        assert_eq!(second_page.next_cursor, None);
+        assert!(backend
+            .list_uploads(18, None, 2, 1024)
+            .expect("other tenant has an independent namespace")
+            .files
+            .is_empty());
 
         let spool_prefix = format!(".zelyra-s3-verified-{}-", std::process::id());
         let spool_files = || -> HashSet<PathBuf> {
