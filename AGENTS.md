@@ -150,6 +150,14 @@ deferral). Keep the English and German roadmaps semantically synchronized.
   not restart completed work or repeat the full status review without a reason.
   Do not report the release as finished while required items remain, or stop at
   a status summary when implementation work is still authorized and possible.
+- Treat follow-up messages such as "continue", "what remains?", or a request
+  for progress as steering within the active release task. Preserve its frozen
+  scope and keep progressing on the next actionable open item after answering
+  briefly. Do not turn a progress question into a pause, a fresh planning
+  exercise, or a request for renewed permission for work already authorized.
+  Pause only when a required decision, external state change, or genuine
+  blocker prevents safe progress; name that dependency and continue independent
+  release work where possible.
 - Use the smallest set of checks that proves each applicable acceptance
   criterion. Keep every mandatory security, compatibility, data-safety, and
   release check; efficiency does not waive a gate. Avoid rerunning successful
