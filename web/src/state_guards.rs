@@ -8,19 +8,62 @@ use crate::{
     runtime_value_for_type, tenant_access_queries, FormRoute, TenantContext, UiLanguage,
 };
 
-pub(crate) fn localize_business_diagnostic(message: &str, language: UiLanguage) -> String {
-    let Some(creator_field) = message
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BusinessDiagnostic {
+    pub(crate) code: &'static str,
+    pub(crate) creator_field: String,
+    pub(crate) message: String,
+    pub(crate) remedy: String,
+}
+
+pub(crate) fn business_diagnostic(
+    message: &str,
+    language: UiLanguage,
+) -> Option<BusinessDiagnostic> {
+    let creator_field = message
         .strip_prefix("E-BUSINESS-014: four-eyes rule violation; the authenticated user cannot approve a record they created (creator field `")
-        .and_then(|message| message.strip_suffix("`). Solution: use an independent approver."))
-    else {
+        .and_then(|message| message.strip_suffix("`). Solution: use an independent approver."))?;
+    let (message, remedy) = match language {
+        UiLanguage::English => (
+            "The authenticated user cannot approve a record they created.",
+            "Use an independent approver.",
+        ),
+        UiLanguage::German => (
+            "Eine genehmigende Person darf keinen selbst erstellten Datensatz freigeben.",
+            "Verwende eine unabhängige Genehmigungsinstanz.",
+        ),
+    };
+    Some(BusinessDiagnostic {
+        code: "E-BUSINESS-014",
+        creator_field: creator_field.to_owned(),
+        message: message.to_owned(),
+        remedy: remedy.to_owned(),
+    })
+}
+
+pub(crate) fn localize_business_diagnostic(message: &str, language: UiLanguage) -> String {
+    let Some(diagnostic) = business_diagnostic(message, language) else {
         return message.to_owned();
     };
-    match language {
-        UiLanguage::English => message.to_owned(),
-        UiLanguage::German => format!(
-            "E-BUSINESS-014: Vier-Augen-Regel verletzt. Eine genehmigende Person darf keinen selbst erstellten Datensatz freigeben (Erstellerfeld `{creator_field}`). Lösung: Verwende eine unabhängige Genehmigungsinstanz."
-        ),
-    }
+    let rule = match language {
+        UiLanguage::English => "four-eyes rule violation",
+        UiLanguage::German => "Vier-Augen-Regel verletzt",
+    };
+    format!(
+        "{}: {rule}. {} ({} `{}`). {}: {}",
+        diagnostic.code,
+        diagnostic.message,
+        match language {
+            UiLanguage::English => "creator field",
+            UiLanguage::German => "Erstellerfeld",
+        },
+        diagnostic.creator_field,
+        match language {
+            UiLanguage::English => "Solution",
+            UiLanguage::German => "Lösung",
+        },
+        diagnostic.remedy
+    )
 }
 
 /// Enforce `requires role(...)` and `requires four_eyes(<creator_col>)` rules
@@ -386,10 +429,11 @@ mod tests {
         assert!(german.contains("Vier-Augen-Regel verletzt"));
         assert!(german.contains("Erstellerfeld `created_by`"));
         assert!(german.contains("unabhängige Genehmigungsinstanz"));
-        assert_eq!(
-            localize_business_diagnostic(message, UiLanguage::English),
-            message
-        );
+        assert!(german.contains("Lösung:"));
+        let english = localize_business_diagnostic(message, UiLanguage::English);
+        assert!(english.starts_with("E-BUSINESS-014:"));
+        assert!(english.contains("creator field `created_by`"));
+        assert!(english.contains("Solution: Use an independent approver."));
         assert_eq!(
             localize_business_diagnostic("unrecognized policy error", UiLanguage::German),
             "unrecognized policy error"

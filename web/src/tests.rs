@@ -3,6 +3,52 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
+fn four_eyes_diagnostic_json_exposes_stable_structured_fields() {
+    let message = "E-BUSINESS-014: four-eyes rule violation; the authenticated user cannot approve a record they created (creator field `created_by`). Solution: use an independent approver.";
+    let diagnostic = business_diagnostic(message, UiLanguage::German).unwrap();
+    let response = Response::json(422, business_diagnostic_json(&diagnostic));
+    assert_eq!(response.status, 422);
+    assert_eq!(response.content_type, "application/json; charset=utf-8");
+    let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(body["error"]["code"], "E-BUSINESS-014");
+    assert_eq!(body["error"]["field"], "created_by");
+    assert_eq!(
+        body["error"]["message"],
+        "Eine genehmigende Person darf keinen selbst erstellten Datensatz freigeben."
+    );
+    assert_eq!(
+        body["error"]["remedy"],
+        "Verwende eine unabhängige Genehmigungsinstanz."
+    );
+    assert!(body["error"].get("actor_id").is_none());
+}
+
+#[test]
+fn only_json_accept_headers_select_machine_readable_form_errors() {
+    let request_with_accept = |accept: &str| Request {
+        method: "POST".into(),
+        target: "/payments/1".into(),
+        path: "/payments/1".into(),
+        headers: [("accept".into(), accept.into())].into_iter().collect(),
+        body: String::new(),
+        remote_addr: None,
+    };
+    assert!(request_prefers_json(&request_with_accept(
+        "application/json"
+    )));
+    assert!(request_prefers_json(&request_with_accept(
+        "text/html, application/problem+json"
+    )));
+    assert!(!request_prefers_json(&request_with_accept(
+        "application/json;q=0"
+    )));
+    assert!(!request_prefers_json(&request_with_accept(
+        "text/html, */*"
+    )));
+    assert!(!request_prefers_json(&request_with_accept("text/xml+json")));
+}
+
+#[test]
 fn number_series_formats_render_literal_year_and_padded_counter() {
     assert_eq!(
         render_number_series_value("KD-{0001}", 7, "2026").as_deref(),

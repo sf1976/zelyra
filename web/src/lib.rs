@@ -66,8 +66,8 @@ pub use server::{serve_app, serve_app_listener};
 #[cfg(test)]
 pub(crate) use server::{spawn_connection, MAX_CONCURRENT_CONNECTIONS};
 use state_guards::{
-    evaluate_state_transition_guard, evaluate_state_transition_policy, execute_typed_form_action,
-    localize_business_diagnostic, runtime_value_for_form_field,
+    business_diagnostic, evaluate_state_transition_guard, evaluate_state_transition_policy,
+    execute_typed_form_action, localize_business_diagnostic, runtime_value_for_form_field,
 };
 use ui::*;
 
@@ -7865,6 +7865,49 @@ fn form_authorization(form: &FormRoute) -> (bool, Vec<String>) {
     (form.requires_auth || action_requires_auth, permissions)
 }
 
+fn request_prefers_json(request: &Request) -> bool {
+    request
+        .headers
+        .get("accept")
+        .is_some_and(|accept| accept.split(',').any(accepts_json_media_type))
+}
+
+fn accepts_json_media_type(value: &str) -> bool {
+    let mut parts = value.trim().split(';');
+    let media_type = parts.next().unwrap_or_default().trim();
+    if !media_type.eq_ignore_ascii_case("application/json")
+        && !media_type.split_once('/').is_some_and(|(kind, subtype)| {
+            kind.trim().eq_ignore_ascii_case("application")
+                && subtype.trim().to_ascii_lowercase().ends_with("+json")
+        })
+    {
+        return false;
+    }
+    for parameter in parts {
+        if let Some((name, value)) = parameter.trim().split_once('=') {
+            if name.trim().eq_ignore_ascii_case("q") {
+                return value
+                    .trim()
+                    .parse::<f32>()
+                    .is_ok_and(|quality| quality.is_finite() && quality > 0.0 && quality <= 1.0);
+            }
+        }
+    }
+    true
+}
+
+fn business_diagnostic_json(diagnostic: &state_guards::BusinessDiagnostic) -> String {
+    serde_json::json!({
+        "error": {
+            "code": diagnostic.code,
+            "message": diagnostic.message,
+            "field": diagnostic.creator_field,
+            "remedy": diagnostic.remedy,
+        }
+    })
+    .to_string()
+}
+
 #[cfg(test)]
 fn dispatch_form(
     form: &FormRoute,
@@ -8804,6 +8847,11 @@ fn dispatch_form_with_language(
                 return action_error_response(action, 409, "409 Conflict", message.trim());
             }
             if let Some(message) = error.strip_prefix("ZELYRA_CHILD_VALIDATION:") {
+                if request_prefers_json(request) {
+                    if let Some(diagnostic) = business_diagnostic(message.trim(), language) {
+                        return Response::json(422, business_diagnostic_json(&diagnostic));
+                    }
+                }
                 let child_error = FieldError {
                     field: String::new(),
                     message: localize_business_diagnostic(message.trim(), language),
