@@ -117,16 +117,26 @@ fn events_on(events: &[ViewEvent], day: NaiveDate) -> Vec<&ViewEvent> {
 
 /// Render the complete HTML document. `query` carries the already-validated
 /// parameter string (without leading `?`) used for navigation links.
-pub(super) fn render_view(
-    title: &str,
-    kind: ViewKind,
-    anchor: NaiveDate,
-    tenant_id: i64,
-    resource_filter: Option<i64>,
-    calendar: &str,
-    print: bool,
-    events: &[ViewEvent],
-) -> String {
+pub(super) struct RenderContext<'a> {
+    pub title: &'a str,
+    pub kind: ViewKind,
+    pub anchor: NaiveDate,
+    pub tenant_id: i64,
+    pub resource_filter: Option<i64>,
+    pub calendar: &'a str,
+    pub print: bool,
+}
+
+pub(super) fn render_view(context: &RenderContext<'_>, events: &[ViewEvent]) -> String {
+    let RenderContext {
+        title,
+        kind,
+        anchor,
+        tenant_id,
+        resource_filter,
+        calendar,
+        print,
+    } = *context;
     let link = |view: ViewKind, date: NaiveDate, print: bool| {
         let mut href = format!(
             "{CALENDAR_VIEW_PATH}?tenant_id={tenant_id}&amp;calendar={}&amp;view={}&amp;date={date}",
@@ -580,14 +590,17 @@ pub(super) fn api_route(
                 ) {
                     return no_store(unavailable_html());
                 }
+                let title = format!("Calendar {}", binding.calendar);
                 let html = render_view(
-                    &format!("Calendar {}", binding.calendar),
-                    view.kind,
-                    view.date,
-                    tenant_id,
-                    view.resource_id,
-                    &binding.calendar,
-                    view.print,
+                    &RenderContext {
+                        title: &title,
+                        kind: view.kind,
+                        anchor: view.date,
+                        tenant_id,
+                        resource_filter: view.resource_id,
+                        calendar: &binding.calendar,
+                        print: view.print,
+                    },
                     &events,
                 );
                 let mut response = Response::html(200, html);
@@ -672,50 +685,58 @@ mod unit {
     fn views_escape_content_and_hide_navigation_in_print_mode() {
         let events = vec![event(1, "2026-12-04 09:00:00", "2026-12-04 10:00:00")];
         let day = render_view(
-            "T<x>",
-            ViewKind::Day,
-            d("2026-12-04"),
-            11,
-            None,
-            "Room",
-            false,
+            &RenderContext {
+                title: "T<x>",
+                kind: ViewKind::Day,
+                anchor: d("2026-12-04"),
+                tenant_id: 11,
+                resource_filter: None,
+                calendar: "Room",
+                print: false,
+            },
             &events,
         );
         assert!(day.contains("T&lt;x&gt;"));
         assert!(day.contains("09:00–10:00 · booking #1"));
         assert!(day.contains("aria-label=\"Calendar views\""));
         let printed = render_view(
-            "T",
-            ViewKind::Week,
-            d("2026-12-04"),
-            11,
-            None,
-            "Room",
-            true,
+            &RenderContext {
+                title: "T",
+                kind: ViewKind::Week,
+                anchor: d("2026-12-04"),
+                tenant_id: 11,
+                resource_filter: None,
+                calendar: "Room",
+                print: true,
+            },
             &events,
         );
         assert!(!printed.contains("aria-label=\"Calendar views\""));
         assert!(printed.contains("@media print"));
         let month = render_view(
-            "T",
-            ViewKind::Month,
-            d("2026-12-04"),
-            11,
-            Some(7),
-            "Room",
-            false,
+            &RenderContext {
+                title: "T",
+                kind: ViewKind::Month,
+                anchor: d("2026-12-04"),
+                tenant_id: 11,
+                resource_filter: Some(7),
+                calendar: "Room",
+                print: false,
+            },
             &events,
         );
         assert!(month.contains("1 booking(s)"));
         assert!(month.contains("resource_id=7"));
         let list = render_view(
-            "T",
-            ViewKind::List,
-            d("2026-12-01"),
-            11,
-            None,
-            "Room",
-            false,
+            &RenderContext {
+                title: "T",
+                kind: ViewKind::List,
+                anchor: d("2026-12-01"),
+                tenant_id: 11,
+                resource_filter: None,
+                calendar: "Room",
+                print: false,
+            },
             &events,
         );
         assert!(list.contains("<ol>") && list.contains("datetime=\"2026-12-04T09:00:00Z\""));
