@@ -141,19 +141,28 @@ deferral). Keep the English and German roadmaps semantically synchronized.
   publication. Preserve that scope unless the project owner changes it.
 - Keep the release plan as the durable checklist. For every gate, record a
   clear state (open, in progress, accepted, or blocked) and the evidence and
-  revision that support acceptance. A skipped check, unbuilt artifact, or
-  unverified path remains open; do not infer completion from implementation or
-  from an earlier revision's results.
+  revision that support acceptance. Mark whether a gate is mandatory,
+  conditional on changed code or release scope, or informational. A skipped
+  mandatory check, unbuilt artifact, or unverified path remains open; do not
+  infer completion from implementation or from an earlier revision's results.
 - When asked to continue, resume from the current checklist and work through
-  the remaining release items. Do not restart the audit unnecessarily, report
-  the release as finished while required items remain, or stop at a status
-  summary when implementation work is still authorized and possible.
-- Use the smallest set of checks that proves each acceptance criterion. Keep
-  mandatory security, compatibility, data-safety, and release checks. Avoid
-  rerunning successful checks when the relevant code and evidence have not
-  changed; rerun them when later changes, failures, or uncertain evidence make
-  them relevant again. Prefer targeted local checks during development and one
-  complete applicable verification on the final candidate.
+  the remaining release items. Reuse valid evidence and the existing audit; do
+  not restart completed work or repeat the full status review without a reason.
+  Do not report the release as finished while required items remain, or stop at
+  a status summary when implementation work is still authorized and possible.
+- Use the smallest set of checks that proves each applicable acceptance
+  criterion. Keep every mandatory security, compatibility, data-safety, and
+  release check; efficiency does not waive a gate. Avoid rerunning successful
+  checks when the relevant code and evidence have not changed; rerun them when
+  later changes, failures, or uncertain evidence make them relevant again.
+  Prefer targeted local checks during development and one complete applicable
+  verification on the final candidate.
+- Keep external waiting short and purposeful. Check GitHub and other external
+  gate state when it affects the next decision, batch independent read-only
+  status lookups, and avoid repeated polling without a state change. While
+  required CI or reviews are pending, continue useful authorized work that does
+  not depend on them; do not spend the release task waiting when another open
+  checklist item can progress.
 - Publish only after every mandatory gate is accepted against the final
   candidate, its actual artifacts and install, update, and rollback paths have
   been verified, and the candidate has received final acceptance. Only then
