@@ -3069,6 +3069,25 @@ mod tests {
             .stage_upload(29, &mut reader, 1024, &["application/pdf".into()])
             .expect("stage PDF in local S3 service");
         let expected = staged.metadata().clone();
+        let mut expected_files = vec![expected.clone()];
+        for bytes in [
+            b"%PDF-1.7\nsecond S3 object".as_slice(),
+            b"%PDF-1.7\nthird S3 object".as_slice(),
+        ] {
+            let mut reader = Cursor::new(bytes);
+            let staged = backend
+                .stage_upload(29, &mut reader, 1024, &["application/pdf".into()])
+                .expect("stage another FileRef in the tenant namespace");
+            expected_files.push(staged.metadata().clone());
+            staged.publish().expect("publish another S3 FileRef");
+        }
+        expected_files.sort_by(|left, right| left.file_ref.cmp(&right.file_ref));
+        let mut foreign_reader = Cursor::new(b"%PDF-1.7\nforeign tenant object");
+        let foreign = backend
+            .stage_upload(30, &mut foreign_reader, 1024, &["application/pdf".into()])
+            .expect("stage a FileRef in another tenant namespace")
+            .publish()
+            .expect("publish foreign tenant FileRef");
         assert!(matches!(
             backend.bucket_versioning_status(),
             Ok(S3BucketVersioningStatus::Unversioned
@@ -3086,12 +3105,26 @@ mod tests {
                 .expect("read S3 FileRef metadata"),
             expected
         );
-        let page = backend
-            .list_uploads(29, None, 10, 1024)
-            .expect("list tenant S3 FileRef metadata");
-        assert_eq!(page.files.len(), 1);
-        assert_eq!(page.files[0], expected);
-        assert_eq!(page.next_cursor, None);
+        let first_page = backend
+            .list_uploads(29, None, 2, 1024)
+            .expect("list the first tenant S3 FileRef page");
+        assert_eq!(first_page.files, expected_files[..2]);
+        assert_eq!(
+            first_page.next_cursor.as_deref(),
+            Some(expected_files[1].file_ref.as_str())
+        );
+        let second_page = backend
+            .list_uploads(29, first_page.next_cursor.as_deref(), 2, 1024)
+            .expect("list the remaining tenant S3 FileRef page");
+        assert_eq!(second_page.files, expected_files[2..]);
+        assert_eq!(second_page.next_cursor, None);
+        let foreign_page = backend
+            .list_uploads(30, None, 10, 1024)
+            .expect("list the separate tenant S3 namespace");
+        assert_eq!(
+            foreign_page.files.as_slice(),
+            std::slice::from_ref(&foreign)
+        );
         let mut verified = backend
             .open_verified_upload(29, &expected.file_ref, 1024)
             .expect("verify FileRef from local S3 service");
@@ -3133,6 +3166,34 @@ mod tests {
                     .expect("clean the isolated test manifest");
             }
             Err(error) => panic!("unexpected S3 deletion result: {error}"),
+        }
+        for file in expected_files {
+            for path in [
+                backend
+                    .object_path(29, &file.file_ref, false, false)
+                    .unwrap(),
+                backend
+                    .object_path(29, &file.file_ref, false, true)
+                    .unwrap(),
+            ] {
+                backend
+                    .runtime
+                    .block_on(backend.store.delete(&path))
+                    .expect("clean the isolated test tenant objects");
+            }
+        }
+        for path in [
+            backend
+                .object_path(30, &foreign.file_ref, false, false)
+                .unwrap(),
+            backend
+                .object_path(30, &foreign.file_ref, false, true)
+                .unwrap(),
+        ] {
+            backend
+                .runtime
+                .block_on(backend.store.delete(&path))
+                .expect("clean the isolated foreign-tenant test objects");
         }
     }
 }
