@@ -59,7 +59,7 @@ pub(crate) fn evaluate_state_transition_policy(
                 .is_some_and(|creator_id| creator_id == actor_id)
         {
             return Some(format!(
-                "four-eyes violation: user `{actor_id}` cannot approve their own record (`{creator_col}`)"
+                "E-BUSINESS-014: four-eyes rule violation; the authenticated user cannot approve a record they created (creator field `{creator_col}`). Solution: use an independent approver."
             ));
         }
     }
@@ -416,9 +416,11 @@ mod tests {
             &["approver".into()],
         );
         assert!(
-            self_approval
-                .as_deref()
-                .is_some_and(|msg| msg.contains("four-eyes violation")),
+            self_approval.as_deref().is_some_and(|msg| {
+                msg.contains("E-BUSINESS-014")
+                    && msg.contains("independent approver")
+                    && msg.contains("created_by")
+            }),
             "{self_approval:?}"
         );
 
