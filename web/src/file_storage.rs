@@ -19,9 +19,11 @@ use std::{
 
 mod backup;
 pub use backup::BackupSummary;
+mod ftps;
 mod s3;
 mod sftp;
 mod webdav;
+pub use ftps::{FtpsStorageBackend, FtpsStorageConfig};
 pub use s3::{
     S3BucketVersioningStatus, S3DefaultRetention, S3FileObjectKind, S3ObjectLockStatus,
     S3ObjectRetention, S3ObjectVersionLockStatus, S3RetentionMode, S3RetentionPeriod,

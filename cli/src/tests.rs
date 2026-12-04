@@ -704,6 +704,14 @@ fn project_storage_configuration_selects_local_or_server_owned_s3() {
         "webdav_username = \"tenant-eleven\"\n",
         "webdav_password = \"tenant-webdav-secret\"\n",
         "webdav_allow_local_http = true\n",
+        "\n[[accounts]]\n",
+        "tenant_id = 12\n",
+        "backend = \"ftps\"\n",
+        "root = \"/zelyra\"\n",
+        "ftps_host = \"127.0.0.1\"\n",
+        "ftps_port = 2121\n",
+        "ftps_username = \"tenant-twelve\"\n",
+        "ftps_password = \"tenant-ftps-secret\"\n",
     );
     fs::write(&accounts_file, accounts_source).unwrap();
     #[cfg(unix)]
@@ -726,6 +734,7 @@ fn project_storage_configuration_selects_local_or_server_owned_s3() {
     let tenant_eight = tenant_accounts.open_for_tenant(8).unwrap();
     let tenant_ten = tenant_accounts.open_for_tenant(10).unwrap();
     let tenant_eleven = tenant_accounts.open_for_tenant(11).unwrap();
+    let tenant_twelve = tenant_accounts.open_for_tenant(12).unwrap();
     assert!(!Arc::ptr_eq(&tenant_seven, &tenant_eight));
     assert!(tenant_seven.capabilities().streaming_writes);
     assert!(tenant_eight.capabilities().streaming_writes);
@@ -733,10 +742,13 @@ fn project_storage_configuration_selects_local_or_server_owned_s3() {
     assert!(tenant_ten.capabilities().listing);
     assert!(tenant_eleven.capabilities().listing);
     assert!(tenant_eleven.capabilities().streaming_writes);
+    assert!(tenant_twelve.capabilities().streaming_writes);
+    assert!(!tenant_twelve.capabilities().listing);
     assert!(tenant_accounts.open_for_tenant(9).is_err());
     assert!(!format!("{tenant_accounts:?}").contains("tenant-eight-secret"));
     assert!(!format!("{tenant_accounts:?}").contains("tenant-sftp-secret"));
     assert!(!format!("{tenant_accounts:?}").contains("tenant-webdav-secret"));
+    assert!(!format!("{tenant_accounts:?}").contains("tenant-ftps-secret"));
 
     fs::write(
         &accounts_file,
@@ -6124,6 +6136,7 @@ fn generated_mariadb_template_uses_selected_web_port() {
     assert!(storage_accounts_example.contains("sftp_host_key_sha256"));
     assert!(storage_accounts_example.contains("backend = \"webdav\""));
     assert!(storage_accounts_example.contains("webdav_endpoint"));
+    assert!(storage_accounts_example.contains("backend = \"ftps\""));
     let mail_accounts_example =
         fs::read_to_string(path.join("secrets/mail-accounts.example.toml")).unwrap();
     assert!(mail_accounts_example.contains("tenant_id = 7"));

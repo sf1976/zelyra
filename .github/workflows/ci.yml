@@ -249,6 +249,62 @@ jobs:
       - name: Remove local SFTP acceptance service
         if: always()
         run: docker rm --force zelyra-sftp-acceptance || true
+      - name: Start local explicit-FTPS acceptance service
+        run: |
+          python3 -m pip install --disable-pip-version-check \
+            pyftpdlib==2.0.1 pyOpenSSL==25.3.0 cryptography==46.0.7 \
+            cffi==2.1.1 pyasynchat==1.0.5 pyasyncore==1.0.5 pycparser==3.12
+          ftps_acceptance_dir="${RUNNER_TEMP}/zelyra-ftps-acceptance"
+          mkdir -p "${ftps_acceptance_dir}/root/zelyra"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+            -subj /CN=zelyra-ftps-test-ca \
+            -addext 'basicConstraints=critical,CA:TRUE' \
+            -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+            -keyout "${ftps_acceptance_dir}/ca.key" -out "${ftps_acceptance_dir}/ca.pem"
+          openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost \
+            -addext 'subjectAltName=DNS:localhost' \
+            -keyout "${ftps_acceptance_dir}/server.key" \
+            -out "${ftps_acceptance_dir}/server.csr"
+          cat > "${ftps_acceptance_dir}/server.ext" <<'EOF'
+          basicConstraints=critical,CA:FALSE
+          keyUsage=critical,digitalSignature,keyEncipherment
+          extendedKeyUsage=serverAuth
+          subjectAltName=DNS:localhost
+          EOF
+          openssl x509 -req -in "${ftps_acceptance_dir}/server.csr" \
+            -CA "${ftps_acceptance_dir}/ca.pem" -CAkey "${ftps_acceptance_dir}/ca.key" \
+            -CAcreateserial -out "${ftps_acceptance_dir}/server.pem" -days 2 \
+            -extfile "${ftps_acceptance_dir}/server.ext"
+          python3 scripts/ftps_acceptance_server.py \
+            --root "${ftps_acceptance_dir}/root" \
+            --certificate "${ftps_acceptance_dir}/server.pem" \
+            --private-key "${ftps_acceptance_dir}/server.key" \
+            > "${ftps_acceptance_dir}/server.log" 2>&1 &
+          echo "ZELYRA_FTPS_ACCEPTANCE_PID=$!" >> "$GITHUB_ENV"
+          echo "ZELYRA_FTPS_ACCEPTANCE_DIR=${ftps_acceptance_dir}" >> "$GITHUB_ENV"
+          for attempt in $(seq 1 30); do
+            if python3 -c 'import socket; socket.create_connection(("127.0.0.1", 2121), timeout=1).close()' 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          python3 -c 'import socket; socket.create_connection(("127.0.0.1", 2121), timeout=1).close()'
+      - name: Verify explicit-FTPS tenant FileRef round trip
+        env:
+          ZELYRA_TEST_FTPS_HOST: localhost
+          ZELYRA_TEST_FTPS_PORT: 2121
+          ZELYRA_TEST_FTPS_USERNAME: tenant
+          ZELYRA_TEST_FTPS_PASSWORD: accept-pass-197
+          ZELYRA_TEST_FTPS_ROOT: /zelyra
+          ZELYRA_TEST_FTPS_CA_CERTIFICATE: ${{ runner.temp }}/zelyra-ftps-acceptance/ca.pem
+        run: cargo test --locked -p zelyra-web file_storage::ftps::tests::ftps_backend_roundtrips_verified_tenant_files -- --ignored --exact --nocapture
+      - name: Stop local explicit-FTPS acceptance service
+        if: always()
+        run: |
+          if [ -n "${ZELYRA_FTPS_ACCEPTANCE_PID:-}" ]; then kill "${ZELYRA_FTPS_ACCEPTANCE_PID}" || true; fi
+          if [ -n "${ZELYRA_FTPS_ACCEPTANCE_DIR:-}" ]; then
+            python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "${ZELYRA_FTPS_ACCEPTANCE_DIR}"
+          fi
       - name: Start pinned local WebDAV acceptance service
         run: |
           docker run --detach --name zelyra-webdav-acceptance --publish 127.0.0.1:8081:8081 \
@@ -256,7 +312,7 @@ jobs:
             rclone/rclone@sha256:34c729127386abec1c610b2aa024e39b4498dc2b4a72a0798ae21fbdc1b0493b \
             serve webdav /data --addr :8081 --baseurl dav --user tenant --pass accept-pass-197
           curl --silent --show-error --fail --user tenant:accept-pass-197 --output /dev/null \
-            --retry 30 --retry-connrefused --retry-delay 1 --retry-max-time 30 \
+            --retry 30 --retry-all-errors --retry-delay 1 --retry-max-time 30 \
             http://127.0.0.1:8081/dav/
       - name: Verify WebDAV tenant FileRef round trip
         env:

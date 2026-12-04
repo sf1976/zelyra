@@ -1127,6 +1127,17 @@ console = false
 # webdav_username = \"tenant-ten\"
 # webdav_password = \"replace-with-operator-secret\"
 # webdav_allow_local_http = false
+#
+# FTPS uses explicit TLS and certificate verification:
+# [[accounts]]
+# tenant_id = 12
+# backend = \"ftps\"
+# root = \"/zelyra\"
+# ftps_host = \"ftps.internal.example\"
+# ftps_port = 21
+# ftps_username = \"tenant-twelve\"
+# ftps_password = \"replace-with-operator-secret\"
+# ftps_ca_certificate = \"secrets/ftps-ca.pem\"
 ".to_owned(),
         ),
         (
@@ -10564,8 +10575,8 @@ fn project_upload_storage_config(
     project_root: &Path,
 ) -> Result<zelyra_web::file_storage::UploadStorageConfig, String> {
     use zelyra_web::file_storage::{
-        FileStorageBackend, S3StorageBackend, S3StorageConfig, SftpStorageBackend,
-        TenantStorageRegistry, UploadStorageConfig, WebDavStorageBackend,
+        FileStorageBackend, FtpsStorageBackend, S3StorageBackend, S3StorageConfig,
+        SftpStorageBackend, TenantStorageRegistry, UploadStorageConfig, WebDavStorageBackend,
     };
 
     let backend =
@@ -10677,6 +10688,7 @@ fn project_upload_storage_config(
                         if account.has_s3_settings()
                             || account.has_sftp_settings()
                             || account.has_webdav_settings()
+                            || account.has_ftps_settings()
                             || account.root.is_none()
                         {
                             return Err(format!(
@@ -10700,6 +10712,7 @@ fn project_upload_storage_config(
                         if account.root.is_some()
                             || account.has_sftp_settings()
                             || account.has_webdav_settings()
+                            || account.has_ftps_settings()
                         {
                             return Err(format!(
                                 "tenant {} S3 storage must not set `root`, SFTP, or WebDAV fields",
@@ -10755,6 +10768,7 @@ fn project_upload_storage_config(
                     TenantStorageBackendKind::Sftp => {
                         if account.has_s3_settings()
                             || account.has_webdav_settings()
+                            || account.has_ftps_settings()
                             || account.root.is_none()
                             || account.sftp_host.is_none()
                             || account.sftp_port.is_none()
@@ -10794,6 +10808,7 @@ fn project_upload_storage_config(
                     TenantStorageBackendKind::Webdav => {
                         if account.has_s3_settings()
                             || account.has_sftp_settings()
+                            || account.has_ftps_settings()
                             || account.root.is_none()
                             || account.webdav_endpoint.is_none()
                             || account.webdav_username.is_none()
@@ -10828,6 +10843,51 @@ fn project_upload_storage_config(
                             )
                         })?;
                         Arc::new(webdav)
+                    }
+                    TenantStorageBackendKind::Ftps => {
+                        if account.has_s3_settings()
+                            || account.has_sftp_settings()
+                            || account.has_webdav_settings()
+                            || account.root.is_none()
+                            || account.ftps_host.is_none()
+                            || account.ftps_port.is_none()
+                            || account.ftps_username.is_none()
+                            || account.ftps_password.is_none()
+                        {
+                            return Err(format!(
+                                "tenant {} FTPS storage requires root, ftps_host, ftps_port, ftps_username, and ftps_password only",
+                                account.tenant_id
+                            ));
+                        }
+                        let mut password =
+                            Zeroizing::new(account.required_ftps_secret("ftps_password")?);
+                        let root = account
+                            .root
+                            .take()
+                            .expect("validated FTPS root")
+                            .to_string_lossy()
+                            .into_owned();
+                        let mut config = zelyra_web::file_storage::FtpsStorageConfig::new(
+                            account.required_ftps("ftps_host")?,
+                            account.ftps_port.take().expect("validated FTPS port"),
+                            account.required_ftps("ftps_username")?,
+                            std::mem::take(&mut *password),
+                            root,
+                        );
+                        if let Some(certificate_path) = account.ftps_ca_certificate.take() {
+                            let pem = project_storage_ca_certificate(
+                                path,
+                                certificate_path.to_string_lossy().as_ref(),
+                            )?;
+                            config = config.with_root_certificate_pem(pem.into_bytes());
+                        }
+                        let ftps = FtpsStorageBackend::new(config).map_err(|error| {
+                            format!(
+                                "tenant {} FTPS storage is invalid: {error}",
+                                account.tenant_id
+                            )
+                        })?;
+                        Arc::new(ftps)
                     }
                 };
                 registry
@@ -10917,6 +10977,11 @@ struct TenantStorageAccountConfig {
     webdav_username: Option<String>,
     webdav_password: Option<String>,
     webdav_allow_local_http: Option<bool>,
+    ftps_host: Option<String>,
+    ftps_port: Option<u16>,
+    ftps_username: Option<String>,
+    ftps_password: Option<String>,
+    ftps_ca_certificate: Option<PathBuf>,
 }
 
 impl Drop for TenantStorageAccountConfig {
@@ -10925,6 +10990,7 @@ impl Drop for TenantStorageAccountConfig {
         self.secret_access_key.zeroize();
         self.sftp_password.zeroize();
         self.webdav_password.zeroize();
+        self.ftps_password.zeroize();
     }
 }
 
@@ -10954,6 +11020,31 @@ impl TenantStorageAccountConfig {
             || self.webdav_username.is_some()
             || self.webdav_password.is_some()
             || self.webdav_allow_local_http.is_some()
+    }
+
+    fn has_ftps_settings(&self) -> bool {
+        self.ftps_host.is_some()
+            || self.ftps_port.is_some()
+            || self.ftps_username.is_some()
+            || self.ftps_password.is_some()
+            || self.ftps_ca_certificate.is_some()
+    }
+
+    fn required_ftps(&mut self, field: &str) -> Result<String, String> {
+        match field {
+            "ftps_host" => self.ftps_host.take(),
+            "ftps_username" => self.ftps_username.take(),
+            _ => None,
+        }
+        .ok_or_else(|| format!("tenant {} FTPS account requires `{field}`", self.tenant_id))
+    }
+
+    fn required_ftps_secret(&mut self, field: &str) -> Result<String, String> {
+        match field {
+            "ftps_password" => self.ftps_password.take(),
+            _ => None,
+        }
+        .ok_or_else(|| format!("tenant {} FTPS account requires `{field}`", self.tenant_id))
     }
 
     fn required_webdav(&mut self, field: &str) -> Result<String, String> {
@@ -11028,6 +11119,7 @@ enum TenantStorageBackendKind {
     S3,
     Sftp,
     Webdav,
+    Ftps,
 }
 
 fn read_tenant_storage_accounts(

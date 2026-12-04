@@ -332,8 +332,8 @@ and the [S3 IAM actions reference](https://docs.aws.amazon.com/service-authoriza
 | --- | --- |
 | `accounts` | Required list with 1 to 1,000 entries. |
 | `tenant_id` | Non-negative integer, unique within the file; maps to the authenticated tenant. |
-| `backend` | `local`, `s3`, `sftp` or `webdav`; unknown values fail startup. |
-| `root` | Required for `local`, `sftp` and `webdav`; a dedicated project-relative or absolute local directory, or an absolute safe remote root. The project root and its parents are rejected for local storage. Existing local directories must already be `0700` or stricter. Forbidden for `s3`. |
+| `backend` | `local`, `s3`, `sftp`, `webdav` or `ftps`; unknown values fail startup. |
+| `root` | Required for `local`, `sftp`, `webdav` and `ftps`; a dedicated project-relative or absolute local directory, or an absolute safe remote root. The project root and its parents are rejected for local storage. Existing local directories must already be `0700` or stricter. Forbidden for `s3`. |
 | `endpoint`, `region`, `bucket` | Required for `s3`; same validation and DNS rules as the shared S3 backend. |
 | `access_key_id`, `secret_access_key` | Required for `s3`; operator secrets. |
 | `prefix` | Optional S3 object prefix; defaults to `zelyra`. |
@@ -343,6 +343,8 @@ and the [S3 IAM actions reference](https://docs.aws.amazon.com/service-authoriza
 | `sftp_host_key_sha256` | Required for `sftp`; verified SHA-256 SSH host-key fingerprint. DNS is pinned at setup; there is no unverified fallback. |
 | `webdav_endpoint`, `webdav_username`, `webdav_password` | Required for `webdav`; operator-owned endpoint and credentials. HTTPS is required in production, redirects are disabled, and DNS answers are pinned during setup. |
 | `webdav_allow_local_http` | Optional, defaults to `false`; only permits HTTP when every resolved address is loopback. For local acceptance services only. |
+| `ftps_host`, `ftps_port`, `ftps_username`, `ftps_password` | Required for `ftps`; explicit FTPS with mandatory TLS certificate verification, server-owned endpoint and credentials. DNS is pinned at setup; passive data connections must use the pinned host addresses. |
+| `ftps_ca_certificate` | Optional PEM bundle path, project-relative or absolute, up to 64 KiB; adds private trust roots for self-hosted FTPS certificates. |
 
 ```toml
 [[accounts]]
@@ -380,6 +382,16 @@ webdav_endpoint = "https://webdav.internal.example/dav/"
 webdav_username = "tenant-ten"
 webdav_password = "replace-with-operator-secret"
 webdav_allow_local_http = false
+
+[[accounts]]
+tenant_id = 12
+backend = "ftps"
+root = "/zelyra/private"
+ftps_host = "ftps.internal.example"
+ftps_port = 21
+ftps_username = "tenant-twelve"
+ftps_password = "replace-with-operator-secret"
+ftps_ca_certificate = "secrets/ftps-ca.pem"
 ```
 
 ```dotenv

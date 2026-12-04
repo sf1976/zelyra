@@ -354,8 +354,8 @@ und die [S3-IAM-Aktionsreferenz](https://docs.aws.amazon.com/service-authorizati
 | --- | --- |
 | `accounts` | Erforderliche Liste mit 1 bis 1.000 Einträgen. |
 | `tenant_id` | Nichtnegative, innerhalb der Datei eindeutige Ganzzahl; Zuordnung zum authentifizierten Mandanten. |
-| `backend` | `local`, `s3`, `sftp` oder `webdav`; unbekannte Werte brechen den Start ab. |
-| `root` | Für `local`, `sftp` und `webdav` erforderlich; dediziertes Projekt-relatives oder absolutes lokales Verzeichnis beziehungsweise absolutes sicheres Remote-Wurzelverzeichnis. Projektwurzel und deren übergeordnete Verzeichnisse sind bei lokaler Ablage unzulässig. Bestehende lokale Ordner müssen bereits `0700` oder strenger geschützt sein. Bei `s3` unzulässig. |
+| `backend` | `local`, `s3`, `sftp`, `webdav` oder `ftps`; unbekannte Werte brechen den Start ab. |
+| `root` | Für `local`, `sftp`, `webdav` und `ftps` erforderlich; dediziertes Projekt-relatives oder absolutes lokales Verzeichnis beziehungsweise absolutes sicheres Remote-Wurzelverzeichnis. Projektwurzel und deren übergeordnete Verzeichnisse sind bei lokaler Ablage unzulässig. Bestehende lokale Ordner müssen bereits `0700` oder strenger geschützt sein. Bei `s3` unzulässig. |
 | `endpoint`, `region`, `bucket` | Bei `s3` erforderlich; dieselben Validierungs- und DNS-Regeln wie beim gemeinsamen S3-Backend. |
 | `access_key_id`, `secret_access_key` | Bei `s3` erforderlich; Betreibergeheimnisse. |
 | `prefix` | Optionaler S3-Objektpräfix; Standard `zelyra`. |
@@ -365,6 +365,8 @@ und die [S3-IAM-Aktionsreferenz](https://docs.aws.amazon.com/service-authorizati
 | `sftp_host_key_sha256` | Bei `sftp` erforderlich; geprüfter SHA-256-SSH-Hostschlüssel-Fingerabdruck. DNS wird bei Einrichtung festgehalten; es gibt keinen ungeprüften Fallback. |
 | `webdav_endpoint`, `webdav_username`, `webdav_password` | Bei `webdav` erforderlich; serverseitiger Endpunkt und Zugangsdaten. In Produktion ist HTTPS verpflichtend, Weiterleitungen sind deaktiviert und DNS-Adressen werden bei der Einrichtung festgehalten. |
 | `webdav_allow_local_http` | Optional, Standard `false`; HTTP ist nur erlaubt, wenn alle aufgelösten Adressen Loopback sind. Nur für lokale Abnahmedienste. |
+| `ftps_host`, `ftps_port`, `ftps_username`, `ftps_password` | Bei `ftps` erforderlich; explizites FTPS mit verpflichtender TLS-Zertifikatsprüfung, serverseitigem Endpunkt und Zugangsdaten. DNS wird bei der Einrichtung festgehalten; passive Datenverbindungen müssen dieselben gepinnten Hostadressen verwenden. |
+| `ftps_ca_certificate` | Optionaler PEM-Bundle-Pfad, projekt-relativ oder absolut, maximal 64 KiB; ergänzt private Vertrauensanker für selbst betriebene FTPS-Zertifikate. |
 
 ```toml
 [[accounts]]
@@ -402,6 +404,16 @@ webdav_endpoint = "https://webdav.internal.example/dav/"
 webdav_username = "tenant-ten"
 webdav_password = "replace-with-operator-secret"
 webdav_allow_local_http = false
+
+[[accounts]]
+tenant_id = 12
+backend = "ftps"
+root = "/zelyra/private"
+ftps_host = "ftps.internal.example"
+ftps_port = 21
+ftps_username = "tenant-twelve"
+ftps_password = "replace-with-operator-secret"
+ftps_ca_certificate = "secrets/ftps-ca.pem"
 ```
 
 ```dotenv
