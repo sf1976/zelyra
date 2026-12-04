@@ -149,7 +149,9 @@ UUIDs per bearer token and persist only its SHA-256 hash. The token is bound
 to a tenant and room, expires after 15 minutes using the server clock, and may
 be revoked. `reserve_with_booking_token` locks the token and atomically consumes
 it with the reservation; a failed reservation rolls consumption back. A
-successful token is single-use, including on retry. `Clock` and `Random` are
+token is checked again after reservation in case it expired while waiting for
+the resource lock; expiry rolls back the booking and outbox entry. A successful
+token is single-use, including on retry. `Clock` and `Random` are
 explicitly required. Issuance and revocation require an administrator check
 and audit supplied by the calling application. These functions require a
 server-verified tenant; they are not public routes, do not resolve a tenant

@@ -9,6 +9,70 @@ use std::{
 use zelyra_database::QueryValue;
 use zelyra_runtime::{execute_api_function_with_capabilities_and_policies, RuntimeError, Value};
 
+struct ExpiringClock {
+    calls: std::sync::atomic::AtomicUsize,
+    now: i64,
+}
+
+impl zelyra_runtime::HostServices for ExpiringClock {
+    fn unix_time_millis(&self) -> Result<i64, String> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(self.now + if call == 0 { 0 } else { HOUR })
+    }
+    fn environment_variable(&self, _name: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn fill_random(&self, output: &mut [u8]) -> Result<(), String> {
+        zelyra_runtime::HostServices::fill_random(&zelyra_runtime::SystemHostServices, output)
+    }
+    fn validate_database_storage(
+        &self,
+        url: &str,
+        schema: &zelyra_database::Schema,
+    ) -> Result<(), String> {
+        zelyra_runtime::HostServices::validate_database_storage(
+            &zelyra_runtime::SystemHostServices,
+            url,
+            schema,
+        )
+    }
+    fn execute_database_query(
+        &self,
+        url: &str,
+        query: &zelyra_database::Query,
+    ) -> Result<zelyra_database::QueryResult, String> {
+        zelyra_runtime::HostServices::execute_database_query(
+            &zelyra_runtime::SystemHostServices,
+            url,
+            query,
+        )
+    }
+    fn execute_database_batch(
+        &self,
+        url: &str,
+        queries: &[zelyra_database::Query],
+        transaction: bool,
+    ) -> Result<Vec<zelyra_database::QueryResult>, String> {
+        zelyra_runtime::HostServices::execute_database_batch(
+            &zelyra_runtime::SystemHostServices,
+            url,
+            queries,
+            transaction,
+        )
+    }
+    fn run_database_transaction(
+        &self,
+        url: &str,
+        operation: &mut zelyra_runtime::DatabaseTransactionOperation<'_>,
+    ) -> Result<(), String> {
+        zelyra_runtime::HostServices::run_database_transaction(
+            &zelyra_runtime::SystemHostServices,
+            url,
+            operation,
+        )
+    }
+}
+
 fn binary() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_zelyra"))
 }
@@ -1679,6 +1743,33 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     assert!(redeem(&token, START + 3 * HOUR, 7, Some(9)).is_err());
     assert_denied(redeem(&token, START + 3 * HOUR, 9, Some(9)).unwrap());
     assert_denied(redeem(&token, START + 5 * HOUR, 7, Some(7)).unwrap());
+    let before_expiry_booking = fixture.count(26);
+    let before_expiry_outbox = fixture.outbox_count();
+    let expired_during_booking =
+        zelyra_runtime::execute_function_with_host_services_and_capabilities_and_policies(
+            &fixture.program,
+            "reserve_with_booking_token",
+            vec![
+                Value::Int(7),
+                Value::String(token.clone()),
+                Value::Timestamp(START + 3 * HOUR),
+                Value::Timestamp(START + 4 * HOUR),
+                Value::String("token-expiry-race".into()),
+                Value::String("token@example.test".into()),
+                Value::Int(1),
+            ],
+            Some(&fixture.url),
+            None,
+            None,
+            Arc::new(ExpiringClock {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                now: chrono::Utc::now().timestamp_millis(),
+            }),
+        )
+        .unwrap();
+    assert_denied(expired_during_booking);
+    assert_eq!(fixture.count(26), before_expiry_booking);
+    assert_eq!(fixture.outbox_count(), before_expiry_outbox);
     let gate = Arc::new(Barrier::new(3));
     let results = thread::scope(|scope| {
         let a = Arc::clone(&gate);

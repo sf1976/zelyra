@@ -144,8 +144,11 @@ Die Token-Funktionen des Beispiels binden ein aus zwei kryptografisch zufällige
 UUIDs erzeugtes Token an Mandant und Raum und speichern nur dessen SHA-256-Hash.
 Es läuft nach 15 Minuten anhand der Serveruhr ab und kann widerrufen werden.
 `reserve_with_booking_token` sperrt und verbraucht es atomar mit der Buchung;
-eine fehlgeschlagene Buchung rollt den Verbrauch zurück. Ein erfolgreicher
-Token ist auch beim Retry nur einmal nutzbar. `Clock` und `Random` müssen
+eine fehlgeschlagene Buchung rollt den Verbrauch zurück. Der Token wird nach
+der Reservierung erneut auf Ablauf geprüft, falls er während
+des Wartens auf die Ressourcensperre abläuft; Buchung und Outbox werden dann
+zurückgerollt. Ein erfolgreicher Token ist auch beim Retry nur einmal nutzbar.
+`Clock` und `Random` müssen
 ausdrücklich aktiviert sein. Die aufrufende Anwendung muss Ausgabe und Widerruf
 mit Administratorrechten und Audit schützen. Die Funktionen setzen einen
 serverseitig geprüften Mandanten voraus; sie sind keine öffentlichen Routen,

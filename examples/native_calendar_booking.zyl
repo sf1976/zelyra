@@ -475,6 +475,9 @@ fn reserve_with_booking_token(tenant_id: TenantId, token: String,
         match result {
             Err(message) => { return Err(message) }
             Ok(id) => {
+                // A resource lock may have been held until after expiry. In
+                // that case roll back both the booking and its outbox entry.
+                if rows[0].expires_at <= now() { return Err("Invalid booking token") }
                 sql {
                     UPDATE booking_tokens SET consumed = true
                     WHERE tenant_id = :tenant_id AND token_hash = :token_hash AND consumed = false AND revoked = false
