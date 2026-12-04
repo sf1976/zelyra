@@ -1466,11 +1466,13 @@ fn transaction_queries(
                         "mail_queue arguments must be values or pure expressions; PDF attachments must use render_pdf",
                     ));
                 }
-                interpreter.require_runtime_capability(
-                    "Email",
-                    "email delivery",
-                    expression.span,
-                )?;
+                if !account_selected {
+                    interpreter.require_runtime_capability(
+                        "Email",
+                        "email delivery",
+                        expression.span,
+                    )?;
+                }
                 interpreter.require_runtime_capability(
                     "Database(write)",
                     "transactional mail queue write",

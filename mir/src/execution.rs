@@ -2352,7 +2352,9 @@ impl<'program, 'tx> Machine<'program, 'tx> {
                         },
                     ));
                 }
-                self.require_host_capability("Email", "email outbox", span)?;
+                if !account_selected {
+                    self.require_host_capability("Email", "email outbox", span)?;
+                }
                 self.require_host_capability(
                     "Database(write)",
                     "transactional mail queue write",

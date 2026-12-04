@@ -1611,7 +1611,9 @@ impl<'program, 'services> Interpreter<'program, 'services> {
                         "mail_queue arguments must be values or pure expressions; PDF attachments must use render_pdf",
                     ));
                 }
-                self.require_runtime_capability("Email", "email delivery", span)?;
+                if !account_selected {
+                    self.require_runtime_capability("Email", "email delivery", span)?;
+                }
                 self.require_runtime_capability(
                     "Database(write)",
                     "transactional mail queue write",
