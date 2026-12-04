@@ -487,9 +487,18 @@ fn capability_expanded(before: &[String], after: &[String]) -> bool {
             Some(ParsedCapability::NetworkAllow(values)) => {
                 split_scoped("Network(allow: [", values)
             }
-            Some(ParsedCapability::EmailTemplates(values)) => {
-                split_scoped("Email(templates: [", values)
-            }
+            Some(ParsedCapability::EmailScopes {
+                templates,
+                accounts,
+            }) => templates
+                .into_iter()
+                .map(|value| format!("Email(templates: [{value}])"))
+                .chain(
+                    accounts
+                        .into_iter()
+                        .map(|value| format!("Email(accounts: [{value}])")),
+                )
+                .collect(),
             _ => vec![capability.clone()],
         };
         entries

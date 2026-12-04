@@ -46,7 +46,7 @@ Vertrauensspeicher; die Hostnamenprüfung bleibt aktiv.
 
 ### Mandantengebundene SMTP-Konten
 
-Die Betreiberkonfiguration kann je Mandant ein SMTP-Konto laden. Kopiere die
+Die Betreiberkonfiguration kann je Mandant mehrere SMTP-Konten laden. Kopiere die
 Beispieldatei, schütze die echte Datei und setze statt `ZELYRA_SMTP_*` nur den
 Dateipfad:
 
@@ -60,11 +60,13 @@ ZELYRA_MAIL_ACCOUNTS_FILE=secrets/mail-accounts.toml
 ```
 
 Die TOML-Datei unterstützt je Eintrag `tenant_id` (positive Ganzzahl),
+`account_id` (optionale stabile Kennung, standardmäßig `default`),
 `host` (erforderlicher Hostname), `from` (erforderliche Absenderadresse),
 `port` (optionale Ganzzahl von 1 bis 65535), `security` (optional
 `implicit_tls`, `starttls` oder `local_plaintext`), `username` und `password`
 (optionale Zeichenketten, aber nur gemeinsam), sowie `ca_certificate` (optionaler
-Pfad zu PEM-Datei). `tenant_id` muss eindeutig sein. Es sind 1 bis 1.000
+Pfad zu PEM-Datei). Das Paar aus `tenant_id` und `account_id` muss eindeutig
+sein. Es sind 1 bis 1.000
 Einträge und höchstens 64 KiB erlaubt; unbekannte Felder, Symlinks und
 Dateimodi mit Gruppen-/Weltzugriff werden abgewiesen. Ohne `port` gelten 465
 für `implicit_tls`, 587 für `starttls` und 25 für `local_plaintext`; ohne
@@ -75,11 +77,21 @@ SMTP-Hosts müssen exakt in `[network].allowed_hosts` stehen.
 ```toml
 [[accounts]]
 tenant_id = 7
+account_id = "default"
 host = "smtp.example.test"
 security = "starttls"
 username = "tenant-seven-user"
 password = "durch-ein-secret-ersetzen"
 from = "Firma <mail@example.test>"
+
+[[accounts]]
+tenant_id = 7
+account_id = "billing"
+host = "smtp-billing.example.test"
+security = "starttls"
+username = "tenant-seven-billing"
+password = "durch-ein-secret-ersetzen"
+from = "Abrechnung <billing@example.test>"
 
 [[accounts]]
 tenant_id = 8
@@ -98,8 +110,13 @@ verwendet weiterhin die einzelnen `ZELYRA_SMTP_*`-Variablen.
 Bei API-Anfragen stammt die Outbox-Mandanten-ID aus der verifizierten Sitzung;
 der Worker verwendet den gespeicherten Wert für die Auswahl. Fehlende,
 unbekannte oder abweichende Mandanten werden abgewiesen, ohne globales
-Ersatzkonto. Diese Stufe unterstützt ein Konto pro Mandant. Mehrere Konten je
-Mandant mit ausdrücklicher Auswahl und Rollenfreigaben sind noch offen.
+Ersatzkonto. `mail_queue(...)` nutzt weiterhin das Konto `default`.
+`mail_queue_account(account_id, recipient, subject, text, ...)` wählt ein
+anderes Konto nur dann aus, wenn die Funktion die passende
+`Email(accounts: ["billing"])`-Berechtigung deklariert und das Konto für den
+verifizierten Mandanten konfiguriert ist. Diese Funktionsberechtigung begrenzt
+die Auswahl; die API-Route muss zusätzlich die passende Rollenberechtigung
+prüfen.
 
 Die Prozessumgebung hat Vorrang vor `.env`; relative Konfigurations- und
 Zertifikatspfade werden relativ zum Projektverzeichnis aufgelöst. Im
@@ -123,8 +140,8 @@ jeweiligen Anbieter separat eingerichtet sein.
 
 Beide Profile verwenden die oben gezeigten SMTP-Parameter; `.env` enthält echte
 Zugangsdaten nur lokal bzw. auf dem Server. Mandantenspezifische Konten nutzen
-stattdessen `ZELYRA_MAIL_ACCOUNTS_FILE`. Relay-HTTP-APIs, mehrere auswählbare
-Konten pro Mandant und Versandübersicht bleiben offen.
+stattdessen `ZELYRA_MAIL_ACCOUNTS_FILE`. Relay-HTTP-APIs und eine autorisierte
+Versandübersicht bleiben offen.
 
 Anbieterhinweise: [Mailjet SMTP-Parameter](https://documentation.mailjet.com/hc/en-us/articles/360043229473-How-can-I-configure-my-SMTP-parameters),
 [Mailchimp Transactional SMTP](https://mailchimp.com/developer/transactional/docs/smtp-integration/).

@@ -511,6 +511,7 @@ fn visible_functions(program: &zelyra_ast::Program) -> Vec<String> {
         "http_json",
         "http_result",
         "mail_queue",
+        "mail_queue_account",
         "render_pdf",
         "mail_deliver",
         "json_encode",

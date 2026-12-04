@@ -802,6 +802,7 @@ fn check_sink(
                 | "http_result"
                 | "mail_queue"
                 | "mail_queue_template"
+                | "mail_queue_account"
                 | "mail_deliver"
                 | "external delivery" => flags.external_sink = true,
                 "redact" => flags.redact_sink = true,
@@ -1021,6 +1022,7 @@ fn analyze_expr(
                 | "http_result"
                 | "mail_queue"
                 | "mail_queue_template"
+                | "mail_queue_account"
                 | "mail_deliver" => {
                     for (arg, taint) in args.iter().zip(&arg_taints) {
                         check_sink(taint, name, true, true, arg.span, out_summary, errors);

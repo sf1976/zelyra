@@ -64,7 +64,10 @@ pub enum ParsedCapability {
     DatabaseWriteTables(Vec<String>),
     NetworkAllow(Vec<String>),
     FileSystemScope(String),
-    EmailTemplates(Vec<String>),
+    EmailScopes {
+        templates: Vec<String>,
+        accounts: Vec<String>,
+    },
 }
 
 pub fn parse_capability_spec(raw: &str) -> Option<ParsedCapability> {
@@ -119,15 +122,42 @@ pub fn parse_capability_spec(raw: &str) -> Option<ParsedCapability> {
         .strip_prefix("Email(templates: [")
         .and_then(|s| s.strip_suffix("])"))
     {
-        let templates = inner
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .collect::<Vec<_>>();
-        return (!templates.is_empty()).then_some(ParsedCapability::EmailTemplates(templates));
+        if let Some((template_list, account_list)) = inner.split_once("], accounts: [") {
+            let templates = parse_capability_allowlist(template_list);
+            let accounts = parse_capability_allowlist(account_list);
+            return (!templates.is_empty() && !accounts.is_empty()).then_some(
+                ParsedCapability::EmailScopes {
+                    templates,
+                    accounts,
+                },
+            );
+        }
+        let templates = parse_capability_allowlist(inner);
+        return (!templates.is_empty()).then_some(ParsedCapability::EmailScopes {
+            templates,
+            accounts: Vec::new(),
+        });
+    }
+    if let Some(inner) = raw
+        .strip_prefix("Email(accounts: [")
+        .and_then(|s| s.strip_suffix("])"))
+    {
+        let accounts = parse_capability_allowlist(inner);
+        return (!accounts.is_empty()).then_some(ParsedCapability::EmailScopes {
+            templates: Vec::new(),
+            accounts,
+        });
     }
     None
+}
+
+fn parse_capability_allowlist(inner: &str) -> Vec<String> {
+    inner
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
 }
 
 fn single_capability_satisfies(held: &str, required: &str) -> bool {
@@ -172,9 +202,24 @@ fn single_capability_satisfies(held: &str, required: &str) -> bool {
             ParsedCapability::FileSystemScope(held_scope),
             ParsedCapability::FileSystemScope(req_scope),
         ) => scope_contains(&held_scope, &req_scope),
-        (ParsedCapability::Simple(h), ParsedCapability::EmailTemplates(_)) => h == "Email",
-        (ParsedCapability::EmailTemplates(held_tpl), ParsedCapability::EmailTemplates(req_tpl)) => {
-            req_tpl.iter().all(|t| held_tpl.contains(t))
+        (ParsedCapability::Simple(h), ParsedCapability::EmailScopes { .. }) => h == "Email",
+        (ParsedCapability::EmailScopes { .. }, ParsedCapability::Simple(r)) => r == "Email",
+        (
+            ParsedCapability::EmailScopes {
+                templates: held_templates,
+                accounts: held_accounts,
+            },
+            ParsedCapability::EmailScopes {
+                templates: req_templates,
+                accounts: req_accounts,
+            },
+        ) => {
+            req_templates
+                .iter()
+                .all(|template| held_templates.contains(template))
+                && req_accounts
+                    .iter()
+                    .all(|account| held_accounts.contains(account))
         }
         _ => false,
     }
@@ -1100,6 +1145,23 @@ fn check_capability_expr(
                         );
                     }
                 }
+                if name == "mail_queue_account" {
+                    if let Some(ExprKind::String(account)) =
+                        args.first().map(|argument| &argument.kind)
+                    {
+                        if crate::mail::is_safe_email_account_id(account) {
+                            require_capability(
+                                &format!("Email(accounts: [{account}])"),
+                                "selected tenant email account",
+                                expression.span,
+                                function,
+                                declared,
+                                errors,
+                                uses,
+                            );
+                        }
+                    }
+                }
                 if let Some(callee) = functions.get(name.as_str()) {
                     for capability in &callee.capabilities {
                         if parse_capability_spec(capability).is_some() {
@@ -1192,7 +1254,7 @@ pub fn builtin_capability_requirements(name: &str) -> &'static [(&'static str, &
         "http_get" | "http_request" | "http_json" | "http_result" => {
             &[("Network", "network access")]
         }
-        "mail_queue" => &[
+        "mail_queue" | "mail_queue_account" => &[
             ("Email", "email delivery"),
             ("Database(write)", "transactional mail queue write"),
         ],
@@ -1294,7 +1356,7 @@ pub fn project_grants_capability(grants: &HashSet<String>, capability: &str) -> 
         }
         Some(ParsedCapability::NetworkAllow(_)) => grants.contains("Network"),
         Some(ParsedCapability::FileSystemScope(_)) => grants.contains("FileSystem"),
-        Some(ParsedCapability::EmailTemplates(_)) => grants.contains("Email"),
+        Some(ParsedCapability::EmailScopes { .. }) => grants.contains("Email"),
         _ => {
             capability == "Database"
                 && grants.contains("Database(read)")
@@ -1309,7 +1371,7 @@ fn capability_config_key(capability: &str) -> String {
         Some(ParsedCapability::DatabaseWriteTables(_)) => "database_write".into(),
         Some(ParsedCapability::NetworkAllow(_)) => "network".into(),
         Some(ParsedCapability::FileSystemScope(_)) => "filesystem".into(),
-        Some(ParsedCapability::EmailTemplates(_)) => "email".into(),
+        Some(ParsedCapability::EmailScopes { .. }) => "email".into(),
         _ => match capability {
             "Database(read)" => "database_read".into(),
             "Database(write)" => "database_write".into(),

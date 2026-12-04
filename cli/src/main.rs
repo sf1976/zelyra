@@ -493,7 +493,7 @@ ZELYRA_DB_TLS_MODE=disabled
 # ZELYRA_SMTP_FROM=Zelyra <no-reply@example.test>
 # ZELYRA_SMTP_USERNAME=
 # ZELYRA_SMTP_PASSWORD=
-# For one operator-owned SMTP account per tenant, copy
+# For operator-owned SMTP accounts per tenant, copy
 # secrets/mail-accounts.example.toml to secrets/mail-accounts.toml, set mode 0600,
 # and use only ZELYRA_MAIL_ACCOUNTS_FILE (do not combine with ZELYRA_SMTP_*).
 # ZELYRA_MAIL_ACCOUNTS_FILE=secrets/mail-accounts.toml
@@ -1164,7 +1164,7 @@ console = false
         ),
         (
             "secrets/mail-accounts.example.toml",
-            "# Copy to mail-accounts.toml and set ZELYRA_MAIL_ACCOUNTS_FILE.\n# Protect the real file with mode 0600; never commit it.\n# This first version supports one SMTP account per tenant.\n\n[[accounts]]\ntenant_id = 7\nhost = \"smtp.example.test\"\nsecurity = \"starttls\"\n# port defaults to 587 for starttls, 465 for implicit_tls, and 25 for local_plaintext.\nusername = \"tenant-seven-user\"\npassword = \"replace-with-operator-secret\"\nfrom = \"Business <mail@example.test>\"\n# In Compose, mount private CA files under ./secrets and use /run/zelyra-secrets/...\n# ca_certificate = \"/run/zelyra-secrets/smtp-ca.pem\"\n\n[[accounts]]\ntenant_id = 8\nhost = \"smtp-eight.example.test\"\nsecurity = \"implicit_tls\"\nfrom = \"Business <mail@example.test>\"\n".to_owned(),
+            "# Copy to mail-accounts.toml and set ZELYRA_MAIL_ACCOUNTS_FILE.\n# Protect the real file with mode 0600; never commit it.\n# account_id defaults to \"default\" for backward compatibility.\n\n[[accounts]]\ntenant_id = 7\naccount_id = \"default\"\nhost = \"smtp.example.test\"\nsecurity = \"starttls\"\n# port defaults to 587 for starttls, 465 for implicit_tls, and 25 for local_plaintext.\nusername = \"tenant-seven-user\"\npassword = \"replace-with-operator-secret\"\nfrom = \"Business <mail@example.test>\"\n# In Compose, mount private CA files under ./secrets and use /run/zelyra-secrets/...\n# ca_certificate = \"/run/zelyra-secrets/smtp-ca.pem\"\n\n[[accounts]]\ntenant_id = 7\naccount_id = \"billing\"\nhost = \"smtp-billing.example.test\"\nsecurity = \"starttls\"\nusername = \"tenant-seven-billing\"\npassword = \"replace-with-operator-secret\"\nfrom = \"Billing <billing@example.test>\"\n\n[[accounts]]\ntenant_id = 8\nhost = \"smtp-eight.example.test\"\nsecurity = \"implicit_tls\"\nfrom = \"Business <mail@example.test>\"\n".to_owned(),
         ),
         // Keep the conventional module source directory present so the
         // generated Dockerfile can copy it even for a fresh single-file app.
@@ -9076,9 +9076,7 @@ fn project_mail_policy(path: &str) -> Result<Option<MailPolicy>, String> {
         }
         let mut document = read_tenant_mail_accounts(path, &accounts_file)?;
         if document.accounts.is_empty() || document.accounts.len() > 1_000 {
-            return Err(
-                "mail accounts file must contain between 1 and 1000 tenant accounts".into(),
-            );
+            return Err("mail accounts file must contain between 1 and 1000 SMTP accounts".into());
         }
         let mut tenant_accounts = HashMap::new();
         for mut account in document.accounts.drain(..) {
@@ -9090,6 +9088,16 @@ fn project_mail_policy(path: &str) -> Result<Option<MailPolicy>, String> {
             if host.trim().is_empty() || from.trim().is_empty() {
                 return Err(format!(
                     "tenant {} mail account requires non-empty host and from",
+                    account.tenant_id
+                ));
+            }
+            let account_id = account
+                .account_id
+                .take()
+                .unwrap_or_else(|| "default".into());
+            if !zelyra_runtime::is_safe_email_account_id(&account_id) {
+                return Err(format!(
+                    "tenant {} mail account ID must be a safe token of at most 64 ASCII letters, digits, `_`, or `-`",
                     account.tenant_id
                 ));
             }
@@ -9138,9 +9146,14 @@ fn project_mail_policy(path: &str) -> Result<Option<MailPolicy>, String> {
                 ca_certificate_pem,
                 from,
             };
-            if tenant_accounts.insert(tenant_id, mail_account).is_some() {
+            if tenant_accounts
+                .entry(tenant_id)
+                .or_insert_with(HashMap::new)
+                .insert(account_id.clone(), mail_account)
+                .is_some()
+            {
                 return Err(format!(
-                    "mail accounts file contains duplicate tenant_id {tenant_id}"
+                    "mail accounts file contains duplicate account ID `{account_id}` for tenant {tenant_id}"
                 ));
             }
         }
@@ -9223,6 +9236,7 @@ struct TenantMailAccountsDocument {
 #[serde(deny_unknown_fields)]
 struct TenantMailAccountConfig {
     tenant_id: i64,
+    account_id: Option<String>,
     host: Option<String>,
     port: Option<u16>,
     security: Option<String>,

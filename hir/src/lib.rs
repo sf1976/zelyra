@@ -1014,6 +1014,7 @@ impl<'a> Resolver<'a> {
                             | "http_json"
                             | "http_result"
                             | "mail_queue"
+                            | "mail_queue_account"
                             | "mail_queue_template"
                             | "render_markdown"
                             | "markdown_toc"

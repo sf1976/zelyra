@@ -32,9 +32,10 @@ pub struct MailPolicy {
     pub password: Option<String>,
     pub ca_certificate_pem: Option<Vec<u8>>,
     pub from: Option<String>,
-    /// Optional server-owned SMTP account mapping. When non-empty, delivery
-    /// requires a verified tenant and never falls back to the project account.
-    pub tenant_accounts: HashMap<i64, MailAccount>,
+    /// Optional server-owned SMTP accounts grouped by tenant and operator
+    /// assigned account ID. When non-empty, delivery requires a verified tenant
+    /// and never falls back to the project account.
+    pub tenant_accounts: HashMap<i64, HashMap<String, MailAccount>>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]

@@ -534,6 +534,12 @@ fn project_mail_policy_loads_private_tenant_accounts_without_secret_debug_output
             "password = \"tenant-seven-secret\"\n",
             "from = \"Seven <mail@example.test>\"\n\n",
             "[[accounts]]\n",
+            "tenant_id = 7\n",
+            "account_id = \"billing\"\n",
+            "host = \"smtp-seven-billing.example.test\"\n",
+            "security = \"implicit_tls\"\n",
+            "from = \"Seven Billing <billing@example.test>\"\n\n",
+            "[[accounts]]\n",
             "tenant_id = 8\n",
             "host = \"smtp-eight.example.test\"\n",
             "from = \"Eight <mail@example.test>\"\n",
@@ -557,11 +563,24 @@ fn project_mail_policy_loads_private_tenant_accounts_without_secret_debug_output
         .unwrap()
         .unwrap();
     assert_eq!(policy.tenant_accounts.len(), 2);
-    let seven = policy.tenant_accounts.get(&7).unwrap();
+    let seven = policy
+        .tenant_accounts
+        .get(&7)
+        .unwrap()
+        .get("default")
+        .unwrap();
     assert_eq!(seven.host, "smtp-seven.example.test");
     assert_eq!(seven.port, 587);
     assert_eq!(seven.security, "starttls");
     assert_eq!(seven.username.as_deref(), Some("tenant-seven-user"));
+    let seven_billing = policy
+        .tenant_accounts
+        .get(&7)
+        .unwrap()
+        .get("billing")
+        .unwrap();
+    assert_eq!(seven_billing.host, "smtp-seven-billing.example.test");
+    assert_eq!(policy.tenant_accounts.get(&7).unwrap().len(), 2);
     let debug = format!("{policy:?}");
     assert!(debug.contains("<redacted>"));
     assert!(!debug.contains("tenant-seven-secret"));
@@ -6182,6 +6201,7 @@ fn generated_mariadb_template_uses_selected_web_port() {
     let mail_accounts_example =
         fs::read_to_string(path.join("secrets/mail-accounts.example.toml")).unwrap();
     assert!(mail_accounts_example.contains("tenant_id = 7"));
+    assert!(mail_accounts_example.contains("account_id = \"billing\""));
     assert!(mail_accounts_example.contains("password = \"replace-with-operator-secret\""));
 
     fs::remove_dir_all(path).unwrap();

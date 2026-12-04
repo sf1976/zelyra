@@ -391,7 +391,10 @@ impl<'program, 'services> Interpreter<'program, 'services> {
                     Stmt::Expr(Expr {
                         kind: ExprKind::Call { name, .. },
                         ..
-                    }) => matches!(name.as_str(), "mail_queue" | "mail_queue_template"),
+                    }) => matches!(
+                        name.as_str(),
+                        "mail_queue" | "mail_queue_template" | "mail_queue_account"
+                    ),
                     _ => false,
                 });
                 if simple_batch {

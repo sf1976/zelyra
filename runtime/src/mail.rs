@@ -31,9 +31,32 @@ pub fn prepare_mail_queue_query_for_tenant(
     host_services: &dyn HostServices,
     trusted_tenant_id: Option<i64>,
 ) -> Result<zelyra_database::Query, RuntimeError> {
-    if !matches!(values.len(), 3..=6) {
+    prepare_mail_queue_query_for_account(
+        values,
+        argument_spans,
+        call_span,
+        host_services,
+        trusted_tenant_id,
+        None,
+    )
+}
+
+pub(crate) fn prepare_mail_queue_query_for_account(
+    values: &[Value],
+    argument_spans: &[Span],
+    call_span: Span,
+    host_services: &dyn HostServices,
+    trusted_tenant_id: Option<i64>,
+    selected_account_id: Option<&str>,
+) -> Result<zelyra_database::Query, RuntimeError> {
+    let argument_offset = usize::from(selected_account_id.is_some());
+    if !matches!(values.len().saturating_sub(argument_offset), 3..=6) {
         return Err(RuntimeError {
-            message: "mail_queue expects recipient, subject, text body, optional HTML body, and optional PDF or iCalendar attachment".into(),
+            message: if selected_account_id.is_some() {
+                "mail_queue_account expects account ID, recipient, subject, text body, optional HTML body, and optional PDF or iCalendar attachment".into()
+            } else {
+                "mail_queue expects recipient, subject, text body, optional HTML body, and optional PDF or iCalendar attachment".into()
+            },
             span: call_span,
         });
     }
@@ -50,16 +73,17 @@ pub fn prepare_mail_queue_query_for_tenant(
             }),
         }
     };
-    let to = string_argument(0)?;
-    let subject = string_argument(1)?;
-    let text_body = string_argument(2)?;
-    let html = match values.len() {
-        4 | 6 => Some(string_argument(3)?),
+    let to = string_argument(argument_offset)?;
+    let subject = string_argument(argument_offset + 1)?;
+    let text_body = string_argument(argument_offset + 2)?;
+    let content_argument_count = values.len() - argument_offset;
+    let html = match content_argument_count {
+        4 | 6 => Some(string_argument(argument_offset + 3)?),
         _ => None,
     };
-    let attachment_start = match values.len() {
-        5 => Some(3),
-        6 => Some(4),
+    let attachment_start = match content_argument_count {
+        5 => Some(argument_offset + 3),
+        6 => Some(argument_offset + 4),
         _ => None,
     };
     let attachment_storage = if let Some(start) = attachment_start {
@@ -131,6 +155,15 @@ pub fn prepare_mail_queue_query_for_tenant(
     });
     if let Some(tenant_id) = trusted_tenant_id {
         payload["tenant_id"] = serde_json::json!(tenant_id);
+    }
+    if let Some(account_id) = selected_account_id {
+        if !is_safe_email_account_id(account_id) {
+            return Err(RuntimeError {
+                message: "mail_queue_account received an invalid account ID".into(),
+                span: argument_spans.first().copied().unwrap_or(call_span),
+            });
+        }
+        payload["account_id"] = serde_json::json!(account_id);
     }
     let payload = payload.to_string();
     if payload.len() > zelyra_database::outbox::MAX_EVENT_PAYLOAD_BYTES {
@@ -250,10 +283,20 @@ pub(crate) fn mail_policy_for_delivery(
     if payload.get("tenant_id").and_then(serde_json::Value::as_i64) != Some(tenant_id) {
         return Err("mail outbox tenant does not match the verified session".into());
     }
+    let account_id = payload
+        .get("account_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("default");
+    if !is_safe_email_account_id(account_id) {
+        return Err("invalid mail outbox account ID".into());
+    }
     let account = mail
         .tenant_accounts
         .get(&tenant_id)
-        .ok_or_else(|| "no SMTP account is configured for the verified tenant".to_owned())?;
+        .and_then(|accounts| accounts.get(account_id))
+        .ok_or_else(|| {
+            "no SMTP account is configured for the verified tenant and selected account".to_owned()
+        })?;
     Ok(Some(MailPolicy {
         host: Some(account.host.clone()),
         port: Some(account.port),
@@ -264,6 +307,16 @@ pub(crate) fn mail_policy_for_delivery(
         from: Some(account.from.clone()),
         tenant_accounts: Default::default(),
     }))
+}
+
+pub fn is_safe_email_account_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 pub(crate) fn validate_mail_network_policy(

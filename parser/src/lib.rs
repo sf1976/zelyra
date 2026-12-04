@@ -49,6 +49,16 @@ fn crud_record_action(scope: Option<&str>) -> Option<zelyra_ast::CrudRecordActio
     }
 }
 
+fn is_safe_email_account_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
@@ -694,21 +704,62 @@ impl<'a> Parser<'a> {
                 format!("FileSystem(scope: {trimmed})")
             }
             "Email" => {
-                let (key, key_span) = self.ident("`templates`")?;
-                if key != "templates" {
-                    return Err(ParseError {
-                        message: "expected `templates: [...]` inside `Email(...)`".into(),
-                        span: key_span,
-                    });
-                }
-                self.expect(TokenKind::Colon, "`:` after `templates`")?;
-                let templates = self.parse_string_allowlist("allowed email template name")?;
-                for template in &templates {
-                    if template.trim().is_empty() || template.chars().any(char::is_whitespace) {
-                        return self.error(format!("invalid `Email` template name `{template}`"));
+                let mut templates = Vec::new();
+                let mut accounts = Vec::new();
+                loop {
+                    let (key, key_span) = self.ident("`templates` or `accounts`")?;
+                    self.expect(TokenKind::Colon, "`:` after email capability scope")?;
+                    match key.as_str() {
+                        "templates" if templates.is_empty() => {
+                            templates =
+                                self.parse_string_allowlist("allowed email template name")?;
+                            for template in &templates {
+                                if template.trim().is_empty()
+                                    || template.chars().any(char::is_whitespace)
+                                {
+                                    return self.error(format!(
+                                        "invalid `Email` template name `{template}`"
+                                    ));
+                                }
+                            }
+                        }
+                        "accounts" if accounts.is_empty() => {
+                            accounts = self.parse_string_allowlist("allowed email account ID")?;
+                            for account in &accounts {
+                                if !is_safe_email_account_id(account) {
+                                    return self
+                                        .error(format!("invalid `Email` account ID `{account}`"));
+                                }
+                            }
+                        }
+                        "templates" | "accounts" => {
+                            return self
+                                .error(format!("duplicate `{key}` scope inside `Email(...)`"));
+                        }
+                        _ => {
+                            return Err(ParseError {
+                                message: "expected `templates: [...]` or `accounts: [...]` inside `Email(...)`".into(),
+                                span: key_span,
+                            });
+                        }
                     }
+                    if !self.at(&TokenKind::Comma) {
+                        break;
+                    }
+                    self.advance();
+                    self.skip_newlines();
                 }
-                format!("Email(templates: [{}])", templates.join(", "))
+                if templates.is_empty() && accounts.is_empty() {
+                    return self.error("`Email(...)` must scope at least one template or account");
+                }
+                let mut scopes = Vec::new();
+                if !templates.is_empty() {
+                    scopes.push(format!("templates: [{}]", templates.join(", ")));
+                }
+                if !accounts.is_empty() {
+                    scopes.push(format!("accounts: [{}]", accounts.join(", ")));
+                }
+                format!("Email({})", scopes.join(", "))
             }
             _ => {
                 return Err(ParseError {

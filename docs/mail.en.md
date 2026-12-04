@@ -44,7 +44,7 @@ verification remains enabled.
 
 ### Tenant-bound SMTP accounts
 
-Operators can load one SMTP account per tenant. Copy the example file, protect
+Operators can load multiple SMTP accounts per tenant. Copy the example file, protect
 the real file, and set only its path instead of `ZELYRA_SMTP_*`:
 
 ```sh
@@ -56,11 +56,13 @@ chmod 600 secrets/mail-accounts.toml
 ZELYRA_MAIL_ACCOUNTS_FILE=secrets/mail-accounts.toml
 ```
 
-Each TOML account accepts `tenant_id` (positive integer), `host` (required
+Each TOML account accepts `tenant_id` (positive integer), `account_id` (optional
+stable ID, defaults to `default`), `host` (required
 hostname), `from` (required sender address), `port` (optional integer from 1 to
 65535), `security` (optional `implicit_tls`, `starttls`, or `local_plaintext`),
 `username` and `password` (optional strings, but set together), and
-`ca_certificate` (optional PEM file path). Tenant IDs must be unique. The file
+`ca_certificate` (optional PEM file path). Account IDs are unique per tenant.
+Omitting `account_id` assigns `default` for backward compatibility. The file
 must contain 1 to 1,000 accounts and be no larger than 64 KiB. Unknown fields,
 symlinks, and group/world-readable modes are rejected. Without `port`, defaults
 are 465 for `implicit_tls`, 587 for `starttls`, and 25 for `local_plaintext`;
@@ -71,11 +73,21 @@ Every SMTP host must appear exactly in `[network].allowed_hosts`.
 ```toml
 [[accounts]]
 tenant_id = 7
+account_id = "default"
 host = "smtp.example.test"
 security = "starttls"
 username = "tenant-seven-user"
 password = "replace-with-a-secret"
 from = "Company <mail@example.test>"
+
+[[accounts]]
+tenant_id = 7
+account_id = "billing"
+host = "smtp-billing.example.test"
+security = "starttls"
+username = "tenant-seven-billing"
+password = "replace-with-a-secret"
+from = "Billing <billing@example.test>"
 
 [[accounts]]
 tenant_id = 8
@@ -92,9 +104,12 @@ startup, so restart the web process and outbox worker after changes. Password
 recovery continues to use the individual `ZELYRA_SMTP_*` variables. For API
 requests, the outbox tenant ID comes from the verified session; the worker uses
 that stored value for account selection. Missing, unknown, or mismatched
-tenants are rejected without falling back to a global account. This stage
-supports one account per tenant. Multiple selectable accounts per tenant and
-role authorization for that choice remain open.
+tenants are rejected without falling back to a global account. `mail_queue(...)`
+continues to use `default`. `mail_queue_account(account_id, recipient,
+subject, text, ...)` selects another account only when the function declares
+the corresponding `Email(accounts: ["billing"])` capability and the account is
+configured for the verified tenant. The capability limits which functions may
+select it; the API route must still enforce the appropriate role permission.
 
 Process environment takes precedence over `.env`; relative config and
 certificate paths resolve from the project directory. In the generated Compose project, `./secrets` is mounted read-only at
@@ -116,8 +131,8 @@ with the provider separately.
 
 Both profiles use the SMTP parameters shown above. Keep real credentials only
 in the local/server `.env` or a secret store. Tenant-specific accounts use
-`ZELYRA_MAIL_ACCOUNTS_FILE` instead. Provider HTTP APIs, multiple selectable
-accounts per tenant, and a delivery overview remain open.
+`ZELYRA_MAIL_ACCOUNTS_FILE` instead. Provider HTTP APIs and an authorized
+delivery overview remain open.
 
 Provider references: [Mailjet SMTP parameters](https://documentation.mailjet.com/hc/en-us/articles/360043229473-How-can-I-configure-my-SMTP-parameters),
 [Mailchimp Transactional SMTP](https://mailchimp.com/developer/transactional/docs/smtp-integration/).

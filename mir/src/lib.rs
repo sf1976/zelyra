@@ -846,7 +846,7 @@ pub fn verify(program: &MirProgram) -> Result<(), Vec<MirError>> {
                                 match program.expressions.get(operation.0).map(|item| &item.kind) {
                                     Some(MirExpressionKind::Sql { .. }) => true,
                                     Some(MirExpressionKind::Call { name, .. }) => {
-                                        name == "mail_queue"
+                                        matches!(name.as_str(), "mail_queue" | "mail_queue_account")
                                     }
                                     _ => false,
                                 };
@@ -2566,8 +2566,9 @@ impl FunctionBuilder<'_> {
                             || matches!(
                                 &expression.kind,
                                 HirExprKind::Call { name, args, .. }
-                                    if name == "mail_queue"
-                                        && matches!(args.len(), 3..=6)
+                                    if ((name == "mail_queue" && matches!(args.len(), 3..=6))
+                                        || (name == "mail_queue_account"
+                                            && matches!(args.len(), 4..=7)))
                                         && args.iter().all(is_pure_mail_expression)
                             )
                     }

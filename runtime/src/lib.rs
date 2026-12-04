@@ -310,7 +310,8 @@ pub mod privacy;
 mod pure_builtins;
 mod step_budget;
 pub use mail::{
-    prepare_mail_queue_query, prepare_mail_queue_query_for_tenant, supports_mail_outbox_database,
+    is_safe_email_account_id, prepare_mail_queue_query, prepare_mail_queue_query_for_tenant,
+    supports_mail_outbox_database,
 };
 pub use markdown::{markdown_toc, render_markdown};
 pub use operators::{evaluate_binary_value, evaluate_unary_value, index_collection_value};
@@ -1434,17 +1435,25 @@ fn transaction_queries(
             {
                 queries.push(interpreter.prepare_template_mail(args, env, expression.span)?);
             }
-            ExprKind::Call { name, args, .. } if name == "mail_queue" => {
+            ExprKind::Call { name, args, .. }
+                if matches!(name.as_str(), "mail_queue" | "mail_queue_account") =>
+            {
                 if !allow_mail_queue {
                     return Err(interpreter.runtime_error(
                         expression.span,
-                        "mail_queue must be a standalone statement inside a transaction",
+                        "mail queue calls must be standalone statements inside a transaction",
                     ));
                 }
-                if !matches!(args.len(), 3..=6) {
+                let account_selected = name == "mail_queue_account";
+                let argument_offset = usize::from(account_selected);
+                if !(3 + argument_offset..=6 + argument_offset).contains(&args.len()) {
                     return Err(interpreter.runtime_error(
                         expression.span,
-                        "mail_queue expects recipient, subject, text body, optional HTML body, and optional PDF filename and Bytes",
+                        if account_selected {
+                            "mail_queue_account expects account ID, recipient, subject, text body, optional HTML body, and optional PDF filename and Bytes"
+                        } else {
+                            "mail_queue expects recipient, subject, text body, optional HTML body, and optional PDF filename and Bytes"
+                        },
                     ));
                 }
                 if args
@@ -1482,11 +1491,56 @@ fn transaction_queries(
                 for argument in args {
                     evaluated.push(interpreter.eval(argument, env)?);
                 }
+                let selected_account = if account_selected {
+                    let Value::String(account_id) = &evaluated[0] else {
+                        return Err(interpreter.runtime_error(
+                            args[0].span,
+                            "mail_queue_account account ID must be a String",
+                        ));
+                    };
+                    if !mail::is_safe_email_account_id(account_id) {
+                        return Err(interpreter.runtime_error(
+                            args[0].span,
+                            "mail_queue_account received an invalid account ID",
+                        ));
+                    }
+                    let account_capability = format!("Email(accounts: [{account_id}])");
+                    interpreter.require_runtime_capability(
+                        &account_capability,
+                        "selected tenant email account",
+                        args[0].span,
+                    )?;
+                    let tenant_id = interpreter
+                        .execution_context
+                        .sql_tenant
+                        .trusted_mail_tenant_id()
+                        .ok_or_else(|| {
+                            interpreter.runtime_error(
+                                args[0].span,
+                                "mail_queue_account requires a verified tenant session",
+                            )
+                        })?;
+                    let configured = interpreter
+                        .execution_context
+                        .mail_policy
+                        .as_ref()
+                        .and_then(|policy| policy.tenant_accounts.get(&tenant_id))
+                        .is_some_and(|accounts| accounts.contains_key(account_id));
+                    if !configured {
+                        return Err(interpreter.runtime_error(
+                            args[0].span,
+                            "selected SMTP account is not configured for the verified tenant",
+                        ));
+                    }
+                    Some(account_id.clone())
+                } else {
+                    None
+                };
                 let argument_spans = args
                     .iter()
                     .map(|argument| argument.span)
                     .collect::<Vec<_>>();
-                queries.push(prepare_mail_queue_query_for_tenant(
+                queries.push(mail::prepare_mail_queue_query_for_account(
                     &evaluated,
                     &argument_spans,
                     expression.span,
@@ -1495,11 +1549,12 @@ fn transaction_queries(
                         .execution_context
                         .sql_tenant
                         .trusted_mail_tenant_id(),
+                    selected_account.as_deref(),
                 )?);
             }
             _ => return Err(RuntimeError {
                 message:
-                    "transactions may contain only SQL statements and standalone mail_queue calls"
+                    "transactions may contain only SQL statements and standalone mail queue calls"
                         .into(),
                 span: expression.span,
             }),

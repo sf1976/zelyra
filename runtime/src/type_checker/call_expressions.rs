@@ -2693,22 +2693,50 @@ impl Checker<'_> {
                 );
             }
             Type::Unit
-        } else if name == "mail_queue" {
+        } else if matches!(name, "mail_queue" | "mail_queue_account") {
+            let account_selected = name == "mail_queue_account";
+            let argument_offset = usize::from(account_selected);
             if !type_args.is_empty() {
-                self.error(span, "mail_queue does not accept type arguments");
+                self.error(span, format!("{name} does not accept type arguments"));
             }
             if self.transaction_depth == 0 {
-                self.error(span, "mail_queue is only allowed inside a transaction");
+                self.error(span, format!("{name} is only allowed inside a transaction"));
             }
-            if !matches!(args.len(), 3..=6) {
+            if !(3 + argument_offset..=6 + argument_offset).contains(&args.len()) {
                 self.error(
                             span,
-                    "mail_queue expects recipient, subject, text body, optional HTML body, and optional PDF or iCalendar attachment",
+                    if account_selected {
+                        "mail_queue_account expects account ID, recipient, subject, text body, optional HTML body, and optional PDF or iCalendar attachment"
+                    } else {
+                        "mail_queue expects recipient, subject, text body, optional HTML body, and optional PDF or iCalendar attachment"
+                    },
                         );
                 return Type::Unknown;
             }
+            if account_selected {
+                let account_id = self.check_expr(&args[0], scopes);
+                self.expect_type(&Type::String, &account_id, args[0].span);
+                if let ExprKind::String(account_id) = &args[0].kind {
+                    if account_id.is_empty()
+                        || account_id.len() > 64
+                        || !account_id.as_bytes()[0].is_ascii_alphanumeric()
+                        || !account_id
+                            .as_bytes()
+                            .iter()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                    {
+                        self.error(args[0].span, "mail account ID must be a safe account token");
+                    }
+                }
+            }
+            let content_argument_count = args.len() - argument_offset;
             for (index, argument) in args.iter().enumerate() {
-                let is_pdf_argument = matches!((args.len(), index), (5, 4) | (6, 5));
+                if account_selected && index == 0 {
+                    continue;
+                }
+                let content_index = index - argument_offset;
+                let is_pdf_argument =
+                    matches!((content_argument_count, content_index), (5, 4) | (6, 5));
                 let actual = self.check_expr(argument, scopes);
                 if is_pdf_argument
                     && actual == Type::Bytes

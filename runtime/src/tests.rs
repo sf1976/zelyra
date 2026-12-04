@@ -5977,6 +5977,35 @@ fn main() { }
     check(&program).unwrap();
     check_capabilities(&program).unwrap();
 
+    let account_selection = parse(
+        &lex(
+            r#"fn enqueue(to: String) uses Email(accounts: ["billing"]), Database(write) {
+    transaction { mail_queue_account("billing", to, "Invoice", "Attached") }
+}
+fn main() { }"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    check(&account_selection).unwrap();
+    check_capabilities(&account_selection).unwrap();
+
+    let wrong_account_scope = parse(
+        &lex(
+            r#"fn enqueue(to: String) uses Email(accounts: ["default"]), Database(write) {
+    transaction { mail_queue_account("billing", to, "Invoice", "Attached") }
+}
+fn main() { }"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    check(&wrong_account_scope).unwrap();
+    let errors = check_capabilities(&wrong_account_scope).unwrap_err();
+    assert!(errors
+        .iter()
+        .any(|error| error.message.contains("Email(accounts: [billing])")));
+
     let missing_email = parse(
         &lex("fn main() { transaction { mail_queue(\"a@example.test\", \"Hi\", \"Body\") } }")
             .unwrap(),
@@ -6420,13 +6449,29 @@ fn tenant_mail_delivery_requires_matching_verified_tenant_and_selects_its_accoun
     policy.tenant_accounts = HashMap::from([
         (
             17,
-            account("smtp-seventeen.example.test", "17@example.test"),
+            HashMap::from([
+                (
+                    "default".into(),
+                    account("smtp-seventeen.example.test", "17@example.test"),
+                ),
+                (
+                    "billing".into(),
+                    account("smtp-billing.example.test", "billing@example.test"),
+                ),
+            ]),
         ),
-        (18, account("smtp-eighteen.example.test", "18@example.test")),
+        (
+            18,
+            HashMap::from([(
+                "default".into(),
+                account("smtp-eighteen.example.test", "18@example.test"),
+            )]),
+        ),
     ]);
     let network = NetworkPolicy {
         allowed_hosts: vec![
             "smtp-seventeen.example.test".into(),
+            "smtp-billing.example.test".into(),
             "smtp-eighteen.example.test".into(),
         ],
         timeout_ms: 1_000,
@@ -6447,6 +6492,24 @@ fn tenant_mail_delivery_requires_matching_verified_tenant_and_selects_its_accoun
     assert_eq!(
         host.0.lock().unwrap().as_slice(),
         ["smtp-seventeen.example.test"]
+    );
+
+    let selected_account_payload = payload.replace(
+        "\"tenant_id\":17",
+        "\"tenant_id\":17,\"account_id\":\"billing\"",
+    );
+    deliver_outbox_message_for_tenant_with_host(
+        "event-01-billing",
+        &selected_account_payload,
+        Some(&policy),
+        Some(&network),
+        &host,
+        Some(17),
+    )
+    .expect("an allowlisted account ID selects only that tenant's configured SMTP account");
+    assert_eq!(
+        host.0.lock().unwrap().as_slice(),
+        ["smtp-seventeen.example.test", "smtp-billing.example.test"]
     );
 
     let mismatch = deliver_outbox_message_for_tenant_with_host(
@@ -6482,7 +6545,7 @@ fn tenant_mail_delivery_requires_matching_verified_tenant_and_selects_its_accoun
     .contains("no SMTP account"));
     assert_eq!(
         host.0.lock().unwrap().as_slice(),
-        ["smtp-seventeen.example.test"]
+        ["smtp-seventeen.example.test", "smtp-billing.example.test"]
     );
 }
 

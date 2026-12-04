@@ -1579,7 +1579,10 @@ impl<'program, 'services> Interpreter<'program, 'services> {
                 }
             };
             self.http_request(&method, &url, &header_strings, body.as_deref(), span)
-        } else if matches!(name, "mail_queue" | "mail_queue_template") {
+        } else if matches!(
+            name,
+            "mail_queue" | "mail_queue_template" | "mail_queue_account"
+        ) {
             if self.transactional_query.is_none() && self.database_transaction.is_none() {
                 return Err(self
                     .runtime_error(span, format!("{name} is only allowed inside a transaction")));
@@ -1587,10 +1590,16 @@ impl<'program, 'services> Interpreter<'program, 'services> {
             let query = if name == "mail_queue_template" {
                 self.prepare_template_mail(args, env, span)?
             } else {
-                if !matches!(args.len(), 3..=6) {
+                let account_selected = name == "mail_queue_account";
+                let argument_offset = usize::from(account_selected);
+                if !(3 + argument_offset..=6 + argument_offset).contains(&args.len()) {
                     return Err(self.runtime_error(
                         span,
-                        "mail_queue expects recipient, subject, text body, optional HTML body, and optional PDF filename and Bytes",
+                        if account_selected {
+                            "mail_queue_account expects account ID, recipient, subject, text body, optional HTML body, and optional PDF filename and Bytes"
+                        } else {
+                            "mail_queue expects recipient, subject, text body, optional HTML body, and optional PDF filename and Bytes"
+                        },
                     ));
                 }
                 if args
@@ -1624,16 +1633,65 @@ impl<'program, 'services> Interpreter<'program, 'services> {
                 for argument in args {
                     evaluated.push(self.eval(argument, env)?);
                 }
+                let selected_account = if account_selected {
+                    let Value::String(account_id) = evaluated.first().ok_or_else(|| {
+                        self.runtime_error(span, "mail_queue_account requires an account ID")
+                    })?
+                    else {
+                        return Err(self.runtime_error(
+                            args[0].span,
+                            "mail_queue_account account ID must be a String",
+                        ));
+                    };
+                    if !crate::mail::is_safe_email_account_id(account_id) {
+                        return Err(self.runtime_error(
+                            args[0].span,
+                            "mail_queue_account received an invalid account ID",
+                        ));
+                    }
+                    let account_capability = format!("Email(accounts: [{account_id}])");
+                    self.require_runtime_capability(
+                        &account_capability,
+                        "selected tenant email account",
+                        args[0].span,
+                    )?;
+                    let tenant_id = self
+                        .execution_context
+                        .sql_tenant
+                        .trusted_mail_tenant_id()
+                        .ok_or_else(|| {
+                            self.runtime_error(
+                                args[0].span,
+                                "mail_queue_account requires a verified tenant session",
+                            )
+                        })?;
+                    let configured = self
+                        .execution_context
+                        .mail_policy
+                        .as_ref()
+                        .and_then(|policy| policy.tenant_accounts.get(&tenant_id))
+                        .is_some_and(|accounts| accounts.contains_key(account_id));
+                    if !configured {
+                        return Err(self.runtime_error(
+                            args[0].span,
+                            "selected SMTP account is not configured for the verified tenant",
+                        ));
+                    }
+                    Some(account_id.clone())
+                } else {
+                    None
+                };
                 let argument_spans = args
                     .iter()
                     .map(|argument| argument.span)
                     .collect::<Vec<_>>();
-                prepare_mail_queue_query_for_tenant(
+                crate::mail::prepare_mail_queue_query_for_account(
                     &evaluated,
                     &argument_spans,
                     span,
                     self.execution_context.host_services.as_ref(),
                     self.execution_context.sql_tenant.trusted_mail_tenant_id(),
+                    selected_account.as_deref(),
                 )?
             };
             if let Some(query_executor) = &mut self.transactional_query {
