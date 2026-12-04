@@ -317,7 +317,14 @@ fn files_restore_command(mut arguments: impl Iterator<Item = String>) -> ExitCod
             return ExitCode::from(1);
         }
     };
-    match storage.restore_from_directory(&input, &references) {
+    let tombstones = match load_privacy_erasure_tombstones(&database_url) {
+        Ok(tombstones) => tombstones,
+        Err(error) => {
+            eprintln!("error[E-FILE-002]: could not verify privacy erasure tombstones: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    match storage.restore_from_directory_with_tombstones(&input, &references, &tombstones) {
         Ok(summary) => {
             println!(
                 "Restored {} managed upload(s) ({} bytes) from {}.",
@@ -582,6 +589,36 @@ fn file_storage_context(entry: &str) -> Result<(Program, String, PathBuf), ExitC
         }
     };
     Ok((program, database_url, project_directory))
+}
+
+fn load_privacy_erasure_tombstones(database_url: &str) -> Result<HashSet<(i64, String)>, String> {
+    let schema_expr = if zelyra_database::is_postgres_url(database_url) {
+        "current_schema()"
+    } else {
+        "DATABASE()"
+    };
+    let table_check = format!(
+        "SELECT COUNT(*) FROM information_schema.tables \
+         WHERE table_schema = {schema_expr} AND table_name = '_zelyra_privacy_erasure_tombstones'"
+    );
+    let result = zelyra_database::execute_read_only_query(database_url, &table_check, Vec::new())
+        .map_err(|error| error.to_string())?;
+    let exists = result
+        .rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|count| count.parse::<i64>().ok())
+        .unwrap_or(0)
+        > 0;
+    if !exists {
+        return Ok(HashSet::new());
+    }
+    let tombstones = zelyra_database::privacy_retention::list_erased_tombstones(database_url, None)
+        .map_err(|error| error.to_string())?;
+    Ok(tombstones
+        .into_iter()
+        .map(|record| (record.tenant_id, record.file_ref))
+        .collect())
 }
 
 fn load_file_references(

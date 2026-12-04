@@ -83,6 +83,7 @@ mod module_init;
 mod module_settings;
 mod outbox_cli;
 mod packages;
+mod privacy_admin;
 mod privacy_cli;
 mod project;
 mod project_layout;
@@ -12898,6 +12899,10 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
             &program,
             storage_accounts_admin::RESERVED_VERSION_RESTORE_PATH,
         )
+        || project_uses_reserved_route(&program, privacy_admin::RESERVED_SUBJECT_EXPORT_PATH)
+        || project_uses_reserved_route(&program, privacy_admin::RESERVED_SUBJECT_ERASE_PATH)
+        || project_uses_reserved_route(&program, privacy_admin::KEYS_ROTATE_PATH)
+        || project_uses_reserved_route(&program, privacy_admin::KEYS_REVOKE_PATH)
     {
         diagnostic(
             &path,
@@ -14256,6 +14261,13 @@ fn generated_api_routes(
         upload_storage,
     ));
     routes.extend(storage_accounts_admin::api_routes(
+        program,
+        auth_route,
+        database_url.clone(),
+        capability_grants,
+        upload_storage,
+    ));
+    routes.extend(privacy_admin::api_routes(
         program,
         auth_route,
         database_url,

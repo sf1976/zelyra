@@ -80,6 +80,23 @@ impl FileStorage {
         backup_directory: impl AsRef<Path>,
         required_references: &HashSet<(i64, String)>,
     ) -> Result<BackupSummary, FileStorageError> {
+        let empty_tombstones = HashSet::new();
+        self.restore_from_directory_with_tombstones(
+            backup_directory,
+            required_references,
+            &empty_tombstones,
+        )
+    }
+
+    /// Restore a verified private-storage snapshot while enforcing privacy erasure
+    /// tombstones: any `(tenant_id, file_ref)` in `erased_tombstones` is excluded
+    /// from the restored tenant tree even when present in an older backup.
+    pub fn restore_from_directory_with_tombstones(
+        &self,
+        backup_directory: impl AsRef<Path>,
+        required_references: &HashSet<(i64, String)>,
+        erased_tombstones: &HashSet<(i64, String)>,
+    ) -> Result<BackupSummary, FileStorageError> {
         let _maintenance = self.acquire_maintenance_lock()?;
         let backup_root = checked_directory(backup_directory.as_ref())?;
         if backup_root.starts_with(&self.root) {
@@ -120,8 +137,13 @@ impl FileStorage {
             return Err(storage_error(error));
         }
 
-        let result =
-            self.stage_restore(&backup_root, &staged_tenants, manifest, required_references);
+        let result = self.stage_restore(
+            &backup_root,
+            &staged_tenants,
+            manifest,
+            required_references,
+            erased_tombstones,
+        );
         let summary = result?;
 
         let live_tenants = self.root.join("tenants");
@@ -175,7 +197,7 @@ impl FileStorage {
                 .ok_or_else(|| FileStorageError("upload backup exceeds its 10 GiB limit".into()))?;
             found.insert((tenant_id, file_ref.clone()));
             let tenant_directory = backup_tenants.join(tenant_id.to_string());
-            create_private_directory(&tenant_directory)?;
+            ensure_private_directory(&tenant_directory)?;
             write_new_private_file(&tenant_directory.join(&file_ref), &bytes)?;
             write_new_private_file(
                 &tenant_directory.join(format!("{file_ref}.meta")),
@@ -228,8 +250,10 @@ impl FileStorage {
         staged_tenants: &Path,
         manifest: BackupManifest,
         required_references: &HashSet<(i64, String)>,
+        erased_tombstones: &HashSet<(i64, String)>,
     ) -> Result<BackupSummary, FileStorageError> {
         let mut seen = HashSet::new();
+        let mut restored_files = 0_usize;
         let mut total_bytes = 0_u64;
         for entry in &manifest.files {
             if entry.tenant_id < 0
@@ -247,10 +271,14 @@ impl FileStorage {
                     "upload backup manifest contains an invalid or duplicate file entry".into(),
                 ));
             }
+            if erased_tombstones.contains(&(entry.tenant_id, entry.file_ref.clone())) {
+                continue;
+            }
             total_bytes = total_bytes
                 .checked_add(entry.size_bytes)
                 .filter(|total| *total <= MAX_BACKUP_BYTES)
                 .ok_or_else(|| FileStorageError("upload backup exceeds its 10 GiB limit".into()))?;
+            restored_files += 1;
 
             let source_tenant = backup_root
                 .join("tenants")
@@ -276,7 +304,7 @@ impl FileStorage {
             }
 
             let target_tenant = staged_tenants.join(entry.tenant_id.to_string());
-            create_private_directory(&target_tenant)?;
+            ensure_private_directory(&target_tenant)?;
             write_new_private_file(&target_tenant.join(&entry.file_ref), &bytes)?;
             write_new_private_file(
                 &target_tenant.join(format!("{}.meta", entry.file_ref)),
@@ -287,7 +315,7 @@ impl FileStorage {
 
         if let Some((tenant_id, file_ref)) = required_references
             .iter()
-            .find(|reference| !seen.contains(*reference))
+            .find(|reference| !erased_tombstones.contains(*reference) && !seen.contains(*reference))
         {
             return Err(FileStorageError(format!(
                 "upload restore is incomplete: database reference tenant={tenant_id} file_ref={file_ref} is missing from the backup"
@@ -295,7 +323,7 @@ impl FileStorage {
         }
         sync_directory(staged_tenants).map_err(storage_error)?;
         Ok(BackupSummary {
-            files: manifest.files.len(),
+            files: restored_files,
             total_bytes,
         })
     }
@@ -439,9 +467,22 @@ fn ensure_backup_directory(root: &Path, path: &Path) -> Result<(), FileStorageEr
     Ok(())
 }
 
-fn create_private_directory(path: &Path) -> Result<(), FileStorageError> {
-    fs::create_dir(path).map_err(storage_error)?;
-    set_private_directory_permissions(path).map_err(storage_error)
+fn ensure_private_directory(path: &Path) -> Result<(), FileStorageError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(FileStorageError(
+                    "upload directory path is not a real directory".into(),
+                ));
+            }
+            set_private_directory_permissions(path).map_err(storage_error)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(path).map_err(storage_error)?;
+            set_private_directory_permissions(path).map_err(storage_error)
+        }
+        Err(error) => Err(storage_error(error)),
+    }
 }
 
 fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<(), FileStorageError> {
@@ -671,6 +712,46 @@ mod tests {
                 .0,
             expected
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn restore_reapplies_erasure_tombstones_and_keeps_erased_files_excluded() {
+        let root = temporary_root("tombstones");
+        let live = FileStorage::new(root.join("live")).expect("create live store");
+        let kept = create_file(&live);
+        let erased = live
+            .stage(
+                7,
+                b"%PDF-1.7\nto-be-erased\n",
+                1024,
+                &["application/pdf".into()],
+            )
+            .expect("stage second PDF")
+            .publish()
+            .expect("publish second PDF");
+        let references = HashSet::from([
+            (kept.tenant_id, kept.file_ref.clone()),
+            (erased.tenant_id, erased.file_ref.clone()),
+        ]);
+        let backup = root.join("backup");
+        live.backup_to_directory(&backup, &references)
+            .expect("write storage backup");
+
+        // Simulate erasure of `erased` and full disaster recovery from pre-erasure backup.
+        fs::remove_dir_all(live.root.join("tenants")).expect("clear live files");
+        let tombstones = HashSet::from([(erased.tenant_id, erased.file_ref.clone())]);
+        let summary = live
+            .restore_from_directory_with_tombstones(&backup, &references, &tombstones)
+            .expect("restore skipping tombstoned file");
+        assert_eq!(summary.files, 1);
+        assert_eq!(summary.total_bytes, kept.size_bytes);
+        assert!(live
+            .read_verified(kept.tenant_id, &kept.file_ref, MAX_UPLOAD_BYTES)
+            .is_ok());
+        assert!(live
+            .read_verified(erased.tenant_id, &erased.file_ref, MAX_UPLOAD_BYTES)
+            .is_err());
         let _ = fs::remove_dir_all(root);
     }
 }

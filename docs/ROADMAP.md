@@ -2814,3 +2814,11 @@ Permission- and audit-gated routes (`/__zelyra/storage/account`, `/status`, and
 `/versions/restore`), the persistent `_zelyra_storage_transfers` journal with
 `zelyra files transfers setup|list|recover`, and S3 version restoration without
 bypassing Object Lock are verified on MariaDB and PostgreSQL.
+
+**1.9.7 privacy and retention (`privacy-retention`):** Durable privacy ledger
+tables (`_zelyra_privacy_file_subjects`, `_zelyra_privacy_erasure_tombstones`,
+`_zelyra_privacy_keys` via `zelyra privacy setup-ledger`), tenant- and
+audit-gated endpoints (`/__zelyra/privacy/subjects/{subject_id}/export|erase`,
+`/__zelyra/privacy/keys/rotate|revoke`), explicit `502` partial-failure
+reporting on Object Lock writes, and tombstone-enforcing backup restores
+(`zelyra files restore`) are verified on MariaDB and PostgreSQL.

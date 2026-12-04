@@ -31,6 +31,7 @@ pub use decision::{
 pub mod inbox;
 mod numeric;
 pub mod outbox;
+pub mod privacy_retention;
 pub mod sql;
 pub mod storage_transfers;
 mod temporal;

@@ -7,6 +7,7 @@ struct RetentionRouteBackend {
     writes: Mutex<Vec<String>>,
     restore_calls: Mutex<Vec<String>>,
     list_calls: Mutex<usize>,
+    fail_retention_version: Mutex<Option<String>>,
 }
 
 impl zelyra_web::file_storage::FileStorageBackend for RetentionRouteBackend {
@@ -71,6 +72,11 @@ impl zelyra_web::file_storage::FileStorageBackend for RetentionRouteBackend {
         zelyra_web::file_storage::S3ObjectRetention,
         zelyra_web::file_storage::FileStorageError,
     > {
+        if self.fail_retention_version.lock().unwrap().as_deref() == Some(version_id) {
+            return Err(zelyra_web::file_storage::FileStorageError(
+                "simulated partial provider failure".into(),
+            ));
+        }
         self.writes
             .lock()
             .unwrap()
@@ -363,7 +369,7 @@ fn file_retention_http_dispatch_checks_session_tenant_permission_preview_and_aud
     "#
     );
     let program = parse(&lex(&source).unwrap()).unwrap();
-    let schema = build_schema(&program).unwrap();
+    let schema = zelyra_database::build_schema(&program).unwrap();
     let auth_def = program.auth.first().unwrap();
     let auth = AuthRoute {
         table: auth_def.table.clone(),
@@ -809,7 +815,7 @@ fn storage_accounts_and_version_restore_http_dispatch_enforce_permissions_deacti
     "#
     );
     let program = parse(&lex(&source).unwrap()).unwrap();
-    let schema = build_schema(&program).unwrap();
+    let schema = zelyra_database::build_schema(&program).unwrap();
     let auth_def = program.auth.first().unwrap();
     let auth = AuthRoute {
         table: auth_def.table.clone(),
@@ -1066,6 +1072,584 @@ fn storage_accounts_and_version_restore_http_dispatch_enforce_permissions_deacti
         "audit failure must keep account deactivated"
     );
 
+    apply(cleanup);
+}
+
+#[test]
+fn privacy_admin_routes_require_tenant_audit_and_block_shadowing() {
+    let program = parse(
+        &lex(r#"
+                auth users { table: users audit: auth_audit_log }
+                table files scoped by tenant_id: Id { id: Id primary auto tenant_id: Id required }
+                fn main() {}
+            "#)
+        .unwrap(),
+    )
+    .unwrap();
+    let schema = zelyra_database::build_schema(&program).unwrap();
+    let auth = AuthRoute {
+        table: "users".into(),
+        login_enabled_column: None,
+        membership_table: Some("tenant_user".into()),
+        delegated_access_table: None,
+        tenant_owner_table: None,
+        tenant_owner_column: None,
+        session_table: Some("auth_sessions".into()),
+        permissions_table: None,
+        roles_table: None,
+        role_permissions_table: None,
+        audit_table: Some("auth_audit_log".into()),
+        audit_chain: false,
+        admin_path: None,
+        admin_permission: None,
+        admin_role: None,
+        login_rate_limit: zelyra_ast::ApiRateLimit {
+            requests: 5,
+            window_seconds: 900,
+        },
+        login_block_seconds: 60,
+        reset_tokens_table: None,
+        reset_rate_limits_table: None,
+        reset_rate_limit: zelyra_web::DEFAULT_RESET_RATE_LIMIT,
+        reset_block_seconds: 60,
+        mfa_table: None,
+        mfa_recovery_table: None,
+        schema,
+        csrf: CsrfProtection::new("privacy-admin-route-csrf"),
+    };
+    let storage = zelyra_web::file_storage::UploadStorageConfig::Backend(Arc::new(
+        RetentionRouteBackend::default(),
+    ));
+    let routes = privacy_admin::api_routes(
+        &program,
+        Some(&auth),
+        Some("mariadb://localhost/zelyra_test".into()),
+        None,
+        Some(&storage),
+    );
+    assert_eq!(routes.len(), 5);
+
+    let mut auth_without_audit = auth.clone();
+    auth_without_audit.audit_table = None;
+    assert!(privacy_admin::api_routes(
+        &program,
+        Some(&auth_without_audit),
+        Some("mariadb://localhost/zelyra_test".into()),
+        None,
+        Some(&storage),
+    )
+    .is_empty());
+
+    let shadow_program = parse(
+        &lex(r#"
+                page "/__zelyra/privacy/keys/rotate" { html { "<p>shadow</p>" } }
+                fn main() {}
+            "#)
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(project_uses_reserved_route(
+        &shadow_program,
+        privacy_admin::KEYS_ROTATE_PATH
+    ));
+    let erase_shadow = parse(
+        &lex(r#"
+                page "/__zelyra/privacy/subjects/00000000/erase" { html { "<p>shadow</p>" } }
+                fn main() {}
+            "#)
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(project_uses_reserved_route(
+        &erase_shadow,
+        privacy_admin::RESERVED_SUBJECT_ERASE_PATH
+    ));
+}
+
+#[test]
+#[ignore = "requires disposable MariaDB/PostgreSQL database zelyra_auth_cli197_test"]
+fn privacy_admin_http_dispatch_covers_export_erasure_holds_tombstones_keys_and_audit() {
+    let database_url = std::env::var("ZELYRA_TEST_DATABASE_URL")
+        .expect("set disposable MariaDB/PostgreSQL URL for privacy dispatch test");
+    let parsed_url = url::Url::parse(&database_url).unwrap();
+    assert_eq!(parsed_url.path(), "/zelyra_auth_cli197_test");
+    assert!(matches!(
+        parsed_url.scheme(),
+        "mariadb" | "mysql" | "postgres" | "postgresql"
+    ));
+    let postgres = zelyra_database::is_postgres_url(&database_url);
+    let engine = if postgres { "postgres" } else { "mariadb" };
+    let source = format!(
+        r#"
+        database Main {{ engine: {engine} }}
+        auth privacy_users {{
+            table: privacy_users
+            sessions: privacy_sessions
+            memberships: privacy_memberships
+            permissions: privacy_permissions
+            audit: privacy_audit
+        }}
+        table privacy_users {{
+            id: Id primary auto
+            active: Bool required
+        }}
+        table privacy_memberships {{
+            id: Id primary auto
+            user_id: Id required
+            tenant_id: Id required
+            active: Bool required
+        }}
+        table privacy_permissions {{
+            id: Id primary auto
+            user_id: Id required
+            tenant_id: Id?
+            permission: String(100) required
+        }}
+        table privacy_sessions {{
+            id: Id primary auto
+            user_id: Id required
+            token_hash: String(64) required
+            expires_at: Timestamp required
+        }}
+        table privacy_audit {{
+            id: Id primary auto
+            actor_user_id: Int?
+            event: String(100) required
+            target_user_id: Int?
+            details: String(1000) required
+            created_at: Timestamp default now
+        }}
+        table files scoped by tenant_id: Id {{
+            id: Id primary auto
+            tenant_id: Id required
+        }}
+        fn main() {{}}
+    "#
+    );
+    let program = parse(&lex(&source).unwrap()).unwrap();
+    let schema = zelyra_database::build_schema(&program).unwrap();
+    let auth_def = program.auth.first().unwrap();
+    let auth = AuthRoute {
+        table: auth_def.table.clone(),
+        login_enabled_column: auth_def.login_enabled_column.clone(),
+        membership_table: auth_def.membership_table.clone(),
+        delegated_access_table: auth_def.delegated_access_table.clone(),
+        tenant_owner_table: auth_def.tenant_owner_table.clone(),
+        tenant_owner_column: auth_def.tenant_owner_column.clone(),
+        session_table: auth_def.session_table.clone(),
+        permissions_table: auth_def.permissions_table.clone(),
+        roles_table: auth_def.roles_table.clone(),
+        role_permissions_table: auth_def.role_permissions_table.clone(),
+        audit_table: auth_def.audit_table.clone(),
+        audit_chain: auth_def.audit_chain,
+        admin_path: auth_def.admin_path.clone(),
+        admin_permission: auth_def.admin_permission.clone(),
+        admin_role: auth_def.admin_role.clone(),
+        login_rate_limit: zelyra_ast::ApiRateLimit {
+            requests: 5,
+            window_seconds: 900,
+        },
+        login_block_seconds: 60,
+        reset_tokens_table: None,
+        reset_rate_limits_table: None,
+        reset_rate_limit: zelyra_web::DEFAULT_RESET_RATE_LIMIT,
+        reset_block_seconds: 60,
+        mfa_table: None,
+        mfa_recovery_table: None,
+        schema: schema.clone(),
+        csrf: CsrfProtection::new("privacy-dispatch-test-csrf"),
+    };
+
+    let cleanup = "DROP TABLE IF EXISTS _zelyra_privacy_keys; DROP TABLE IF EXISTS _zelyra_privacy_erasure_tombstones; DROP TABLE IF EXISTS _zelyra_privacy_file_subjects; DROP TABLE IF EXISTS privacy_audit; DROP TABLE IF EXISTS privacy_sessions; DROP TABLE IF EXISTS privacy_permissions; DROP TABLE IF EXISTS privacy_memberships; DROP TABLE IF EXISTS privacy_users; DROP TABLE IF EXISTS files;";
+    let apply = |sql: &str| {
+        if postgres {
+            apply_postgres(&database_url, sql).unwrap();
+        } else {
+            apply_mariadb(&database_url, sql).unwrap();
+        }
+    };
+    apply(cleanup);
+    apply(&schema.create_sql());
+    zelyra_database::privacy_retention::setup_privacy_retention(&database_url).unwrap();
+
+    apply(
+        "INSERT INTO privacy_users (id, active) VALUES (101, TRUE), (102, TRUE);
+         INSERT INTO privacy_memberships (user_id, tenant_id, active) VALUES (101, 11, TRUE), (102, 11, TRUE), (102, 12, TRUE);
+         INSERT INTO privacy_permissions (user_id, tenant_id, permission) VALUES
+             (101, 11, 'privacy.subjects.export'),
+             (101, 11, 'privacy.subjects.erase'),
+             (101, 11, 'privacy.keys.manage'),
+             (101, 11, 'storage.retention.view'),
+             (101, 11, 'storage.retention.apply');",
+    );
+    for (user_id, token) in [(101_i64, "privacy-user-one"), (102_i64, "privacy-user-two")] {
+        let token_hash = format!("{:x}", blake2::Blake2s256::digest(token.as_bytes()));
+        apply(&format!(
+            "INSERT INTO privacy_sessions (user_id, token_hash, expires_at) VALUES ({user_id}, '{token_hash}', '2099-01-01 00:00:00');"
+        ));
+    }
+
+    let temp_root =
+        std::env::temp_dir().join(format!("zelyra-privacy-admin-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_root);
+    let live_storage = zelyra_web::file_storage::FileStorage::new(temp_root.join("live")).unwrap();
+    let kept_file = live_storage
+        .stage(
+            11,
+            b"%PDF-1.7\nkept invoice\n",
+            1024,
+            &["application/pdf".into()],
+        )
+        .unwrap()
+        .publish()
+        .unwrap();
+    let erased_file = live_storage
+        .stage(
+            11,
+            b"%PDF-1.7\nerased attachment\n",
+            1024,
+            &["application/pdf".into()],
+        )
+        .unwrap()
+        .publish()
+        .unwrap();
+
+    zelyra_database::privacy_retention::register_encryption_key(
+        &database_url,
+        11,
+        "kek-2026-01",
+        "AES-256-GCM",
+    )
+    .unwrap();
+    zelyra_database::privacy_retention::register_file_subject(
+        &database_url,
+        &zelyra_database::privacy_retention::NewFileSubject {
+            tenant_id: 11,
+            file_ref: kept_file.file_ref.clone(),
+            subject_id: "subj-alpha".into(),
+            purpose: "invoice".into(),
+            classification: "confidential".into(),
+            legal_hold: true,
+            retain_until: None,
+            key_id: Some("kek-2026-01".into()),
+        },
+    )
+    .unwrap();
+    zelyra_database::privacy_retention::register_file_subject(
+        &database_url,
+        &zelyra_database::privacy_retention::NewFileSubject {
+            tenant_id: 11,
+            file_ref: erased_file.file_ref.clone(),
+            subject_id: "subj-alpha".into(),
+            purpose: "support".into(),
+            classification: "internal".into(),
+            legal_hold: true,
+            retain_until: None,
+            key_id: Some("kek-2026-01".into()),
+        },
+    )
+    .unwrap();
+
+    // Backup before erasure so restore-with-tombstones proves erased file stays excluded.
+    let backup_dir = temp_root.join("backup");
+    let all_refs = HashSet::from([
+        (11_i64, kept_file.file_ref.clone()),
+        (11_i64, erased_file.file_ref.clone()),
+    ]);
+    live_storage
+        .backup_to_directory(&backup_dir, &all_refs)
+        .unwrap();
+
+    let mut registry = zelyra_web::file_storage::TenantStorageRegistry::default();
+    registry
+        .register_with_info(
+            zelyra_web::file_storage::TenantStorageAccountInfo {
+                tenant_id: 11,
+                backend_kind: "local".into(),
+                provider_label: Some("local".into()),
+                location: Some("local-test".into()),
+                operator: Some("privacy-test".into()),
+                quota_bytes: Some(10_000_000),
+                active: true,
+                capabilities: zelyra_web::file_storage::FileStorageBackend::capabilities(
+                    &live_storage,
+                ),
+            },
+            Arc::new(live_storage.clone()) as Arc<dyn zelyra_web::file_storage::FileStorageBackend>,
+        )
+        .unwrap();
+    let storage = zelyra_web::file_storage::UploadStorageConfig::TenantAccounts(Arc::new(registry));
+    let mut routes = privacy_admin::api_routes(
+        &program,
+        Some(&auth),
+        Some(database_url.clone()),
+        None,
+        Some(&storage),
+    );
+
+    // Also mount a retention backend with simulated failure on second version to cover partial-failure reporting.
+    let retention_now = chrono::Utc::now();
+    let retention_versions = vec![
+        zelyra_web::file_storage::S3FileVersion {
+            object: zelyra_web::file_storage::S3FileObjectKind::Content,
+            version_id: "content-v1".into(),
+            last_modified: retention_now,
+            size_bytes: Some(10),
+            is_latest: true,
+            is_delete_marker: false,
+        },
+        zelyra_web::file_storage::S3FileVersion {
+            object: zelyra_web::file_storage::S3FileObjectKind::Manifest,
+            version_id: "manifest-v1".into(),
+            last_modified: retention_now,
+            size_bytes: Some(10),
+            is_latest: true,
+            is_delete_marker: false,
+        },
+    ];
+    let mut statuses = HashMap::new();
+    for version in &retention_versions {
+        statuses.insert(
+            (format!("{:?}", version.object), version.version_id.clone()),
+            zelyra_web::file_storage::S3ObjectVersionLockStatus {
+                version_id: version.version_id.clone(),
+                retention: None,
+                legal_hold: false,
+            },
+        );
+    }
+    let retention_backend = Arc::new(RetentionRouteBackend {
+        versions: retention_versions,
+        statuses: Mutex::new(statuses),
+        fail_retention_version: Mutex::new(Some("manifest-v1".into())),
+        ..Default::default()
+    });
+    let retention_storage = zelyra_web::file_storage::UploadStorageConfig::Backend(Arc::clone(
+        &retention_backend,
+    )
+        as Arc<dyn zelyra_web::file_storage::FileStorageBackend>);
+    routes.extend(file_retention_admin::api_routes(
+        &program,
+        Some(&auth),
+        Some(database_url.clone()),
+        None,
+        Some(&retention_storage),
+    ));
+
+    let app =
+        zelyra_web::WebApp::with_database_url(Vec::new(), Vec::new(), Some(database_url.clone()))
+            .with_auth_route(auth.clone())
+            .with_apis(routes)
+            .with_upload_storage_config(storage.clone())
+            .with_database_capability(true);
+
+    let req = |method: &str, path: &str, body: &str, user_token: &str, tenant_id: i64| {
+        zelyra_web::Request {
+            method: method.to_owned(),
+            target: format!("{path}?tenant_id={tenant_id}"),
+            path: path.to_owned(),
+            headers: HashMap::from([
+                ("host".into(), "localhost".into()),
+                ("cookie".into(), format!("zelyra_session={user_token}")),
+                ("origin".into(), "http://localhost".into()),
+            ]),
+            body: body.to_owned(),
+            remote_addr: None,
+        }
+    };
+
+    // 1. Unprivileged user denied key rotation; authorized user rotates key -> export sees rotated key.
+    assert_eq!(
+        app.dispatch(&req(
+            "POST",
+            privacy_admin::KEYS_ROTATE_PATH,
+            r#"{"old_key_id":"kek-2026-01","new_key_id":"kek-2026-02","algorithm":"AES-256-GCM","reason":"quarterly rotation"}"#,
+            "privacy-user-two",
+            11,
+        ))
+        .status,
+        403
+    );
+    let rotated = app.dispatch(&req(
+        "POST",
+        privacy_admin::KEYS_ROTATE_PATH,
+        r#"{"old_key_id":"kek-2026-01","new_key_id":"kek-2026-02","algorithm":"AES-256-GCM","reason":"quarterly rotation"}"#,
+        "privacy-user-one",
+        11,
+    ));
+    assert_eq!(rotated.status, 200, "{}", rotated.body);
+
+    let export = app.dispatch(&req(
+        "GET",
+        "/__zelyra/privacy/subjects/subj-alpha/export",
+        "",
+        "privacy-user-one",
+        11,
+    ));
+    assert_eq!(export.status, 200, "{}", export.body);
+    let export_json: serde_json::Value = serde_json::from_str(&export.body).unwrap();
+    assert_eq!(export_json["files"].as_array().unwrap().len(), 2);
+    assert_eq!(export_json["keys"][0]["keyId"], "kek-2026-02");
+
+    // 2. Legal Hold blocks erasure; stale preview fingerprint rejected.
+    let preview_blocked = app.dispatch(&req(
+        "GET",
+        "/__zelyra/privacy/subjects/subj-alpha/erase",
+        "",
+        "privacy-user-one",
+        11,
+    ));
+    assert_eq!(preview_blocked.status, 200, "{}", preview_blocked.body);
+    let blocked_json: serde_json::Value = serde_json::from_str(&preview_blocked.body).unwrap();
+    let blocked_fp = blocked_json["previewFingerprint"].as_str().unwrap();
+    assert_eq!(
+        app.dispatch(&req(
+            "POST",
+            "/__zelyra/privacy/subjects/subj-alpha/erase",
+            &format!(r#"{{"preview_fingerprint":"{blocked_fp}","reason":"gdpr art 17 request"}}"#),
+            "privacy-user-one",
+            11,
+        ))
+        .status,
+        409
+    );
+    assert_eq!(
+        app.dispatch(&req(
+            "POST",
+            "/__zelyra/privacy/subjects/subj-alpha/erase",
+            &format!(
+                r#"{{"preview_fingerprint":"{}","reason":"stale test"}}"#,
+                "0".repeat(64)
+            ),
+            "privacy-user-one",
+            11,
+        ))
+        .status,
+        409
+    );
+
+    // 3. Release hold on `erased_file`, keep hold on `kept_file`, preview -> erase -> tombstone written & blob deleted.
+    assert!(zelyra_database::privacy_retention::set_file_legal_hold(
+        &database_url,
+        11,
+        &erased_file.file_ref,
+        false,
+    )
+    .unwrap());
+    let preview_ready = app.dispatch(&req(
+        "GET",
+        "/__zelyra/privacy/subjects/subj-alpha/erase",
+        "",
+        "privacy-user-one",
+        11,
+    ));
+    assert_eq!(preview_ready.status, 200);
+    let ready_json: serde_json::Value = serde_json::from_str(&preview_ready.body).unwrap();
+    let ready_fp = ready_json["previewFingerprint"].as_str().unwrap();
+    assert_eq!(
+        ready_json["erasableFiles"],
+        serde_json::json!([erased_file.file_ref])
+    );
+    assert_eq!(ready_json["blockedFiles"].as_array().unwrap().len(), 1);
+
+    let erased_resp = app.dispatch(&req(
+        "POST",
+        "/__zelyra/privacy/subjects/subj-alpha/erase",
+        &format!(
+            r#"{{"preview_fingerprint":"{ready_fp}","reason":"gdpr art 17 partial release"}}"#
+        ),
+        "privacy-user-one",
+        11,
+    ));
+    assert_eq!(erased_resp.status, 200, "{}", erased_resp.body);
+    let erased_json: serde_json::Value = serde_json::from_str(&erased_resp.body).unwrap();
+    assert_eq!(
+        erased_json["erasedFiles"],
+        serde_json::json!([erased_file.file_ref])
+    );
+    assert!(live_storage
+        .read_verified(11, &erased_file.file_ref, 1024)
+        .is_err());
+    assert!(live_storage
+        .read_verified(11, &kept_file.file_ref, 1024)
+        .is_ok());
+
+    // 4. Disaster recovery restore enforces persisted tombstones so erased file never returns.
+    let tombstone_set: HashSet<(i64, String)> =
+        zelyra_database::privacy_retention::list_erased_tombstones(&database_url, Some(11))
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.tenant_id, t.file_ref))
+            .collect();
+    let restored_store =
+        zelyra_web::file_storage::FileStorage::new(temp_root.join("restored")).unwrap();
+    let summary = restored_store
+        .restore_from_directory_with_tombstones(&backup_dir, &all_refs, &tombstone_set)
+        .unwrap();
+    assert_eq!(summary.files, 1);
+    assert!(restored_store
+        .read_verified(11, &kept_file.file_ref, 1024)
+        .is_ok());
+    assert!(restored_store
+        .read_verified(11, &erased_file.file_ref, 1024)
+        .is_err());
+
+    // 5. Retention partial-failure returns explicit 502 instead of claiming full success.
+    let ret_preview = app.dispatch(&retention_request("GET", "", "privacy-user-one", 11));
+    assert_eq!(ret_preview.status, 200, "{}", ret_preview.body);
+    let ret_fp = serde_json::from_str::<serde_json::Value>(&ret_preview.body).unwrap()
+        ["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let partial_apply = app.dispatch(&retention_request(
+        "POST",
+        &format!(r#"{{"preview_fingerprint":"{ret_fp}","mode":"GOVERNANCE","retain_until":"2030-01-01T00:00:00Z"}}"#),
+        "privacy-user-one",
+        11,
+    ));
+    assert_eq!(partial_apply.status, 502, "{}", partial_apply.body);
+    assert!(partial_apply
+        .body
+        .contains("earlier versions may already have changed"));
+    assert_eq!(retention_backend.writes.lock().unwrap().len(), 1);
+
+    // 6. Revoke key and confirm fail-closed when audit table is removed.
+    let revoked = app.dispatch(&req(
+        "POST",
+        privacy_admin::KEYS_REVOKE_PATH,
+        r#"{"key_id":"kek-2026-02","reason":"decommissioned key"}"#,
+        "privacy-user-one",
+        11,
+    ));
+    assert_eq!(revoked.status, 200, "{}", revoked.body);
+    assert!(
+        !zelyra_database::privacy_retention::is_key_usable(&database_url, 11, "kek-2026-02",)
+            .unwrap()
+    );
+
+    let audit_counts = zelyra_database::execute_query(
+        &database_url,
+        "SELECT COUNT(*) FROM privacy_audit WHERE event IN ('privacy.key.rotated','privacy.subject.exported','privacy.subject.erasure_previewed','privacy.subject.erased','privacy.key.revoked','storage.retention.apply.requested')",
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(audit_counts.rows[0][0], "7");
+
+    apply("DROP TABLE privacy_audit;");
+    assert_eq!(
+        app.dispatch(&req(
+            "POST",
+            privacy_admin::KEYS_REVOKE_PATH,
+            r#"{"key_id":"kek-2026-02","reason":"audit missing"}"#,
+            "privacy-user-one",
+            11,
+        ))
+        .status,
+        503
+    );
+
+    let _ = fs::remove_dir_all(&temp_root);
     apply(cleanup);
 }
 

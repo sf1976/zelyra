@@ -7,9 +7,62 @@ pub(super) fn privacy_command(mut args: impl Iterator<Item = String>) -> ExitCod
         usage();
         return ExitCode::from(2);
     };
-    if !matches!(subcommand.as_str(), "map" | "export-plan" | "erase-plan") {
+    if !matches!(
+        subcommand.as_str(),
+        "map" | "export-plan" | "erase-plan" | "setup-ledger"
+    ) {
         usage();
         return ExitCode::from(2);
+    }
+
+    if subcommand == "setup-ledger" {
+        let mut entry: Option<String> = None;
+        for arg in args {
+            if arg.starts_with('-') || entry.is_some() {
+                usage();
+                return ExitCode::from(2);
+            }
+            entry = Some(arg);
+        }
+        let Some(entry_path) = entry else {
+            usage();
+            return ExitCode::from(2);
+        };
+        let program = match validate(&entry_path) {
+            Ok(program) => program,
+            Err(()) => return ExitCode::from(1),
+        };
+        let project_directory = Path::new(&entry_path)
+            .parent()
+            .filter(|directory| !directory.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let database_name = program
+            .databases
+            .first()
+            .map(|database| database.name.as_str());
+        let database_url = match database_url_for_project(project_directory, database_name) {
+            Ok(Some(url)) => url,
+            Ok(None) => {
+                eprintln!(
+                    "error[E-ENV-001]: DATABASE_URL is required to set up privacy ledger tables"
+                );
+                return ExitCode::from(1);
+            }
+            Err(error) => {
+                eprintln!("error[E-ENV-001]: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        return match zelyra_database::privacy_retention::setup_privacy_retention(&database_url) {
+            Ok(()) => {
+                println!("Database privacy retention tables are ready.");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("error[E-PRIVACY-003]: privacy ledger setup failed: {error}");
+                ExitCode::from(1)
+            }
+        };
     }
 
     let mut path: Option<String> = None;

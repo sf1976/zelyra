@@ -2931,3 +2931,13 @@ Geschützte HTTP-Routen (`/__zelyra/storage/account`, `/status` und
 `/versions/restore`), die persistente Transfertabelle `_zelyra_storage_transfers`
 samt `zelyra files transfers setup|list|recover` sowie S3-Versionswiederherstellung
 ohne Object-Lock-Bypass sind auf MariaDB und PostgreSQL abgenommen.
+
+**1.9.7 Datenschutz und Aufbewahrung (`privacy-retention`):** Persistente
+Ledger-Tabellen (`_zelyra_privacy_file_subjects`,
+`_zelyra_privacy_erasure_tombstones`, `_zelyra_privacy_keys` via
+`zelyra privacy setup-ledger`), tenant-/auditgeschützte Endpunkte
+(`/__zelyra/privacy/subjects/{subject_id}/export|erase`,
+`/__zelyra/privacy/keys/rotate|revoke`), explizites `502`-Teilfehlerverhalten
+bei Object-Lock-Schreibfehlern sowie Tombstone-durchsetzende
+Backup-Wiederherstellung (`zelyra files restore`) sind auf MariaDB und
+PostgreSQL abgenommen.
