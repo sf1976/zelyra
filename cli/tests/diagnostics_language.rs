@@ -33,6 +33,8 @@ fn check_localizes_supported_names_and_preserves_structured_identity() {
     );
     assert!(english_stderr.contains("unknown function `unknown_name`"));
     assert!(english_stderr.contains("unknown.zyl:1:13"));
+    assert!(english_stderr
+        .contains("Solution: Check the function name and define or import it in this project."));
 
     let german = run(&["--error-language", "de", "check", path]);
     assert!(!german.status.success());
@@ -43,6 +45,9 @@ fn check_localizes_supported_names_and_preserves_structured_identity() {
     );
     assert!(german_stderr.contains("unbekannte Funktion `unknown_name`"));
     assert!(german_stderr.contains("unknown.zyl:1:13"));
+    assert!(german_stderr.contains(
+        "Lösung: Prüfe den Funktionsnamen und definiere oder importiere die Funktion im Projekt."
+    ));
 
     let machine = run(&["check", path, "--format=json", "--error-language=de"]);
     assert!(!machine.status.success());
@@ -54,6 +59,10 @@ fn check_localizes_supported_names_and_preserves_structured_identity() {
     assert_eq!(diagnostic["span"]["start"]["line"], 1);
     assert_eq!(diagnostic["span"]["start"]["column"], 13);
     assert_eq!(diagnostic["file"], path);
+    assert_eq!(
+        diagnostic["remedy"],
+        "Prüfe den Funktionsnamen und definiere oder importiere die Funktion im Projekt."
+    );
 
     let typed_source = directory.join("type-mismatch.zyl");
     fs::write(
@@ -80,6 +89,9 @@ fn check_localizes_supported_names_and_preserves_structured_identity() {
         german_diagnostic["message"],
         "Typkonflikt: erwartet `Int`, gefunden `String`"
     );
+    assert!(english_diagnostic["remedy"].as_str().is_some());
+    assert!(german_diagnostic["remedy"].as_str().is_some());
+    assert_ne!(english_diagnostic["remedy"], german_diagnostic["remedy"]);
     assert_eq!(english_diagnostic["span"], german_diagnostic["span"]);
     assert_eq!(english_diagnostic["file"], german_diagnostic["file"]);
 
@@ -108,6 +120,8 @@ fn check_localizes_supported_names_and_preserves_structured_identity() {
         german_diagnostic["message"],
         "Nach `else if` wird ein Block erwartet; schreibe `else if Bedingung { ... }`"
     );
+    assert!(english_diagnostic["remedy"].as_str().is_some());
+    assert!(german_diagnostic["remedy"].as_str().is_some());
     assert_eq!(english_diagnostic["span"], german_diagnostic["span"]);
     assert_eq!(english_diagnostic["file"], german_diagnostic["file"]);
 
@@ -147,4 +161,24 @@ fn unsupported_or_ambiguous_language_selection_fails_closed() {
     assert_eq!(duplicate_after_german.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&duplicate_after_german.stderr)
         .contains("darf nur einmal angegeben werden"));
+}
+
+#[test]
+fn unrecognized_diagnostics_do_not_get_speculative_remedies() {
+    let directory = std::env::temp_dir().join(format!(
+        "zelyra-error-language-unrecognized-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("invalid-token.zyl");
+    fs::write(&source, "fn main() { @ }\n").unwrap();
+    let path = source.to_str().unwrap();
+    let output = run(&["check", path, "--format=json"]);
+    assert!(!output.status.success());
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let diagnostics = document["diagnostics"].as_array().unwrap();
+    assert!(!diagnostics.is_empty());
+    assert!(diagnostics[0].get("remedy").is_none());
+    fs::remove_file(source).unwrap();
+    fs::remove_dir(directory).unwrap();
 }

@@ -1480,9 +1480,11 @@ fn span_value(source: &str, span: zelyra_ast::Span) -> Value {
 }
 
 fn diagnostic_with_span(path: &str, code: &str, message: &str, span: zelyra_ast::Span) {
-    let localized = ERROR_LANGUAGE
-        .with(|language| diagnostic_language::translate(language.get(), code, message));
+    let language = ERROR_LANGUAGE.with(std::cell::Cell::get);
+    let source_message = message;
+    let localized = diagnostic_language::translate(language, code, message);
     let message = localized.as_ref();
+    let remedy = diagnostic_language::remedy(language, code, source_message);
     let source =
         PROJECT_SOURCES.with(|sources| sources.borrow().get(span.source_id as usize).cloned());
     let captured = JSON_DIAGNOSTICS.with(|collector| {
@@ -1500,13 +1502,17 @@ fn diagnostic_with_span(path: &str, code: &str, message: &str, span: zelyra_ast:
         let source_text = source
             .as_ref()
             .map_or(collector.source.as_str(), |source| source.text.as_str());
-        collector.diagnostics.push(json!({
+        let mut diagnostic = json!({
             "code": code,
             "severity": "error",
             "message": message,
             "file": file,
             "span": span_value(source_text, span)
-        }));
+        });
+        if let Some(remedy) = &remedy {
+            diagnostic["remedy"] = Value::String(remedy.to_string());
+        }
+        collector.diagnostics.push(diagnostic);
         true
     });
     if !captured {
@@ -1516,6 +1522,17 @@ fn diagnostic_with_span(path: &str, code: &str, message: &str, span: zelyra_ast:
             span.line,
             span.column
         );
+        if let Some(remedy) = remedy {
+            eprintln!(
+                "\n{}: {}",
+                if language == ErrorLanguage::German {
+                    "Lösung"
+                } else {
+                    "Solution"
+                },
+                remedy
+            );
+        }
     }
 }
 

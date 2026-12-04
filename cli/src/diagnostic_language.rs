@@ -73,9 +73,67 @@ pub(super) fn translate<'a>(language: ErrorLanguage, code: &str, message: &'a st
     }
 }
 
+/// Return a short next step only for diagnostics whose checked context makes
+/// the remedy reliable. Unknown messages intentionally have no suggestion.
+pub(super) fn remedy(
+    language: ErrorLanguage,
+    code: &str,
+    message: &str,
+) -> Option<Cow<'static, str>> {
+    let english = language == ErrorLanguage::English;
+    let text = match code {
+        "E-NAME-001" if message.starts_with("unknown function `") && message.ends_with('`') => {
+            if english {
+                "Check the function name and define or import it in this project."
+            } else {
+                "Prüfe den Funktionsnamen und definiere oder importiere die Funktion im Projekt."
+            }
+        }
+        "E-NAME-001" if message.starts_with("unknown variable `") && message.ends_with('`') => {
+            if english {
+                "Check the name and scope; declare the value or pass it as a parameter."
+            } else {
+                "Prüfe Namen und Gültigkeitsbereich; definiere den Wert oder übergib ihn als Parameter."
+            }
+        }
+        "E-TYPE-001" if message.starts_with("type mismatch: expected `") => {
+            if english {
+                "Pass a value of the expected type, or revise the call after checking both declarations."
+            } else {
+                "Übergib einen Wert des erwarteten Typs oder prüfe beide Deklarationen, bevor du den Aufruf änderst."
+            }
+        }
+        "E-PARSE-001"
+            if message == "expected a block after `else if`; use `else if condition { ... }`" =>
+        {
+            if english {
+                "Add a block after the condition: `else if condition { ... }`."
+            } else {
+                "Füge nach der Bedingung einen Block ein: `else if Bedingung { ... }`."
+            }
+        }
+        "E-PARSE-001" if message == "expected an expression" => {
+            if english {
+                "Complete this construct with an expression valid in this position."
+            } else {
+                "Vervollständige diesen Ausdruck mit einem Wert, der an dieser Stelle zulässig ist."
+            }
+        }
+        "E-PARSE-001" if message == "expected identifier" => {
+            if english {
+                "Provide a valid identifier at this location."
+            } else {
+                "Gib an dieser Stelle einen gültigen Bezeichner an."
+            }
+        }
+        _ => return None,
+    };
+    Some(Cow::Borrowed(text))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{translate, ErrorLanguage};
+    use super::{remedy, translate, ErrorLanguage};
 
     #[test]
     fn language_selection_is_explicit_and_codes_are_not_localized() {
@@ -159,6 +217,51 @@ mod tests {
                 "unsupported error language; expected `en` or `de`"
             ),
             "Nicht unterstützte Diagnosesprache; erwartet `en` oder `de`"
+        );
+
+        assert_eq!(
+            remedy(
+                ErrorLanguage::English,
+                "E-NAME-001",
+                "unknown function `pay`"
+            ),
+            Some("Check the function name and define or import it in this project.".into())
+        );
+        assert_eq!(
+            remedy(ErrorLanguage::German, "E-NAME-001", "unknown variable `tenant`"),
+            Some("Prüfe Namen und Gültigkeitsbereich; definiere den Wert oder übergib ihn als Parameter.".into())
+        );
+        assert_eq!(
+            remedy(
+                ErrorLanguage::German,
+                "E-TYPE-001",
+                "type mismatch: expected `Int`, found `String`"
+            ),
+            Some("Übergib einen Wert des erwarteten Typs oder prüfe beide Deklarationen, bevor du den Aufruf änderst.".into())
+        );
+        assert_eq!(
+            remedy(
+                ErrorLanguage::English,
+                "E-PARSE-001",
+                "expected a block after `else if`; use `else if condition { ... }`"
+            ),
+            Some("Add a block after the condition: `else if condition { ... }`.".into())
+        );
+        assert_eq!(
+            remedy(ErrorLanguage::German, "E-PARSE-001", "expected an expression"),
+            Some("Vervollständige diesen Ausdruck mit einem Wert, der an dieser Stelle zulässig ist.".into())
+        );
+        assert_eq!(
+            remedy(
+                ErrorLanguage::German,
+                "E-PARSE-001",
+                "unexpected token in pattern"
+            ),
+            None
+        );
+        assert_eq!(
+            remedy(ErrorLanguage::German, "E-BUSINESS-014", "unknown context"),
+            None
         );
     }
 }
