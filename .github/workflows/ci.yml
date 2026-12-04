@@ -159,6 +159,13 @@ jobs:
           --health-interval=5s
           --health-timeout=5s
           --health-retries=30
+      s3mock:
+        image: adobe/s3mock:5.2.3@sha256:ab01a6946750f451ca215a47e91030695b260e4003b8a5a6201d25029b8fca92
+        env:
+          COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: zelyra-ci-test-bucket
+          JAVA_TOOL_OPTIONS: -Xmx512m -XX:MaxMetaspaceSize=128m
+        ports:
+          - 9090:9090
 
     steps:
       - name: Check out repository
@@ -217,6 +224,15 @@ jobs:
         env:
           ZELYRA_DB_TIMEOUT_TEST_URL: mariadb://root:root@127.0.0.1:3306/zelyra_ci
         run: cargo test --workspace
+      - name: Wait for local S3-compatible service
+        run: curl --silent --show-error --output /dev/null --retry 30 --retry-connrefused --retry-delay 2 --retry-max-time 60 http://127.0.0.1:9090/
+      - name: Verify S3 FileRef contract against a local provider
+        env:
+          ZELYRA_S3_TEST_ENDPOINT: http://127.0.0.1:9090
+          ZELYRA_S3_TEST_BUCKET: zelyra-ci-test-bucket
+          ZELYRA_S3_TEST_ACCESS_KEY: zelyra-ci-access-key
+          ZELYRA_S3_TEST_SECRET_KEY: zelyra-ci-secret-key
+        run: cargo test --locked -p zelyra-web file_storage::s3::tests::s3_backend_roundtrips_with_local_provider -- --ignored --exact --nocapture
       - name: Verify public HTTPS TLS connector and DNS pinning
         run: cargo test --locked -p zelyra-runtime --lib host::public_ip_tests::live_public_https_system_transport_verifies_tls_and_pins_public_resolution -- --ignored --exact
       - name: Run Clippy

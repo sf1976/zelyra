@@ -3048,10 +3048,19 @@ mod tests {
             .expect("local S3 test access key must be configured");
         let secret_key = std::env::var("ZELYRA_S3_TEST_SECRET_KEY")
             .expect("local S3 test secret key must be configured");
+        let test_prefix = format!(
+            "zelyra-ci-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock is after the Unix epoch")
+                .as_nanos()
+        );
         let backend = S3StorageBackend::new(
             S3StorageConfig::new(endpoint, "us-east-1", bucket, access_key, secret_key)
                 .with_private_endpoint_access(true)
-                .with_local_http(true),
+                .with_local_http(true)
+                .with_prefix(test_prefix),
         )
         .expect("configure local S3 backend");
         let bytes = b"%PDF-1.7\nlocal S3 integration";
@@ -3089,8 +3098,41 @@ mod tests {
         let mut actual = Vec::new();
         verified.read_to_end(&mut actual).unwrap();
         assert_eq!(actual, bytes);
-        backend
-            .remove_upload(29, &expected.file_ref)
-            .expect("delete local S3 FileRef");
+        match backend.remove_upload(29, &expected.file_ref) {
+            Ok(()) => assert!(backend
+                .metadata_upload(29, &expected.file_ref, 1024)
+                .is_err()),
+            Err(error)
+                if error
+                    .0
+                    .contains("Object Lock configuration cannot be confirmed") =>
+            {
+                // Providers that do not implement GetObjectLockConfiguration
+                // must fail closed. Confirm the FileRef remains readable; the
+                // isolated test bucket is then cleaned up below without using
+                // the application deletion path.
+                let mut retained = backend
+                    .open_verified_upload(29, &expected.file_ref, 1024)
+                    .expect("refused deletion leaves the FileRef available");
+                let mut retained_bytes = Vec::new();
+                retained.read_to_end(&mut retained_bytes).unwrap();
+                assert_eq!(retained_bytes, bytes);
+                let object_path = backend
+                    .object_path(29, &expected.file_ref, false, false)
+                    .unwrap();
+                let manifest_path = backend
+                    .object_path(29, &expected.file_ref, false, true)
+                    .unwrap();
+                backend
+                    .runtime
+                    .block_on(backend.store.delete(&object_path))
+                    .expect("clean the isolated test object");
+                backend
+                    .runtime
+                    .block_on(backend.store.delete(&manifest_path))
+                    .expect("clean the isolated test manifest");
+            }
+            Err(error) => panic!("unexpected S3 deletion result: {error}"),
+        }
     }
 }
