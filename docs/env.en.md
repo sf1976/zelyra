@@ -310,12 +310,13 @@ ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP=false
 | `ZELYRA_STORAGE_S3_CA_CERT` | Optional PEM file path; at most 64 KiB | Trust material, not a secret. Relative paths start at the project directory. For Compose, mount it read-only into the container. TLS certificate and hostname checks remain enabled. |
 
 The file supports at most 1,000 unique tenant accounts. Unknown keys, duplicate
-tenant IDs, and missing required values fail startup. Relative `root` and
-`ca_certificate` paths are relative to the project directory. An S3 account
+tenant IDs, and missing required values fail startup. Local `root` and
+`ca_certificate` paths can be project-relative; SFTP `root` must be absolute.
+An S3 account
 uses the same endpoint, bucket, TLS and DNS rules as shared S3 configuration.
 Parse errors do not include TOML values. The read buffer and parsed keys are
-zeroized after use; the active S3 backend retains the credentials needed for
-requests.
+zeroized after use; active S3 and SFTP backends retain only credentials needed
+for requests.
 
 For AWS, the S3 policy should allow only the data actions the deployment needs.
 Before logical deletion, Zelyra checks `s3:GetBucketObjectLockConfiguration`.
@@ -331,13 +332,15 @@ and the [S3 IAM actions reference](https://docs.aws.amazon.com/service-authoriza
 | --- | --- |
 | `accounts` | Required list with 1 to 1,000 entries. |
 | `tenant_id` | Non-negative integer, unique within the file; maps to the authenticated tenant. |
-| `backend` | `local` or `s3`; unknown values fail startup. |
-| `root` | Required for `local`; a dedicated project-relative or absolute directory. The project root and its parents are rejected. Existing directories must already be `0700` or stricter. Forbidden for `s3`. |
+| `backend` | `local`, `s3` or `sftp`; unknown values fail startup. |
+| `root` | Required for `local` and `sftp`; a dedicated project-relative or absolute local directory, or an absolute safe SFTP root. The project root and its parents are rejected for local storage. Existing local directories must already be `0700` or stricter. Forbidden for `s3`. |
 | `endpoint`, `region`, `bucket` | Required for `s3`; same validation and DNS rules as the shared S3 backend. |
 | `access_key_id`, `secret_access_key` | Required for `s3`; operator secrets. |
 | `prefix` | Optional S3 object prefix; defaults to `zelyra`. |
 | `allow_private_endpoint`, `allow_local_http` | Optional booleans; both default to `false`. HTTP remains limited to loopback test endpoints. |
 | `ca_certificate` | Optional PEM file path, project-relative or absolute, up to 64 KiB. |
+| `sftp_host`, `sftp_port`, `sftp_username`, `sftp_password` | Required for `sftp`; server-owned endpoint and credentials. |
+| `sftp_host_key_sha256` | Required for `sftp`; verified SHA-256 SSH host-key fingerprint. DNS is pinned at setup; there is no unverified fallback. |
 
 ```toml
 [[accounts]]
@@ -356,6 +359,16 @@ allow_local_http = false
 tenant_id = 8
 backend = "local"
 root = "storage/tenant-8"
+
+[[accounts]]
+tenant_id = 9
+backend = "sftp"
+root = "/upload/zelyra"
+sftp_host = "sftp.internal.example"
+sftp_port = 22
+sftp_username = "tenant-nine"
+sftp_password = "replace-with-operator-secret"
+sftp_host_key_sha256 = "SHA256:replace-with-verified-fingerprint"
 ```
 
 ```dotenv

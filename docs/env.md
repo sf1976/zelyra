@@ -331,10 +331,11 @@ ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP=false
 Die Datei enthält höchstens 1.000 eindeutige Mandantenkonten. Unbekannte
 Schlüssel, doppelte Mandanten-IDs und Konten ohne alle Pflichtwerte brechen den
 Start ab. Relative `root`- und `ca_certificate`-Pfade beziehen sich auf das
-Projektverzeichnis. Ein S3-Konto verwendet dieselben Endpoint-, Bucket-, TLS-
-und DNS-Regeln wie die gemeinsame S3-Konfiguration. Parse-Fehler enthalten
+Projektverzeichnis. Lokale root- und PEM-Pfade dürfen projekt-relativ sein;
+der SFTP-root muss absolut sein. Ein S3-Konto verwendet dieselben Endpoint-,
+Bucket-, TLS- und DNS-Regeln wie die gemeinsame S3-Konfiguration. Parse-Fehler enthalten
 keine TOML-Werte. Der gelesene Datei-Puffer und die geparsten Schlüssel werden
-nach Verwendung überschrieben; die aktive S3-Backend-Instanz hält die für
+nach Verwendung überschrieben; aktive S3- und SFTP-Backends halten nur die für
 Anfragen nötigen Zugangsdaten.
 
 Für AWS muss die S3-Richtlinie mindestens die tatsächlich benötigten
@@ -353,13 +354,15 @@ und die [S3-IAM-Aktionsreferenz](https://docs.aws.amazon.com/service-authorizati
 | --- | --- |
 | `accounts` | Erforderliche Liste mit 1 bis 1.000 Einträgen. |
 | `tenant_id` | Nichtnegative, innerhalb der Datei eindeutige Ganzzahl; Zuordnung zum authentifizierten Mandanten. |
-| `backend` | `local` oder `s3`; unbekannte Werte brechen den Start ab. |
-| `root` | Für `local` erforderlich; dediziertes Projekt-relatives oder absolutes Verzeichnis. Projektwurzel und deren übergeordnete Verzeichnisse sind unzulässig. Bestehende Ordner müssen bereits `0700` oder strenger geschützt sein. Bei `s3` unzulässig. |
+| `backend` | `local`, `s3` oder `sftp`; unbekannte Werte brechen den Start ab. |
+| `root` | Für `local` und `sftp` erforderlich; dediziertes Projekt-relatives oder absolutes lokales Verzeichnis beziehungsweise absolutes sicheres SFTP-Wurzelverzeichnis. Projektwurzel und deren übergeordnete Verzeichnisse sind bei lokaler Ablage unzulässig. Bestehende lokale Ordner müssen bereits `0700` oder strenger geschützt sein. Bei `s3` unzulässig. |
 | `endpoint`, `region`, `bucket` | Bei `s3` erforderlich; dieselben Validierungs- und DNS-Regeln wie beim gemeinsamen S3-Backend. |
 | `access_key_id`, `secret_access_key` | Bei `s3` erforderlich; Betreibergeheimnisse. |
 | `prefix` | Optionaler S3-Objektpräfix; Standard `zelyra`. |
 | `allow_private_endpoint`, `allow_local_http` | Optional boolesch; Standard jeweils `false`. HTTP bleibt auf Loopback-Testendpunkte beschränkt. |
 | `ca_certificate` | Optionaler PEM-Dateipfad; Projekt-relativ oder absolut, maximal 64 KiB. |
+| `sftp_host`, `sftp_port`, `sftp_username`, `sftp_password` | Bei `sftp` erforderlich; serverseitiger Endpunkt und Zugangsdaten. |
+| `sftp_host_key_sha256` | Bei `sftp` erforderlich; geprüfter SHA-256-SSH-Hostschlüssel-Fingerabdruck. DNS wird bei Einrichtung festgehalten; es gibt keinen ungeprüften Fallback. |
 
 ```toml
 [[accounts]]
@@ -378,6 +381,16 @@ allow_local_http = false
 tenant_id = 8
 backend = "local"
 root = "storage/tenant-8"
+
+[[accounts]]
+tenant_id = 9
+backend = "sftp"
+root = "/upload/zelyra"
+sftp_host = "sftp.internal.example"
+sftp_port = 22
+sftp_username = "tenant-nine"
+sftp_password = "replace-with-operator-secret"
+sftp_host_key_sha256 = "SHA256:replace-with-verified-fingerprint"
 ```
 
 ```dotenv

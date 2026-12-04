@@ -147,7 +147,7 @@ Wiederherstellung und dauerhaftes Löschen von Versionen bleiben offen. FileRef-
 weite Vorschau/Bestätigung, Rollenprüfung, Audit und Abnahme der Anbieter-
 Garantien bleiben ebenfalls offen.
 `zelyra serve` kann ein serverseitiges gemeinsames S3-Konto oder getrennte
-lokale/S3-Konten je Mandant aus einer restriktiv berechtigten TOML-Datei
+lokale/S3-/SFTP-Konten je Mandant aus einer restriktiv berechtigten TOML-Datei
 auswählen. Rollenprüfung, Audit, Rotation und Deaktivierung dieser Konten
 bleiben offen.
 Ein Regression-Fixture bestätigt, dass lokale FileRef-Manifeste und Dateien aus
@@ -156,9 +156,11 @@ Upgrades bleibt offen.
 Lokales Backend und S3 unterstützen begrenzten Metadatenzugriff und
 cursorbasiertes Auflisten. Der S3-In-Memory-Vertragstest und der lokale
 S3Mock-Test der Versionshistorie bestehen; externe S3-Abnahme bleibt offen.
-Weitere S3-Abnahmedienste, SFTP, HTTPS-WebDAV, FTPS, explizites Legacy-FTP und
-optionales `rclone` sind ebenfalls offen. Zur
-Abnahme gehören Transferstatus, Backup/Restore und Datenschutzanforderungen;
+Ein SFTP-Mandantenadapter unterstützt jetzt FileRef-Transfers mit gepinntem
+Hostschlüssel, Metadaten, Löschen und begrenztem Listing. Weitere
+S3-Abnahmedienste, CI- und
+Produktionsabnahme für SFTP, HTTPS-WebDAV, FTPS, explizites Legacy-FTP und
+optionales `rclone` sind offen. Zur Abnahme gehören Transferstatus, Backup/Restore und Datenschutzanforderungen;
 der verlinkte Plan dokumentiert geprüfte Fähigkeiten und Grenzen.
 
 Das Speicherziel umfasst außerdem Datenschutz durch Voreinstellungen,

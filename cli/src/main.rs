@@ -1117,7 +1117,7 @@ console = false
         ("secrets/.keep", String::new()),
         (
             "secrets/storage-accounts.example.toml",
-            "# Copy to storage-accounts.toml and set ZELYRA_STORAGE_BACKEND=tenant_accounts.\n# Keep real credentials in the ignored storage-accounts.toml file.\n\n[[accounts]]\ntenant_id = 7\nbackend = \"s3\"\nendpoint = \"https://s3.eu-central-1.amazonaws.com\"\nregion = \"eu-central-1\"\nbucket = \"company-private-files\"\naccess_key_id = \"replace-with-operator-key\"\nsecret_access_key = \"replace-with-operator-secret\"\nprefix = \"tenant-7\"\nallow_private_endpoint = false\nallow_local_http = false\n# ca_certificate = \"secrets/s3-ca.pem\"\n\n# Local accounts are also supported:\n# [[accounts]]\n# tenant_id = 8\n# backend = \"local\"\n# root = \"storage/tenant-8\"\n".to_owned(),
+            "# Copy to storage-accounts.toml and set ZELYRA_STORAGE_BACKEND=tenant_accounts.\n# Keep real credentials in the ignored storage-accounts.toml file.\n\n[[accounts]]\ntenant_id = 7\nbackend = \"s3\"\nendpoint = \"https://s3.eu-central-1.amazonaws.com\"\nregion = \"eu-central-1\"\nbucket = \"company-private-files\"\naccess_key_id = \"replace-with-operator-key\"\nsecret_access_key = \"replace-with-operator-secret\"\nprefix = \"tenant-7\"\nallow_private_endpoint = false\nallow_local_http = false\n# ca_certificate = \"secrets/s3-ca.pem\"\n\n# Local accounts are also supported:\n# [[accounts]]\n# tenant_id = 8\n# backend = \"local\"\n# root = \"storage/tenant-8\"\n\n# SFTP accounts require a verified SHA-256 host-key pin:\n# [[accounts]]\n# tenant_id = 9\n# backend = \"sftp\"\n# root = \"/srv/zelyra\"\n# sftp_host = \"sftp.internal.example\"\n# sftp_port = 22\n# sftp_username = \"tenant-nine\"\n# sftp_password = \"replace-with-operator-secret\"\n# sftp_host_key_sha256 = \"SHA256:replace-with-verified-fingerprint\"\n".to_owned(),
         ),
         (
             "secrets/mail-accounts.example.toml",
@@ -10554,8 +10554,8 @@ fn project_upload_storage_config(
     project_root: &Path,
 ) -> Result<zelyra_web::file_storage::UploadStorageConfig, String> {
     use zelyra_web::file_storage::{
-        FileStorageBackend, S3StorageBackend, S3StorageConfig, TenantStorageRegistry,
-        UploadStorageConfig,
+        FileStorageBackend, S3StorageBackend, S3StorageConfig, SftpStorageBackend,
+        TenantStorageRegistry, UploadStorageConfig,
     };
 
     let backend =
@@ -10664,7 +10664,10 @@ fn project_upload_storage_config(
             for mut account in document.accounts.drain(..) {
                 let backend: Arc<dyn FileStorageBackend> = match account.backend {
                     TenantStorageBackendKind::Local => {
-                        if account.has_s3_settings() || account.root.is_none() {
+                        if account.has_s3_settings()
+                            || account.has_sftp_settings()
+                            || account.root.is_none()
+                        {
                             return Err(format!(
                                 "tenant {} local storage requires only a `root` path",
                                 account.tenant_id
@@ -10683,9 +10686,9 @@ fn project_upload_storage_config(
                         Arc::new(local)
                     }
                     TenantStorageBackendKind::S3 => {
-                        if account.root.is_some() {
+                        if account.root.is_some() || account.has_sftp_settings() {
                             return Err(format!(
-                                "tenant {} S3 storage must not set `root`",
+                                "tenant {} S3 storage must not set `root` or SFTP fields",
                                 account.tenant_id
                             ));
                         }
@@ -10734,6 +10737,44 @@ fn project_upload_storage_config(
                             )
                         })?;
                         Arc::new(s3)
+                    }
+                    TenantStorageBackendKind::Sftp => {
+                        if account.has_s3_settings()
+                            || account.root.is_none()
+                            || account.sftp_host.is_none()
+                            || account.sftp_port.is_none()
+                            || account.sftp_username.is_none()
+                            || account.sftp_password.is_none()
+                            || account.sftp_host_key_sha256.is_none()
+                        {
+                            return Err(format!(
+                                "tenant {} SFTP storage requires root, sftp_host, sftp_port, sftp_username, sftp_password, and sftp_host_key_sha256 only",
+                                account.tenant_id
+                            ));
+                        }
+                        let mut password =
+                            Zeroizing::new(account.required_sftp_secret("sftp_password")?);
+                        let root = account
+                            .root
+                            .take()
+                            .expect("validated SFTP root")
+                            .to_string_lossy()
+                            .into_owned();
+                        let config = zelyra_web::file_storage::SftpStorageConfig::new(
+                            account.required_sftp("sftp_host")?,
+                            account.sftp_port.take().expect("validated SFTP port"),
+                            account.required_sftp("sftp_username")?,
+                            std::mem::take(&mut *password),
+                            account.required_sftp("sftp_host_key_sha256")?,
+                            root,
+                        );
+                        let sftp = SftpStorageBackend::new(config).map_err(|error| {
+                            format!(
+                                "tenant {} SFTP storage is invalid: {error}",
+                                account.tenant_id
+                            )
+                        })?;
+                        Arc::new(sftp)
                     }
                 };
                 registry
@@ -10814,12 +10855,18 @@ struct TenantStorageAccountConfig {
     allow_private_endpoint: Option<bool>,
     allow_local_http: Option<bool>,
     ca_certificate: Option<PathBuf>,
+    sftp_host: Option<String>,
+    sftp_port: Option<u16>,
+    sftp_username: Option<String>,
+    sftp_password: Option<String>,
+    sftp_host_key_sha256: Option<String>,
 }
 
 impl Drop for TenantStorageAccountConfig {
     fn drop(&mut self) {
         self.access_key_id.zeroize();
         self.secret_access_key.zeroize();
+        self.sftp_password.zeroize();
     }
 }
 
@@ -10834,6 +10881,32 @@ impl TenantStorageAccountConfig {
             || self.allow_private_endpoint.is_some()
             || self.allow_local_http.is_some()
             || self.ca_certificate.is_some()
+    }
+
+    fn has_sftp_settings(&self) -> bool {
+        self.sftp_host.is_some()
+            || self.sftp_port.is_some()
+            || self.sftp_username.is_some()
+            || self.sftp_password.is_some()
+            || self.sftp_host_key_sha256.is_some()
+    }
+
+    fn required_sftp(&mut self, field: &str) -> Result<String, String> {
+        match field {
+            "sftp_host" => self.sftp_host.take(),
+            "sftp_username" => self.sftp_username.take(),
+            "sftp_host_key_sha256" => self.sftp_host_key_sha256.take(),
+            _ => None,
+        }
+        .ok_or_else(|| format!("tenant {} SFTP account requires `{field}`", self.tenant_id))
+    }
+
+    fn required_sftp_secret(&mut self, field: &str) -> Result<String, String> {
+        match field {
+            "sftp_password" => self.sftp_password.take(),
+            _ => None,
+        }
+        .ok_or_else(|| format!("tenant {} SFTP account requires `{field}`", self.tenant_id))
     }
 
     fn required(&mut self, field: &str) -> Result<String, String> {
@@ -10861,6 +10934,7 @@ impl TenantStorageAccountConfig {
 enum TenantStorageBackendKind {
     Local,
     S3,
+    Sftp,
 }
 
 fn read_tenant_storage_accounts(

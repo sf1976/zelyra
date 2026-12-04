@@ -37,6 +37,8 @@ rustls = { version = "0.23", default-features = false, features = ["std", "ring"
 rustls-pemfile = "2.2.0"
 ureq = { version = "3.4.2", default-features = true }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream"] }
+russh = { version = "=0.65.4", default-features = false, features = ["ring"] }
+russh-sftp = "=4.0.0"
 quick-xml = { version = "0.41.0", features = ["serialize"] }
 lettre = { version = "0.11.23", default-features = false, features = ["builder", "smtp-transport", "rustls", "ring", "webpki-roots"] }
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "time"] }
@@ -56,3 +58,6 @@ zelyra-mail = { path = "mail", version = "1.0" }
 zelyra-runtime = { path = "runtime", version = "1.0" }
 zelyra-web = { path = "web", version = "1.0" }
 zelyra-forms = { path = "forms", version = "1.0" }
+
+[patch.crates-io]
+russh-sftp = { path = "vendor/russh-sftp" }

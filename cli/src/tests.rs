@@ -687,6 +687,15 @@ fn project_storage_configuration_selects_local_or_server_owned_s3() {
         "prefix = \"tenant-eight\"\n",
         "allow_private_endpoint = true\n",
         "allow_local_http = true\n",
+        "\n[[accounts]]\n",
+        "tenant_id = 10\n",
+        "backend = \"sftp\"\n",
+        "root = \"/srv/zelyra\"\n",
+        "sftp_host = \"localhost\"\n",
+        "sftp_port = 2222\n",
+        "sftp_username = \"tenant-ten\"\n",
+        "sftp_password = \"tenant-sftp-secret\"\n",
+        "sftp_host_key_sha256 = \"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n",
     );
     fs::write(&accounts_file, accounts_source).unwrap();
     #[cfg(unix)]
@@ -707,11 +716,15 @@ fn project_storage_configuration_selects_local_or_server_owned_s3() {
     );
     let tenant_seven = tenant_accounts.open_for_tenant(7).unwrap();
     let tenant_eight = tenant_accounts.open_for_tenant(8).unwrap();
+    let tenant_ten = tenant_accounts.open_for_tenant(10).unwrap();
     assert!(!Arc::ptr_eq(&tenant_seven, &tenant_eight));
     assert!(tenant_seven.capabilities().streaming_writes);
     assert!(tenant_eight.capabilities().streaming_writes);
+    assert!(tenant_ten.capabilities().streaming_reads);
+    assert!(tenant_ten.capabilities().listing);
     assert!(tenant_accounts.open_for_tenant(9).is_err());
     assert!(!format!("{tenant_accounts:?}").contains("tenant-eight-secret"));
+    assert!(!format!("{tenant_accounts:?}").contains("tenant-sftp-secret"));
 
     fs::write(
         &accounts_file,
@@ -6095,6 +6108,8 @@ fn generated_mariadb_template_uses_selected_web_port() {
         fs::read_to_string(path.join("secrets/storage-accounts.example.toml")).unwrap();
     assert!(storage_accounts_example.contains("tenant_id = 7"));
     assert!(storage_accounts_example.contains("backend = \"s3\""));
+    assert!(storage_accounts_example.contains("backend = \"sftp\""));
+    assert!(storage_accounts_example.contains("sftp_host_key_sha256"));
     let mail_accounts_example =
         fs::read_to_string(path.join("secrets/mail-accounts.example.toml")).unwrap();
     assert!(mail_accounts_example.contains("tenant_id = 7"));

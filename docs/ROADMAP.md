@@ -138,11 +138,14 @@ FileRef manifests and bytes remain readable without migration. Bounded local
 and tenant-prefix S3 metadata lookup and cursor-based listing are implemented;
 the S3 in-memory contract test and local S3Mock version-history listing pass.
 Read-only version listing is tenant/FileRef scoped and bounded; mutation,
-restore and permanent version deletion remain open. FileRef-wide confirmation,
-account authorization/audit, external S3 acceptance and additional S3 services,
-SFTP, HTTPS WebDAV, FTPS, explicit legacy FTP and optional `rclone` remain open.
-`zelyra serve` can select server-owned local or S3 accounts by tenant from a
-restricted TOML file. Production database upgrade acceptance, transfer states,
+restore and permanent version deletion remain open. A tenant SFTP adapter now
+supports pinned-host-key FileRef transfers, metadata, deletion and bounded
+listing. FileRef-wide confirmation, account
+authorization/audit, external S3 acceptance and additional S3 services, CI and
+production acceptance of SFTP, HTTPS WebDAV, FTPS, explicit legacy FTP and
+optional `rclone` remain open.
+`zelyra serve` can select server-owned local, S3 or SFTP accounts by tenant
+from a restricted TOML file. Production database upgrade acceptance, transfer states,
 backup/restore and privacy requirements remain open; see the linked plan for
 verified capabilities and limits.
 

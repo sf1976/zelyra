@@ -224,6 +224,31 @@ jobs:
         env:
           ZELYRA_DB_TIMEOUT_TEST_URL: mariadb://root:root@127.0.0.1:3306/zelyra_ci
         run: cargo test --workspace
+      - name: Start pinned local SFTP acceptance service
+        run: |
+          docker run --detach --name zelyra-sftp-acceptance --publish 127.0.0.1:2222:22 \
+            atmoz/sftp@sha256:54efe2a6cda236d713042e17a836d970342eea5a7568e4f60800432cec4da205 \
+            'tenant:accept-pass-197:1001:100:upload'
+          fingerprint=""
+          for attempt in $(seq 1 30); do
+            scanned_keys="$(ssh-keyscan -p 2222 127.0.0.1 2>/dev/null || true)"
+            fingerprint="$(printf '%s\n' "$scanned_keys" | ssh-keygen -lf - -E sha256 | awk '/ED25519/ {print $2; exit}')"
+            if [ -n "$fingerprint" ]; then break; fi
+            sleep 1
+          done
+          test -n "$fingerprint"
+          echo "ZELYRA_TEST_SFTP_HOST_KEY_SHA256=$fingerprint" >> "$GITHUB_ENV"
+      - name: Verify pinned SFTP tenant FileRef round trip
+        env:
+          ZELYRA_TEST_SFTP_HOST: 127.0.0.1
+          ZELYRA_TEST_SFTP_PORT: 2222
+          ZELYRA_TEST_SFTP_USERNAME: tenant
+          ZELYRA_TEST_SFTP_PASSWORD: accept-pass-197
+          ZELYRA_TEST_SFTP_ROOT: /upload/zelyra
+        run: cargo test --locked -p zelyra-web file_storage::sftp::tests::sftp_backend_roundtrips_verified_tenant_files -- --ignored --exact --nocapture
+      - name: Remove local SFTP acceptance service
+        if: always()
+        run: docker rm --force zelyra-sftp-acceptance || true
       - name: Wait for local S3-compatible service
         run: curl --silent --show-error --output /dev/null --retry 30 --retry-connrefused --retry-delay 2 --retry-max-time 60 http://127.0.0.1:9090/
       - name: Verify S3 FileRef contract against a local provider
