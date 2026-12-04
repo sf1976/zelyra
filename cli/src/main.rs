@@ -1138,6 +1138,18 @@ console = false
 # ftps_username = \"tenant-twelve\"
 # ftps_password = \"replace-with-operator-secret\"
 # ftps_ca_certificate = \"secrets/ftps-ca.pem\"
+
+# Insecure legacy FTP is disabled unless this explicit environment opt-in is set.
+# It transmits credentials and file data without encryption; use only on a trusted isolated network.
+# ZELYRA_STORAGE_ALLOW_INSECURE_FTP=true
+# [[accounts]]
+# tenant_id = 13
+# backend = \"ftp\"
+# root = \"/zelyra\"
+# ftp_host = \"legacy-ftp.internal.example\"
+# ftp_port = 21
+# ftp_username = \"tenant-thirteen\"
+# ftp_password = \"replace-with-operator-secret\"
 ".to_owned(),
         ),
         (
@@ -10575,8 +10587,9 @@ fn project_upload_storage_config(
     project_root: &Path,
 ) -> Result<zelyra_web::file_storage::UploadStorageConfig, String> {
     use zelyra_web::file_storage::{
-        FileStorageBackend, FtpsStorageBackend, S3StorageBackend, S3StorageConfig,
-        SftpStorageBackend, TenantStorageRegistry, UploadStorageConfig, WebDavStorageBackend,
+        FileStorageBackend, FtpsStorageBackend, LegacyFtpStorageBackend, LegacyFtpStorageConfig,
+        S3StorageBackend, S3StorageConfig, SftpStorageBackend, TenantStorageRegistry,
+        UploadStorageConfig, WebDavStorageBackend,
     };
 
     let backend =
@@ -10607,6 +10620,9 @@ fn project_upload_storage_config(
                     });
                 }
             }
+            if project_bool_setting(path, "ZELYRA_STORAGE_ALLOW_INSECURE_FTP", false)? {
+                return Err("ZELYRA_STORAGE_ALLOW_INSECURE_FTP requires ZELYRA_STORAGE_BACKEND=tenant_accounts".into());
+            }
             Ok(UploadStorageConfig::LocalRoot(
                 project_root.join("storage/zelyra"),
             ))
@@ -10617,6 +10633,9 @@ fn project_upload_storage_config(
                     "ZELYRA_STORAGE_ACCOUNTS_FILE requires ZELYRA_STORAGE_BACKEND=tenant_accounts"
                         .into(),
                 );
+            }
+            if project_bool_setting(path, "ZELYRA_STORAGE_ALLOW_INSECURE_FTP", false)? {
+                return Err("ZELYRA_STORAGE_ALLOW_INSECURE_FTP requires ZELYRA_STORAGE_BACKEND=tenant_accounts".into());
             }
             let required = |key: &str| {
                 project_optional_setting(path, key)?
@@ -10681,6 +10700,8 @@ fn project_upload_storage_config(
                     "storage accounts file must contain between 1 and 1000 tenant accounts".into(),
                 );
             }
+            let allow_legacy_ftp =
+                project_bool_setting(path, "ZELYRA_STORAGE_ALLOW_INSECURE_FTP", false)?;
             let mut registry = TenantStorageRegistry::default();
             for mut account in document.accounts.drain(..) {
                 let backend: Arc<dyn FileStorageBackend> = match account.backend {
@@ -10689,6 +10710,7 @@ fn project_upload_storage_config(
                             || account.has_sftp_settings()
                             || account.has_webdav_settings()
                             || account.has_ftps_settings()
+                            || account.has_ftp_settings()
                             || account.root.is_none()
                         {
                             return Err(format!(
@@ -10713,6 +10735,7 @@ fn project_upload_storage_config(
                             || account.has_sftp_settings()
                             || account.has_webdav_settings()
                             || account.has_ftps_settings()
+                            || account.has_ftp_settings()
                         {
                             return Err(format!(
                                 "tenant {} S3 storage must not set `root`, SFTP, or WebDAV fields",
@@ -10769,6 +10792,7 @@ fn project_upload_storage_config(
                         if account.has_s3_settings()
                             || account.has_webdav_settings()
                             || account.has_ftps_settings()
+                            || account.has_ftp_settings()
                             || account.root.is_none()
                             || account.sftp_host.is_none()
                             || account.sftp_port.is_none()
@@ -10809,6 +10833,7 @@ fn project_upload_storage_config(
                         if account.has_s3_settings()
                             || account.has_sftp_settings()
                             || account.has_ftps_settings()
+                            || account.has_ftp_settings()
                             || account.root.is_none()
                             || account.webdav_endpoint.is_none()
                             || account.webdav_username.is_none()
@@ -10888,6 +10913,48 @@ fn project_upload_storage_config(
                             )
                         })?;
                         Arc::new(ftps)
+                    }
+                    TenantStorageBackendKind::Ftp => {
+                        if !allow_legacy_ftp {
+                            return Err("legacy FTP is disabled; set ZELYRA_STORAGE_ALLOW_INSECURE_FTP=true only after accepting its unencrypted credential and data transport".into());
+                        }
+                        if account.has_s3_settings()
+                            || account.has_sftp_settings()
+                            || account.has_webdav_settings()
+                            || account.has_ftps_settings()
+                            || account.root.is_none()
+                            || account.ftp_host.is_none()
+                            || account.ftp_port.is_none()
+                            || account.ftp_username.is_none()
+                            || account.ftp_password.is_none()
+                        {
+                            return Err(format!(
+                                "tenant {} legacy FTP storage requires root, ftp_host, ftp_port, ftp_username, and ftp_password only",
+                                account.tenant_id
+                            ));
+                        }
+                        let mut password = Zeroizing::new(account.required_ftp_secret()?);
+                        let root = account
+                            .root
+                            .take()
+                            .expect("validated FTP root")
+                            .to_string_lossy()
+                            .into_owned();
+                        let config = LegacyFtpStorageConfig::new(
+                            account.ftp_host.take().expect("validated FTP host"),
+                            account.ftp_port.take().expect("validated FTP port"),
+                            account.ftp_username.take().expect("validated FTP username"),
+                            std::mem::take(&mut *password),
+                            root,
+                        )
+                        .with_explicit_insecure_transport();
+                        let ftp = LegacyFtpStorageBackend::new(config).map_err(|error| {
+                            format!(
+                                "tenant {} legacy FTP storage is invalid: {error}",
+                                account.tenant_id
+                            )
+                        })?;
+                        Arc::new(ftp)
                     }
                 };
                 registry
@@ -10982,6 +11049,10 @@ struct TenantStorageAccountConfig {
     ftps_username: Option<String>,
     ftps_password: Option<String>,
     ftps_ca_certificate: Option<PathBuf>,
+    ftp_host: Option<String>,
+    ftp_port: Option<u16>,
+    ftp_username: Option<String>,
+    ftp_password: Option<String>,
 }
 
 impl Drop for TenantStorageAccountConfig {
@@ -10991,6 +11062,7 @@ impl Drop for TenantStorageAccountConfig {
         self.sftp_password.zeroize();
         self.webdav_password.zeroize();
         self.ftps_password.zeroize();
+        self.ftp_password.zeroize();
     }
 }
 
@@ -11028,6 +11100,22 @@ impl TenantStorageAccountConfig {
             || self.ftps_username.is_some()
             || self.ftps_password.is_some()
             || self.ftps_ca_certificate.is_some()
+    }
+
+    fn has_ftp_settings(&self) -> bool {
+        self.ftp_host.is_some()
+            || self.ftp_port.is_some()
+            || self.ftp_username.is_some()
+            || self.ftp_password.is_some()
+    }
+
+    fn required_ftp_secret(&mut self) -> Result<String, String> {
+        self.ftp_password.take().ok_or_else(|| {
+            format!(
+                "tenant {} legacy FTP account requires `ftp_password`",
+                self.tenant_id
+            )
+        })
     }
 
     fn required_ftps(&mut self, field: &str) -> Result<String, String> {
@@ -11120,6 +11208,7 @@ enum TenantStorageBackendKind {
     Sftp,
     Webdav,
     Ftps,
+    Ftp,
 }
 
 fn read_tenant_storage_accounts(

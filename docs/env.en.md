@@ -345,6 +345,8 @@ and the [S3 IAM actions reference](https://docs.aws.amazon.com/service-authoriza
 | `webdav_allow_local_http` | Optional, defaults to `false`; only permits HTTP when every resolved address is loopback. For local acceptance services only. |
 | `ftps_host`, `ftps_port`, `ftps_username`, `ftps_password` | Required for `ftps`; explicit FTPS with mandatory TLS certificate verification, server-owned endpoint and credentials. DNS is pinned at setup; passive data connections must use the pinned host addresses. |
 | `ftps_ca_certificate` | Optional PEM bundle path, project-relative or absolute, up to 64 KiB; adds private trust roots for self-hosted FTPS certificates. |
+| `ZELYRA_STORAGE_ALLOW_INSECURE_FTP` | Boolean; default `false`; only with `tenant_accounts` | Explicit operator opt-in for legacy FTP. Credentials and file bytes are sent without encryption. Use only on a trusted isolated network; prefer FTPS/SFTP/WebDAV. |
+| `ftp_host`, `ftp_port`, `ftp_username`, `ftp_password` | Required for `ftp`; only loaded when `ZELYRA_STORAGE_ALLOW_INSECURE_FTP=true` | Operator-owned account; DNS is pinned and passive data connections are restricted to those host addresses. This does not authenticate the server or encrypt transport. |
 
 ```toml
 [[accounts]]
@@ -392,6 +394,18 @@ ftps_port = 21
 ftps_username = "tenant-twelve"
 ftps_password = "replace-with-operator-secret"
 ftps_ca_certificate = "secrets/ftps-ca.pem"
+
+# Insecure legacy FTP is disabled by default.
+# In an isolated test/legacy environment, also set this in .env:
+# ZELYRA_STORAGE_ALLOW_INSECURE_FTP=true
+# [[accounts]]
+# tenant_id = 13
+# backend = "ftp"
+# root = "/zelyra"
+# ftp_host = "legacy-ftp.internal.example"
+# ftp_port = 21
+# ftp_username = "tenant-thirteen"
+# ftp_password = "replace-with-operator-secret"
 ```
 
 ```dotenv

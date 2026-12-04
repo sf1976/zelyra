@@ -305,6 +305,36 @@ jobs:
           if [ -n "${ZELYRA_FTPS_ACCEPTANCE_DIR:-}" ]; then
             python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "${ZELYRA_FTPS_ACCEPTANCE_DIR}"
           fi
+      - name: Start explicit opt-in legacy FTP acceptance service
+        run: |
+          ftp_acceptance_dir="${RUNNER_TEMP}/zelyra-ftp-acceptance"
+          mkdir -p "${ftp_acceptance_dir}/root"
+          python3 scripts/ftp_acceptance_server.py --root "${ftp_acceptance_dir}/root" \
+            > "${ftp_acceptance_dir}/server.log" 2>&1 &
+          echo "ZELYRA_FTP_ACCEPTANCE_PID=$!" >> "$GITHUB_ENV"
+          echo "ZELYRA_FTP_ACCEPTANCE_DIR=${ftp_acceptance_dir}" >> "$GITHUB_ENV"
+          for attempt in $(seq 1 30); do
+            if python3 -c 'import socket; socket.create_connection(("127.0.0.1", 2122), timeout=1).close()' 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          python3 -c 'import socket; socket.create_connection(("127.0.0.1", 2122), timeout=1).close()'
+      - name: Verify explicitly enabled legacy-FTP tenant FileRef round trip
+        env:
+          ZELYRA_TEST_LEGACY_FTP_HOST: 127.0.0.1
+          ZELYRA_TEST_LEGACY_FTP_PORT: 2122
+          ZELYRA_TEST_LEGACY_FTP_USERNAME: tenant
+          ZELYRA_TEST_LEGACY_FTP_PASSWORD: accept-pass-197
+          ZELYRA_TEST_LEGACY_FTP_ROOT: /zelyra
+        run: cargo test --locked -p zelyra-web file_storage::legacy_ftp::tests::legacy_ftp_backend_roundtrips_verified_tenant_files -- --ignored --exact --nocapture
+      - name: Stop local legacy FTP acceptance service
+        if: always()
+        run: |
+          if [ -n "${ZELYRA_FTP_ACCEPTANCE_PID:-}" ]; then kill "${ZELYRA_FTP_ACCEPTANCE_PID}" || true; fi
+          if [ -n "${ZELYRA_FTP_ACCEPTANCE_DIR:-}" ]; then
+            python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "${ZELYRA_FTP_ACCEPTANCE_DIR}"
+          fi
       - name: Start pinned local WebDAV acceptance service
         run: |
           docker run --detach --name zelyra-webdav-acceptance --publish 127.0.0.1:8081:8081 \

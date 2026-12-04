@@ -603,6 +603,7 @@ fn project_storage_configuration_selects_local_or_server_owned_s3() {
         "ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP",
         "ZELYRA_STORAGE_S3_CA_CERT",
         "ZELYRA_STORAGE_ACCOUNTS_FILE",
+        "ZELYRA_STORAGE_ALLOW_INSECURE_FTP",
     ];
     let previous = keys
         .iter()
@@ -712,6 +713,14 @@ fn project_storage_configuration_selects_local_or_server_owned_s3() {
         "ftps_port = 2121\n",
         "ftps_username = \"tenant-twelve\"\n",
         "ftps_password = \"tenant-ftps-secret\"\n",
+        "\n[[accounts]]\n",
+        "tenant_id = 13\n",
+        "backend = \"ftp\"\n",
+        "root = \"/zelyra\"\n",
+        "ftp_host = \"127.0.0.1\"\n",
+        "ftp_port = 2122\n",
+        "ftp_username = \"tenant-thirteen\"\n",
+        "ftp_password = \"tenant-ftp-secret\"\n",
     );
     fs::write(&accounts_file, accounts_source).unwrap();
     #[cfg(unix)]
@@ -722,6 +731,14 @@ fn project_storage_configuration_selects_local_or_server_owned_s3() {
     fs::write(
         directory.join(".env"),
         "ZELYRA_STORAGE_BACKEND=tenant_accounts\nZELYRA_STORAGE_ACCOUNTS_FILE=storage-accounts.toml\n",
+    )
+    .unwrap();
+    let legacy_ftp_disabled =
+        project_upload_storage_config(entry.to_str().unwrap(), &directory).unwrap_err();
+    assert!(legacy_ftp_disabled.contains("legacy FTP is disabled"));
+    fs::write(
+        directory.join(".env"),
+        "ZELYRA_STORAGE_BACKEND=tenant_accounts\nZELYRA_STORAGE_ACCOUNTS_FILE=storage-accounts.toml\nZELYRA_STORAGE_ALLOW_INSECURE_FTP=true\n",
     )
     .unwrap();
     let tenant_accounts =
@@ -735,6 +752,7 @@ fn project_storage_configuration_selects_local_or_server_owned_s3() {
     let tenant_ten = tenant_accounts.open_for_tenant(10).unwrap();
     let tenant_eleven = tenant_accounts.open_for_tenant(11).unwrap();
     let tenant_twelve = tenant_accounts.open_for_tenant(12).unwrap();
+    let tenant_thirteen = tenant_accounts.open_for_tenant(13).unwrap();
     assert!(!Arc::ptr_eq(&tenant_seven, &tenant_eight));
     assert!(tenant_seven.capabilities().streaming_writes);
     assert!(tenant_eight.capabilities().streaming_writes);
@@ -744,11 +762,15 @@ fn project_storage_configuration_selects_local_or_server_owned_s3() {
     assert!(tenant_eleven.capabilities().streaming_writes);
     assert!(tenant_twelve.capabilities().streaming_writes);
     assert!(!tenant_twelve.capabilities().listing);
+    assert!(tenant_thirteen.capabilities().streaming_reads);
+    assert!(tenant_thirteen.capabilities().streaming_writes);
+    assert!(!tenant_thirteen.capabilities().listing);
     assert!(tenant_accounts.open_for_tenant(9).is_err());
     assert!(!format!("{tenant_accounts:?}").contains("tenant-eight-secret"));
     assert!(!format!("{tenant_accounts:?}").contains("tenant-sftp-secret"));
     assert!(!format!("{tenant_accounts:?}").contains("tenant-webdav-secret"));
     assert!(!format!("{tenant_accounts:?}").contains("tenant-ftps-secret"));
+    assert!(!format!("{tenant_accounts:?}").contains("tenant-ftp-secret"));
 
     fs::write(
         &accounts_file,
@@ -6137,6 +6159,8 @@ fn generated_mariadb_template_uses_selected_web_port() {
     assert!(storage_accounts_example.contains("backend = \"webdav\""));
     assert!(storage_accounts_example.contains("webdav_endpoint"));
     assert!(storage_accounts_example.contains("backend = \"ftps\""));
+    assert!(storage_accounts_example.contains("backend = \"ftp\""));
+    assert!(storage_accounts_example.contains("ZELYRA_STORAGE_ALLOW_INSECURE_FTP=true"));
     let mail_accounts_example =
         fs::read_to_string(path.join("secrets/mail-accounts.example.toml")).unwrap();
     assert!(mail_accounts_example.contains("tenant_id = 7"));

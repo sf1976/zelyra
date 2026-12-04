@@ -367,6 +367,8 @@ und die [S3-IAM-Aktionsreferenz](https://docs.aws.amazon.com/service-authorizati
 | `webdav_allow_local_http` | Optional, Standard `false`; HTTP ist nur erlaubt, wenn alle aufgelösten Adressen Loopback sind. Nur für lokale Abnahmedienste. |
 | `ftps_host`, `ftps_port`, `ftps_username`, `ftps_password` | Bei `ftps` erforderlich; explizites FTPS mit verpflichtender TLS-Zertifikatsprüfung, serverseitigem Endpunkt und Zugangsdaten. DNS wird bei der Einrichtung festgehalten; passive Datenverbindungen müssen dieselben gepinnten Hostadressen verwenden. |
 | `ftps_ca_certificate` | Optionaler PEM-Bundle-Pfad, projekt-relativ oder absolut, maximal 64 KiB; ergänzt private Vertrauensanker für selbst betriebene FTPS-Zertifikate. |
+| `ZELYRA_STORAGE_ALLOW_INSECURE_FTP` | Boolesch; Standard `false`; nur mit `tenant_accounts` | Explizite Betreiberfreigabe für Legacy-FTP. Zugangsdaten und Dateiinhalt werden unverschlüsselt übertragen. Nur in isolierten vertrauenswürdigen Netzen; FTPS/SFTP/WebDAV bevorzugen. |
+| `ftp_host`, `ftp_port`, `ftp_username`, `ftp_password` | Bei `ftp` erforderlich; nur geladen, wenn `ZELYRA_STORAGE_ALLOW_INSECURE_FTP=true` | Betreiberkonto; DNS wird festgehalten und passive Datenverbindungen auf dieselben Hostadressen begrenzt. Das pinnt keine Identität und ersetzt keine Transportverschlüsselung. |
 
 ```toml
 [[accounts]]
@@ -414,6 +416,18 @@ ftps_port = 21
 ftps_username = "tenant-twelve"
 ftps_password = "replace-with-operator-secret"
 ftps_ca_certificate = "secrets/ftps-ca.pem"
+
+# Unsicheres Legacy-FTP ist standardmäßig gesperrt.
+# In einer isolierten Test-/Legacy-Umgebung zusätzlich in .env setzen:
+# ZELYRA_STORAGE_ALLOW_INSECURE_FTP=true
+# [[accounts]]
+# tenant_id = 13
+# backend = "ftp"
+# root = "/zelyra"
+# ftp_host = "legacy-ftp.internal.example"
+# ftp_port = 21
+# ftp_username = "tenant-thirteen"
+# ftp_password = "replace-with-operator-secret"
 ```
 
 ```dotenv
