@@ -217,7 +217,7 @@ fn reserve_booking(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
     if ends_at <= starts_at { return Err("The booking interval must be non-empty") }
     if requested_units <= 0 { return Err("Requested booking units must be positive") }
     request_key_hash = hash_sha256(request_key)
-    request_hash = hash_sha256(json_encode((room_id, starts_at, ends_at, requested_units)))
+    request_hash = hash_sha256(json_encode((room_id, starts_at, ends_at, requested_units, customer_email)))
     transaction {
         _busy = calendar_reserve_lock_intervals("RoomBookings", tenant_id, room_id, starts_at, ends_at)
         prior = sql_decode<PriorBooking[]>(sql<Int[]> {

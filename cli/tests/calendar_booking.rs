@@ -656,6 +656,25 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     let first = fixture.reserve(11, "first");
     assert!(booking_id(&first).is_some(), "{first:?}");
     assert_eq!(fixture.reserve(11, "first"), first);
+    let changed_email = execute_api_function_with_capabilities_and_policies(
+        &fixture.program,
+        "reserve_booking",
+        vec![
+            Value::Int(7),
+            Value::Int(11),
+            Value::Timestamp(START),
+            Value::Timestamp(START + HOUR),
+            Value::String("first".into()),
+            Value::String("other@example.test".into()),
+            Value::Int(1),
+        ],
+        Some(&fixture.url),
+        None,
+        None,
+        Some(7),
+    )
+    .unwrap();
+    assert_denied(changed_email);
     assert_eq!(fixture.count(11), 1);
     assert_eq!(
         fixture.outbox_count(),

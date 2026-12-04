@@ -2947,3 +2947,9 @@ Rollenprüfung, Mailjet-/Mandrill-Adapter-Mocks, signierte Mandrill-Callbacks,
 lokaler TLS-SMTP-Sink mit `.ics`-Anhang, grafische Verwaltungsansicht
 (`GET /__zelyra/mail/delivery/ui`) sowie selektive Outbox-/Callback-Bereinigung
 (`zelyra outbox prune-retention`) sind auf MariaDB und PostgreSQL abgenommen.
+
+**1.9.7 Kalenderkorrekturen:** Das Buchungsbeispiel bindet die Kundenadresse an
+den Idempotenz-Hash. Monatszahlen verwenden die deklarierten belegenden Zustände;
+Ereignisse über Tagesgrenzen zeigen Datumsangaben. Bestehende Beispiel-Hashes
+erfordern eine Upgrade-Betrachtung; öffentliche Tokens, Anbieteradapter und
+Browserabnahme bleiben offen.

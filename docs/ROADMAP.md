@@ -2828,3 +2828,8 @@ enforcement, Mailjet/Mandrill adapter mocks, signed Mandrill callbacks, local
 TLS SMTP sink with `.ics` attachments, graphical delivery admin UI
 (`GET /__zelyra/mail/delivery/ui`), and selective terminal retention pruning
 (`zelyra outbox prune-retention`) are verified on MariaDB and PostgreSQL.
+
+**1.9.7 calendar corrections:** The booking example binds customer email to
+its idempotency hash. Month counts use the declared occupying states, and
+cross-day event labels include dates. Existing example hashes require upgrade
+consideration; public tokens, provider adapters and browser acceptance remain open.

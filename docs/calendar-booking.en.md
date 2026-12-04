@@ -133,6 +133,11 @@ verified session.
 
 ## Boundaries
 
+Idempotency binds the customer email as well as resource, interval and units.
+Rows created by earlier unreleased versions of this example use a different
+request hash; their retries are rejected. Migrate or preserve the old handler
+for existing deployments rather than rewriting hashes without the original inputs.
+
 The example's effectful database reservation path is exercised through the
 normal AST runtime and real MariaDB/PostgreSQL drivers. The deterministic date,
 time, duration, timestamp, free-window, capacity, weekly-window, and iCalendar

@@ -51,6 +51,7 @@ pub(super) struct ViewEvent {
     pub starts: NaiveDateTime,
     pub ends: NaiveDateTime,
     pub state: String,
+    pub occupying: bool,
 }
 
 fn monday_of(date: NaiveDate) -> NaiveDate {
@@ -96,10 +97,22 @@ fn step(kind: ViewKind, anchor: NaiveDate, forward: bool) -> NaiveDate {
 }
 
 fn event_line(event: &ViewEvent) -> String {
+    let times = if event.starts.date() == event.ends.date() {
+        format!(
+            "{}–{}",
+            event.starts.format("%H:%M"),
+            event.ends.format("%H:%M")
+        )
+    } else {
+        format!(
+            "{}–{}",
+            event.starts.format("%Y-%m-%d %H:%M"),
+            event.ends.format("%Y-%m-%d %H:%M")
+        )
+    };
     format!(
-        "{}–{} · booking #{} · resource {} · {}",
-        event.starts.format("%H:%M"),
-        event.ends.format("%H:%M"),
+        "{} · booking #{} · resource {} · {}",
+        times,
         event.id,
         escape_html(&event.resource),
         escape_html(&event.state)
@@ -210,8 +223,9 @@ pub(super) fn render_view(context: &RenderContext<'_>, events: &[ViewEvent]) -> 
                         link(ViewKind::Day, day, false),
                         day.day()
                     ));
-                    if !on_day.is_empty() {
-                        body.push_str(&format!("<div>{} booking(s)</div>", on_day.len()));
+                    let occupying = on_day.iter().filter(|event| event.occupying).count();
+                    if occupying > 0 {
+                        body.push_str(&format!("<div>{occupying} booking(s)</div>"));
                     }
                     body.push_str("</td>");
                 }
@@ -354,6 +368,7 @@ struct Binding {
     starts: String,
     ends: String,
     state: String,
+    occupying_states: Vec<String>,
 }
 
 fn storage_name(table: &TableDef, field: &str) -> Option<String> {
@@ -417,6 +432,11 @@ fn bindings(program: &Program) -> Vec<Binding> {
                 starts,
                 ends,
                 state,
+                occupying_states: calendar
+                    .occupying_states
+                    .iter()
+                    .map(|(state, _)| state.clone())
+                    .collect(),
             });
         }
     }
@@ -514,6 +534,7 @@ fn load_events(
                 starts: parse(&row[2])?,
                 ends: parse(&row[3])?,
                 state: row[4].clone(),
+                occupying: binding.occupying_states.contains(&row[4]),
             })
         })
         .collect()
@@ -653,6 +674,7 @@ mod unit {
             starts: p(start),
             ends: p(end),
             state: "Confirmed".into(),
+            occupying: true,
         }
     }
 
@@ -748,6 +770,31 @@ mod unit {
         assert_eq!(events_on(&events, d("2026-12-04")).len(), 1);
         assert_eq!(events_on(&events, d("2026-12-05")).len(), 1);
         assert_eq!(events_on(&events, d("2026-12-06")).len(), 0);
+        assert!(event_line(&events[0]).contains("2026-12-04 23:00–2026-12-05 01:00"));
+    }
+
+    #[test]
+    fn month_count_excludes_non_occupying_events() {
+        let mut cancelled = event(2, "2026-12-04 11:00:00", "2026-12-04 12:00:00");
+        cancelled.state = "Cancelled".into();
+        cancelled.occupying = false;
+        let html = render_view(
+            &RenderContext {
+                title: "T",
+                kind: ViewKind::Month,
+                anchor: d("2026-12-04"),
+                tenant_id: 11,
+                resource_filter: None,
+                calendar: "Room",
+                print: false,
+            },
+            &[
+                event(1, "2026-12-04 09:00:00", "2026-12-04 10:00:00"),
+                cancelled,
+            ],
+        );
+        assert!(html.contains("1 booking(s)"));
+        assert!(!html.contains("2 booking(s)"));
     }
 
     #[test]

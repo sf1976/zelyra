@@ -2104,6 +2104,7 @@ fn calendar_views_http_dispatch_renders_tenant_scoped_views_and_audits() {
          INSERT INTO cal_rooms (id, tenant_id) VALUES (7, 11), (8, 12);
          INSERT INTO cal_events (tenant_id, room_id, starts_at, ends_at, customer_email, status) VALUES
            (11, 7, '2026-12-04 09:00:00', '2026-12-04 10:00:00', 'secret-customer@example.test', 'Confirmed'),
+           (11, 7, '2026-12-04 11:00:00', '2026-12-04 12:00:00', 'cancelled@example.test', 'Cancelled'),
            (12, 8, '2026-12-04 09:00:00', '2026-12-04 10:00:00', 'other-tenant@example.test', 'Confirmed');",
     );
     for (user_id, token) in [(101_i64, "cal-one"), (102_i64, "cal-two")] {
@@ -2149,6 +2150,10 @@ fn calendar_views_http_dispatch_renders_tenant_scoped_views_and_audits() {
         let response = app.dispatch(&req("cal-one", 11, &format!("view={view}&date=2026-12-04")));
         assert_eq!(response.status, 200, "{view}: {}", response.body);
         assert!(response.content_type.starts_with("text/html"));
+        if view == "month" {
+            assert!(response.body.contains("1 booking(s)"));
+            assert!(!response.body.contains("2 booking(s)"));
+        }
         assert!(
             response.body.contains("booking #") || response.body.contains("1 booking(s)"),
             "{view}"

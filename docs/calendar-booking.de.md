@@ -138,6 +138,12 @@ Sitzung stammen.
 
 ## Grenzen
 
+Die Idempotenz bindet neben Ressource, Zeitraum und Einheiten auch die
+Kundenadresse. Zeilen aus früheren unveröffentlichten Versionen dieses
+Beispiels verwenden einen anderen Anfrage-Hash; ihre Wiederholungen werden
+abgewiesen. Bestehende Installationen benötigen eine Migration oder den alten
+Handler; Hashes dürfen nicht ohne ursprüngliche Eingaben umgeschrieben werden.
+
 Der zustandsbehaftete Datenbank-Reservierungspfad wird mit der normalen
 AST-Runtime und echten MariaDB-/PostgreSQL-Treibern geprüft. Die deterministischen
 Datum-, Uhrzeit-, Dauer-, Zeitstempel-, Freifenster-, Kapazitäts-, Wochenfenster-
