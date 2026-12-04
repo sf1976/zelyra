@@ -182,6 +182,32 @@ fn set_date_exception(tenant_id: TenantId, room_id: Id, on_date: Date,
     }
 }
 
+// Clear the override so the normal weekly schedule applies again.
+fn clear_date_exception(tenant_id: TenantId, room_id: Id, on_date: Date) -> Result<Bool, String>
+    uses Database(read: [booking_rooms, booking_date_exceptions]),
+         Database(write: [booking_date_exceptions, booking_date_exception_windows])
+{
+    transaction {
+        rooms = sql_decode<Id[]>(sql<Int[]> {
+            SELECT id FROM booking_rooms WHERE tenant_id = :tenant_id AND id = :room_id FOR UPDATE
+        })
+        if len(rooms) != 1 { return Err("The resource is unavailable") }
+        existing = sql_decode<Id[]>(sql<Int[]> {
+            SELECT id FROM booking_date_exceptions WHERE tenant_id = :tenant_id AND room_id = :room_id AND on_date = :on_date FOR UPDATE
+        })
+        if len(existing) > 1 { return Err("The resource has multiple date exceptions for this date") }
+        if len(existing) == 0 { return Ok(false) }
+        exception_id = existing[0]
+        sql {
+            DELETE FROM booking_date_exception_windows WHERE tenant_id = :tenant_id AND exception_id = :exception_id
+        }
+        sql {
+            DELETE FROM booking_date_exceptions WHERE tenant_id = :tenant_id AND room_id = :room_id AND id = :exception_id
+        }
+        return Ok(true)
+    }
+}
+
 // Persisted manual windows remain supported. Weekly rules and date exceptions
 // are expanded on demand with the resource's explicit IANA zone and DST policy.
 fn booking_availability_windows(tenant_id: TenantId, room_id: Id,

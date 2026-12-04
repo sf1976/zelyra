@@ -63,6 +63,8 @@ release yet.
   empty list closes the date; otherwise up to 1,000 nonempty same-day windows
   replace its recurring schedule. Existing bookings are retained. The same
   caller-side permission and audit requirements apply to this function.
+  `clear_date_exception` removes the override so weekly rules apply again;
+  repeating it returns false and existing bookings remain unchanged.
 - Tenant-scoped queries and API-session tenant binding are checked by the
   runtime. The live acceptance test exercises concurrent last-slot requests,
   tenant isolation, duplicate retries, cancellation, weighted-capacity

@@ -2967,3 +2967,4 @@ Ressourcensperre wie Buchungen anlegen und deaktivieren. Die aufrufende
 Anwendung muss Administratorrechte und Audit durchsetzen; HTTP/UI bleiben offen.
 Datums-Ausnahmen ersetzt das Beispiel ebenfalls atomar unter derselben Sperre;
 eine leere Fensterliste schließt den Tag, bestehende Buchungen bleiben erhalten.
+Ausnahmen können entfernt werden, damit wieder die Wochenregeln gelten.

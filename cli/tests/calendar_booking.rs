@@ -644,19 +644,17 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         .unwrap(),
         Value::Result(Ok(_))
     ));
-    assert!(booking_id(
-        &fixture
-            .call(
-                "reserve_booking",
-                7,
-                27,
-                jan10,
-                "exception-reopened",
-                Some(7)
-            )
-            .unwrap()
-    )
-    .is_some());
+    let reopened = fixture
+        .call(
+            "reserve_booking",
+            7,
+            27,
+            jan10,
+            "exception-reopened",
+            Some(7),
+        )
+        .unwrap();
+    let reopened_id = booking_id(&reopened).unwrap();
     assert!(matches!(
         exception(7, 27, vec![], Some(7)).unwrap(),
         Value::Result(Ok(_))
@@ -665,6 +663,46 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     assert_eq!(exception_count.rows[0][0], "1");
     let remaining_windows = fixture.query("SELECT COUNT(*) FROM booking_date_exception_windows w JOIN booking_date_exceptions e ON w.tenant_id = e.tenant_id AND w.exception_id = e.id WHERE e.tenant_id = 7 AND e.room_id = 27 AND e.on_date = '2024-01-10'", vec![]);
     assert_eq!(remaining_windows.rows[0][0], "0");
+    let clear = |tenant: i64, room: i64, session| {
+        execute_api_function_with_capabilities_and_policies(
+            &fixture.program,
+            "clear_date_exception",
+            vec![
+                Value::Int(tenant),
+                Value::Int(room),
+                Value::Date("2024-01-10".into()),
+            ],
+            Some(&fixture.url),
+            None,
+            None,
+            session,
+        )
+    };
+    assert!(clear(7, 27, Some(9)).is_err());
+    assert_denied(clear(7, 99, Some(7)).unwrap());
+    assert!(
+        matches!(clear(7, 27, Some(7)).unwrap(), Value::Result(Ok(result)) if matches!(*result, Value::Bool(true)))
+    );
+    assert!(
+        matches!(clear(7, 27, Some(7)).unwrap(), Value::Result(Ok(result)) if matches!(*result, Value::Bool(false)))
+    );
+    assert!(matches!(
+        fixture.cancel(7, reopened_id, Some(7)).unwrap(),
+        Value::Result(Ok(_))
+    ));
+    assert!(booking_id(
+        &fixture
+            .call(
+                "reserve_booking",
+                7,
+                27,
+                jan10,
+                "weekly-after-clear",
+                Some(7)
+            )
+            .unwrap()
+    )
+    .is_some());
     let rule_id = fixture.query("SELECT id FROM booking_weekly_rules WHERE tenant_id = 7 AND room_id = 27 AND weekday = 3", vec![]).rows[0][0].parse::<i64>().unwrap();
     let disable = |room| {
         execute_api_function_with_capabilities_and_policies(
@@ -1150,8 +1188,8 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         .unwrap();
     assert_eq!(
         fixture.outbox_count(),
-        booked + 3 + move_succeeded as i64,
-        "the cancellation and successful reschedules each queue exactly one extra message"
+        booked + 4 + move_succeeded as i64,
+        "both cancellations and successful reschedules each queue exactly one extra message"
     );
     let weighted_race = fixture.race_weighted(23, 2);
     assert_eq!(
