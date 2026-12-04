@@ -182,3 +182,144 @@ fn unrecognized_diagnostics_do_not_get_speculative_remedies() {
     fs::remove_file(source).unwrap();
     fs::remove_dir(directory).unwrap();
 }
+
+#[test]
+fn check_localizes_capability_privacy_sql_and_lex_diagnostics_with_stable_spans() {
+    let directory = std::env::temp_dir().join(format!(
+        "zelyra-error-language-catalog-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&directory).unwrap();
+
+    let cases = [
+        (
+            "cap.zyl",
+            "fn fetch() -> String { return http_get(\"https://example.com/\") }\nfn main() {}\n",
+            "E-CAP-001",
+            "uses network access",
+            "nutzt network access",
+        ),
+        (
+            "privacy.zyl",
+            "fn leak(secret_token: String @secret) { print(secret_token) }\nfn main() {}\n",
+            "E-PRIVACY-001",
+            "cannot pass `@secret` value into `print`",
+            "darf nicht an `print` übergeben werden",
+        ),
+        (
+            "tenant_sql.zyl",
+            "table invoices scoped by tenant_id: Id { id: Id primary auto tenant_id: Id required }\nfn list_all() -> Int uses Database(read: [invoices]) {\n    rows = sql<invoices[]> { SELECT id FROM invoices }\n    return len(rows)\n}\nfn main() {}\n",
+            "E-TENANT-003",
+            "missing required conjunctive",
+            "benötigt den verbindlichen Filter",
+        ),
+        (
+            "bad_sql.zyl",
+            "table items { id: Id primary auto name: String(50) }\nfn q() -> Int uses Database {\n    rows = sql<items[]> { SELECT missing_col FROM items }\n    return len(rows)\n}\nfn main() {}\n",
+            "E-SQL-004",
+            "does not exist in the referenced tables",
+            "existiert nicht in den referenzierten Tabellen",
+        ),
+        (
+            "lex.zyl",
+            "fn main() { text = \"unclosed }\n",
+            "E-LEX-001",
+            "unterminated literal",
+            "Nicht geschlossenes Zeichenketten- oder Zeichenliteral",
+        ),
+    ];
+
+    for (filename, body, expected_code, en_fragment, de_fragment) in cases {
+        let file = directory.join(filename);
+        fs::write(&file, body).unwrap();
+        let path = file.to_str().unwrap();
+
+        let en_json = run(&["check", path, "--format=json"]);
+        let de_json = run(&["check", path, "--format=json", "--error-language=de"]);
+        assert!(!en_json.status.success(), "{filename} should fail");
+        assert!(!de_json.status.success(), "{filename} should fail in de");
+
+        let en_doc: serde_json::Value = serde_json::from_slice(&en_json.stdout).unwrap();
+        let de_doc: serde_json::Value = serde_json::from_slice(&de_json.stdout).unwrap();
+        let en_diag = &en_doc["diagnostics"][0];
+        let de_diag = &de_doc["diagnostics"][0];
+
+        assert_eq!(en_diag["code"], expected_code, "{filename}: {en_diag}");
+        assert_eq!(de_diag["code"], expected_code, "{filename}: {de_diag}");
+        assert_eq!(en_diag["file"], de_diag["file"], "{filename}");
+        assert_eq!(en_diag["span"], de_diag["span"], "{filename}");
+
+        let en_msg = en_diag["message"].as_str().unwrap();
+        let de_msg = de_diag["message"].as_str().unwrap();
+        assert!(en_msg.contains(en_fragment), "{filename}: {en_msg}");
+        assert!(de_msg.contains(de_fragment), "{filename}: {de_msg}");
+
+        let en_remedy = en_diag["remedy"].as_str().unwrap();
+        let de_remedy = de_diag["remedy"].as_str().unwrap();
+        assert!(!en_remedy.is_empty(), "{filename} missing en remedy");
+        assert!(!de_remedy.is_empty(), "{filename} missing de remedy");
+        assert_ne!(en_remedy, de_remedy, "{filename} remedies must localize");
+
+        let de_human = run(&["--error-language=de", "check", path]);
+        assert!(!de_human.status.success());
+        let de_stderr = String::from_utf8_lossy(&de_human.stderr);
+        assert!(de_stderr.contains(expected_code), "{de_stderr}");
+        assert!(de_stderr.contains(de_fragment), "{de_stderr}");
+        assert!(de_stderr.contains("Lösung:"), "{de_stderr}");
+
+        fs::remove_file(&file).unwrap();
+    }
+
+    fs::remove_dir(directory).unwrap();
+}
+
+#[test]
+fn runtime_division_by_zero_is_equivalent_across_backends_and_languages() {
+    let directory = std::env::temp_dir().join(format!(
+        "zelyra-error-language-runtime-parity-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("div_zero.zyl");
+    fs::write(&file, "fn main() {\n    _ = 10 / 0\n}\n").unwrap();
+    let path = file.to_str().unwrap();
+
+    for backend in ["ast", "mir", "bytecode"] {
+        let en = run(&["run", path, "--backend", backend]);
+        assert!(!en.status.success(), "{backend} en should fail");
+        let en_stderr = String::from_utf8_lossy(&en.stderr);
+        assert!(
+            en_stderr.contains("error[E-RUNTIME-001]: division by zero"),
+            "{backend}: {en_stderr}"
+        );
+        assert!(
+            en_stderr.contains("div_zero.zyl:2:9"),
+            "{backend}: {en_stderr}"
+        );
+        assert!(
+            en_stderr.contains("Solution: Ensure the divisor is non-zero"),
+            "{backend}: {en_stderr}"
+        );
+
+        let de = run(&["--error-language=de", "run", path, "--backend", backend]);
+        assert!(!de.status.success(), "{backend} de should fail");
+        let de_stderr = String::from_utf8_lossy(&de.stderr);
+        assert!(
+            de_stderr.contains("error[E-RUNTIME-001]: Division durch Null"),
+            "{backend}: {de_stderr}"
+        );
+        assert!(
+            de_stderr.contains("div_zero.zyl:2:9"),
+            "{backend}: {de_stderr}"
+        );
+        assert!(
+            de_stderr.contains(
+                "Lösung: Stelle vor der Division sicher, dass der Divisor ungleich Null ist"
+            ),
+            "{backend}: {de_stderr}"
+        );
+    }
+
+    fs::remove_file(&file).unwrap();
+    fs::remove_dir(directory).unwrap();
+}

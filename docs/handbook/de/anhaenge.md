@@ -95,6 +95,11 @@ page "/items" {
 | `E-FEATURE-001` | Feature-Schalter | Zugriff auf eine deaktivierte Sprachoberfläche (`web`, `api`, `crud`, `auth`, `audit`) | Feature in `zelyra.toml` oder `.env` aktivieren |
 | `E-CAP-001` / `E-CAP-002` | Capabilities | Fehlende Capability-Berechtigung (z. B. `database`, `network`) | In `zelyra.toml` unter `[capabilities]` freigeben |
 | `E-POLICY-001` / `002` | Richtlinien | Verstoß gegen Sicherheits- oder Audit-Richtlinien | Sicherheitsdeklaration prüfen |
+| `E-PRIVACY-001` | Datenschutz | Verbotene Weitergabe von `@secret`- oder ungeschützten `@pii`-Daten | `@secret` entfernen oder `@pii` mit `requires auth` bzw. `redact(...)` schützen |
+| `E-TENANT-001` - `E-TENANT-004` | Mandantenisolation | Fehlender oder mehrdeutiger Mandantenfilter bzw. ungeschützter Zugriff | Pflichtfilter mit verifiziertem Mandantenparameter prüfen |
+| `E-BUSINESS-014` | Vier-Augen-Prinzip | Selbstfreigabe durch den Ersteller bei gesicherter Zustandsänderung | Unabhängige Genehmigungsinstanz verwenden |
+| `E-STORAGE-002` | Objektspeicher-Verwaltung | Projektroute verdeckt reservierten Retention-Endpunkt | Kollidierende Seiten-, API- oder CRUD-Route umbenennen |
+| `E-CLI-001` / `E-CLI-002` | CLI-Aufruf | Ungültiger CLI-Befehl, Option oder `--error-language`-Angabe | Aufrufparameter prüfen (`--error-language en|de`) |
 | `E-DB-001` - `E-DB-005` | Datenbank | Datenbankverbindungs- oder Treiberfehler | `DATABASE_URL` prüfen, MariaDB-Dienst starten |
 | `E-SQL-001` - `E-SQL-004` | SQL | Ungültiges SQL / Schema-Misfit / Spalte nicht existent | SQL-Anweisung gegen Tabellendefinition prüfen |
 | `E-VIEW-001` - `E-VIEW-009` | Views & Pages | Fehler in View-Interpolation, Slots oder Datenbindung | Slot-Namen und Datentypen der Page-Bindung prüfen |
@@ -117,6 +122,7 @@ page "/items" {
 | Befehl | Option / Flag | Beschreibung |
 | :--- | :--- | :--- |
 | `zelyra --version` | | Gibt den vollständigen Compiler- und Paketversionsstand aus |
+| (global) | `--error-language en\|de` | Wählt Englisch (Standard) oder Deutsch für unterstützte Diagnosen und Lösungshinweise |
 | `zelyra new <dir>` | `--template minimal\|mariadb-crud\|...` | Erstellt ein neues Zelyra-Projekt mit Vorlage |
 | | `--mariadb` | Erzeugt MariaDB-Projekt mit Compose, Dockerfile und `.env` |
 | | `--web-port <p> --host-port <p> --db-host-port <p>` | Konfiguriert Container- und Host-Ports |

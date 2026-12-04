@@ -95,6 +95,11 @@ page "/items" {
 | `E-FEATURE-001` | Feature switch | Access to disabled language surface (`web`, `api`, `crud`, `auth`, `audit`) | Enable feature in `zelyra.toml` or `.env` |
 | `E-CAP-001` / `E-CAP-002` | Capabilities | Missing capability permission (e.g. `database`, `network`) | Grant capability in `zelyra.toml` under `[capabilities]` |
 | `E-POLICY-001` / `002` | Policy | Security or audit policy violation | Review security policy declarations |
+| `E-PRIVACY-001` | Privacy | Disallowed flow of `@secret` or unprotected `@pii` data | Remove `@secret` or guard `@pii` with `requires auth` / `redact(...)` |
+| `E-TENANT-001` - `E-TENANT-004` | Tenant isolation | Missing or ambiguous tenant filter or unprotected tenant access | Verify required tenant filter with verified tenant parameter |
+| `E-BUSINESS-014` | Four-eyes principle | Creator attempted self-approval on a guarded state transition | Use an independent approver |
+| `E-STORAGE-002` | Storage administration | Project route shadows reserved file retention endpoint | Rename colliding page, API, or CRUD route |
+| `E-CLI-001` / `E-CLI-002` | CLI invocation | Invalid CLI command, flag, or `--error-language` value | Check invocation flags (`--error-language en|de`) |
 | `E-DB-001` - `E-DB-005` | Database | Database connection or driver error | Verify `DATABASE_URL`, ensure MariaDB is running |
 | `E-SQL-001` - `E-SQL-004` | SQL | Invalid SQL / schema mismatch / unknown column | Check SQL statement against table schema |
 | `E-VIEW-001` - `E-VIEW-009` | Views & Pages | Error in view interpolation, slots, or data binding | Check slot names and binding data types |
@@ -117,6 +122,7 @@ page "/items" {
 | Command | Option / Flag | Description |
 | :--- | :--- | :--- |
 | `zelyra --version` | | Outputs full compiler and package version |
+| (global) | `--error-language en\|de` | Selects English (default) or German for supported diagnostics and remedies |
 | `zelyra new <dir>` | `--template minimal\|mariadb-crud\|...` | Creates a new Zelyra project with template |
 | | `--mariadb` | Generates MariaDB project with Compose, Dockerfile, and `.env` |
 | | `--web-port <p> --host-port <p> --db-host-port <p>` | Configures container and host ports |
