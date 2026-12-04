@@ -414,6 +414,48 @@ pub(super) fn requeue(database_url: &str, event_id: &str) -> Result<bool, Databa
     })
 }
 
+pub(super) fn requeue_tenant_mail(
+    database_url: &str,
+    tenant_id: i64,
+    event_id: &str,
+) -> Result<bool, DatabaseError> {
+    validate_event_id(event_id)?;
+    with_decision_transaction(database_url, |transaction| {
+        let params = vec![
+            ("event_id".into(), QueryValue::String(event_id.into())),
+            (
+                "tenant_id".into(),
+                QueryValue::String(tenant_id.to_string()),
+            ),
+        ];
+        let result = transaction.execute(&Query {
+            sql: format!(
+                "SELECT event_id FROM {TABLE} WHERE event_id = :event_id \
+                 AND event_type = 'zelyra.mail.send' \
+                 AND payload::jsonb ->> 'tenant_id' = :tenant_id \
+                 AND exhausted_at IS NOT NULL AND delivered_at IS NULL \
+                 AND cancelled_at IS NULL AND lease_token IS NULL FOR UPDATE"
+            ),
+            params: params.clone(),
+        })?;
+        if result.rows.is_empty() {
+            return Ok(false);
+        }
+        transaction.execute(&Query {
+            sql: format!(
+                "UPDATE {TABLE} SET exhausted_at = NULL, attempts = 0, \
+                 available_at = CURRENT_TIMESTAMP, last_error = NULL \
+                 WHERE event_id = :event_id AND event_type = 'zelyra.mail.send' \
+                   AND payload::jsonb ->> 'tenant_id' = :tenant_id \
+                   AND exhausted_at IS NOT NULL AND delivered_at IS NULL \
+                   AND cancelled_at IS NULL AND lease_token IS NULL"
+            ),
+            params,
+        })?;
+        Ok(true)
+    })
+}
+
 pub(super) fn inspect(
     database_url: &str,
     limit: usize,

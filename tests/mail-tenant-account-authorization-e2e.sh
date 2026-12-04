@@ -266,7 +266,7 @@ chmod 600 "${temp_dir}/project/secrets/mail-accounts.toml"
 
 export DATABASE_URL="${database_url}"
 export ZELYRA_MAIL_ACCOUNTS_FILE="${temp_dir}/project/secrets/mail-accounts.toml"
-echo "[1/7] create tenant, role, session and outbox schema"
+echo "[1/8] create tenant, role, session and outbox schema"
 "${zelyra_bin}" db setup "${temp_dir}/project/main.zyl"
 "${zelyra_bin}" outbox setup "${temp_dir}/project/main.zyl"
 token_hash="$(python3 - "${session_token}" <<'PY'
@@ -299,7 +299,7 @@ text = text.replace("tenant_id = 1", f"tenant_id = {sys.argv[2]}", 1)
 path.write_text(text, encoding="utf-8")
 PY
 
-echo "[2/7] start the server with tenant-bound accounts"
+echo "[2/8] start the server with tenant-bound accounts"
 "${zelyra_bin}" serve "${temp_dir}/project/main.zyl" "${address}" >"${temp_dir}/server.log" 2>&1 &
 server_pid=$!
 for _ in $(seq 1 40); do
@@ -328,12 +328,23 @@ overview_status() {
         "${base_url}/__zelyra/mail/delivery?tenant_id=${tenant_id}&limit=10"
 }
 
-echo "[3/7] reject a tenant with no role permission"
+retry_status() {
+    local tenant_id="$1"
+    local event_id="$2"
+    curl --silent --show-error --output "${temp_dir}/retry.json" \
+        --dump-header "${temp_dir}/retry.headers" \
+        --write-out '%{http_code}' --request POST \
+        --header "Origin: ${base_url}" \
+        --cookie "zelyra_session=${session_token}" \
+        "${base_url}/__zelyra/mail/delivery/${event_id}/retry?tenant_id=${tenant_id}"
+}
+
+echo "[3/8] reject a tenant with no role permission"
 status="$(request_status "${tenant_b}")"
 [[ "${status}" == "403" ]]
 [[ "$(sql "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%${subject}%'" | tr -d '[:space:]')" == "0" ]]
 
-echo "[4/7] allow the authorized tenant and bind the selected provider account"
+echo "[4/8] allow the authorized tenant and bind the selected provider account"
 sql "INSERT INTO user_roles (user_id, tenant_id, role) SELECT id, ${tenant_b}, 'mail_account_operator' FROM users WHERE email = '${email}'; INSERT INTO role_permissions (tenant_id, role, permission) VALUES (${tenant_b}, 'mail_account_operator', 'billing.email.send')" >/dev/null
 status="$(request_status "${tenant_a}")"
 if [[ "${status}" != "200" ]]; then
@@ -356,11 +367,11 @@ other_queued="$(sql "SELECT payload FROM _zelyra_outbox WHERE payload LIKE '%${s
 [[ "${other_queued}" == *"\"tenant_id\":${tenant_b}"* ]]
 [[ "${other_queued}" == *"\"account_id\":\"other\""* ]]
 
-echo "[5/7] deny the mail delivery overview without its tenant permission"
+echo "[5/8] deny the mail delivery overview without its tenant permission"
 status="$(overview_status "${tenant_a}")"
 [[ "${status}" == "403" ]]
 
-echo "[6/7] list payload-free delivery status only for the selected tenant and audit access"
+echo "[6/8] list payload-free delivery status only for the selected tenant and audit access"
 sql "INSERT INTO role_permissions (tenant_id, role, permission) VALUES (${tenant_a}, 'mail_account_operator', 'mail.delivery.view'), (${tenant_b}, 'mail_account_operator', 'mail.delivery.view')" >/dev/null
 status="$(overview_status "${tenant_a}")"
 if [[ "${status}" != "200" ]]; then
@@ -404,7 +415,45 @@ PY
 [[ "$(sql "SELECT COUNT(*) FROM auth_audit_log WHERE event = 'mail.delivery.view' AND details LIKE '%tenant_id=${tenant_a}%'" | tr -d '[:space:]')" == "1" ]]
 [[ "$(sql "SELECT COUNT(*) FROM auth_audit_log WHERE event = 'mail.delivery.view' AND details LIKE '%tenant_id=${tenant_b}%'" | tr -d '[:space:]')" == "1" ]]
 
-echo "[7/7] reject a forged cross-tenant account and immediately honor role revocation"
+echo "[7/8] requeue an exhausted mail event only for its verified tenant and audit the request"
+if [[ "${db_scheme}" == postgres* ]]; then
+    tenant_json="payload::jsonb ->> 'tenant_id'"
+else
+    tenant_json="JSON_UNQUOTE(JSON_EXTRACT(payload, '$.tenant_id'))"
+fi
+event_a="$(sql "SELECT event_id FROM _zelyra_outbox WHERE event_type = 'zelyra.mail.send' AND ${tenant_json} = '${tenant_a}' ORDER BY created_at LIMIT 1" | tr -d '[:space:]')"
+event_b="$(sql "SELECT event_id FROM _zelyra_outbox WHERE event_type = 'zelyra.mail.send' AND ${tenant_json} = '${tenant_b}' ORDER BY created_at LIMIT 1" | tr -d '[:space:]')"
+[[ -n "${event_a}" && -n "${event_b}" ]]
+if [[ "${db_scheme}" == postgres* ]]; then
+    sql "UPDATE _zelyra_outbox SET exhausted_at = CURRENT_TIMESTAMP, attempts = 8, last_error = 'attempt_limit' WHERE event_id IN ('${event_a}', '${event_b}')" >/dev/null
+else
+    sql "UPDATE _zelyra_outbox SET exhausted_at = UTC_TIMESTAMP(6), attempts = 8, last_error = 'attempt_limit' WHERE event_id IN ('${event_a}', '${event_b}')" >/dev/null
+fi
+status="$(retry_status "${tenant_a}" "${event_a}")"
+[[ "${status}" == "403" ]]
+sql "INSERT INTO role_permissions (tenant_id, role, permission) VALUES (${tenant_a}, 'mail_account_operator', 'mail.delivery.retry'), (${tenant_b}, 'mail_account_operator', 'mail.delivery.retry')" >/dev/null
+status="$(retry_status "${tenant_a}" "${event_a}")"
+if [[ "${status}" != "202" ]]; then
+    echo "error: authorized retry returned HTTP ${status}" >&2
+    cat "${temp_dir}/retry.json" >&2
+    cat "${temp_dir}/server.log" >&2
+    exit 1
+fi
+retry_state="$(sql "SELECT CONCAT(attempts, '|', CASE WHEN exhausted_at IS NULL THEN 1 ELSE 0 END, '|', CASE WHEN last_error IS NULL THEN 1 ELSE 0 END) FROM _zelyra_outbox WHERE event_id = '${event_a}'" | tr -d '[:space:]')"
+[[ "${retry_state}" == "0|1|1" ]]
+status="$(retry_status "${tenant_a}" "${event_b}")"
+[[ "${status}" == "404" ]]
+[[ "$(sql "SELECT CASE WHEN exhausted_at IS NOT NULL THEN 1 ELSE 0 END FROM _zelyra_outbox WHERE event_id = '${event_b}'" | tr -d '[:space:]')" == "1" ]]
+retry_audit_count="$(sql "SELECT COUNT(*) FROM auth_audit_log WHERE event = 'mail.delivery.retry.requested'" | tr -d '[:space:]')"
+retry_audit_event_count="$(sql "SELECT COUNT(*) FROM auth_audit_log WHERE event = 'mail.delivery.retry.requested' AND details LIKE '%event_id=${event_a}%'" | tr -d '[:space:]')"
+[[ "${retry_audit_count}" == "2" ]]
+[[ "${retry_audit_event_count}" == "1" ]]
+[[ "$(sql "SELECT COUNT(*) FROM auth_audit_log WHERE event = 'mail.delivery.retry.requested' AND details LIKE '%event_id=${event_b}%'" | tr -d '[:space:]')" == "1" ]]
+sql "DELETE FROM role_permissions WHERE tenant_id = ${tenant_a} AND role = 'mail_account_operator' AND permission = 'mail.delivery.retry'" >/dev/null
+status="$(retry_status "${tenant_a}" "${event_a}")"
+[[ "${status}" == "403" ]]
+
+echo "[8/8] reject a forged cross-tenant account and immediately honor role revocation"
 status="$(request_status "${tenant_b}")"
 if [[ "${status}" != "500" ]]; then
     echo "error: tenant without the selected SMTP account returned HTTP ${status}" >&2

@@ -139,8 +139,8 @@ with the provider separately.
 Both profiles use the SMTP parameters shown above. Keep real credentials only
 in the local/server `.env` or a secret store. Tenant-specific accounts use
 `ZELYRA_MAIL_ACCOUNTS_FILE` instead. The fixed HTTP API adapters are described
-below; the tenant-authorized delivery overview API is described below. Real-
-provider acceptance, signed delivery webhooks, authorized retries, and a
+below; the tenant-authorized delivery overview and manual retry routes are
+described below. Real-provider acceptance, signed delivery webhooks, and a
 graphical administration page remain open.
 
 Provider references: [Mailjet SMTP parameters](https://documentation.mailjet.com/hc/en-us/articles/360043229473-How-can-I-configure-my-SMTP-parameters),
@@ -197,10 +197,17 @@ response is `Cache-Control: no-store`. The `delivered` status means the worker
 recorded a successful provider attempt; it does not prove final recipient
 delivery. PostgreSQL projects must use an unchained audit table for this API;
 PostgreSQL chained audit remains unsupported. This API has no requeue action or
-graphical administration page.
-Webhook signature verification, provider delivery-event ingestion, authorized
-manual retry, and real-provider acceptance remain open; automated tests do not
-contact real provider accounts. See the official
+graphical administration page; retry is a separate permission-checked route.
+An exhausted mail event can be manually retried with
+`POST /__zelyra/mail/delivery/{event_id}/retry`. Grant `mail.delivery.retry`
+separately from view access. The route requires a verified tenant and session,
+records the retry request in the configured audit table, and resets the
+attempt counter only when the event is exhausted, unleased, and bound to that
+tenant. It returns `202` when queued and the same `404` for missing, ineligible,
+or other-tenant event IDs. The normal bounded worker retry policy then applies.
+Webhook signature verification, provider delivery-event ingestion, and
+real-provider acceptance remain open; automated tests do not contact real
+provider accounts. See the official
 [Mailjet Send API](https://dev.mailjet.com/docs/email-api/send-api-v31/send-basic-email),
 [Mailjet authentication](https://dev.mailjet.com/docs/email-api/email-api-overview/authentication),
 and [Mailchimp Transactional send API](https://mailchimp.com/developer/transactional/api/messages/send/)

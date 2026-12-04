@@ -57,6 +57,18 @@ fn mail_delivery_overview_route_requires_tenant_scope_and_audit_and_is_permissio
     assert!(route.requires_auth);
     assert!(route.session_user_id);
     assert_eq!(route.permissions, vec!["mail.delivery.view"]);
+    let retry_route = mail_overview::retry_api_route(
+        &program,
+        Some(&auth),
+        Some("mariadb://localhost/zelyra_test".into()),
+        None,
+    )
+    .expect("tenant-scoped audited projects get the built-in retry route");
+    assert_eq!(retry_route.method, "POST");
+    assert_eq!(retry_route.path, "/__zelyra/mail/delivery/{event_id}/retry");
+    assert_eq!(retry_route.permissions, vec!["mail.delivery.retry"]);
+    assert!(retry_route.requires_auth);
+    assert!(retry_route.session_user_id);
     assert!(
         mail_overview::api_route(&program, None, Some("mariadb://localhost/db".into()), None,)
             .is_none()
@@ -75,6 +87,13 @@ fn mail_delivery_overview_route_requires_tenant_scope_and_audit_and_is_permissio
         Some(&auth),
         Some("mariadb://localhost/db".into()),
         Some(&HashSet::from(["Database(write)".into()])),
+    )
+    .is_none());
+    assert!(mail_overview::retry_api_route(
+        &program,
+        Some(&auth),
+        Some("mariadb://localhost/db".into()),
+        Some(&HashSet::from(["Database(read)".into()])),
     )
     .is_none());
 }

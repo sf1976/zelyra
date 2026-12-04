@@ -13987,7 +13987,12 @@ fn generated_api_routes(
         })
         .collect::<Vec<_>>();
     if let Some(route) =
-        mail_overview::api_route(program, auth_route, database_url, capability_grants)
+        mail_overview::api_route(program, auth_route, database_url.clone(), capability_grants)
+    {
+        routes.push(route);
+    }
+    if let Some(route) =
+        mail_overview::retry_api_route(program, auth_route, database_url, capability_grants)
     {
         routes.push(route);
     }

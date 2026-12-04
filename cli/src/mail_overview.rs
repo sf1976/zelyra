@@ -130,6 +130,123 @@ pub(super) fn api_route(
     )
 }
 
+pub(super) fn retry_api_route(
+    program: &Program,
+    auth_route: Option<&AuthRoute>,
+    database_url: Option<String>,
+    capability_grants: Option<&HashSet<String>>,
+) -> Option<ApiRoute> {
+    let auth = auth_route?;
+    let audit_table = auth.audit_table.clone()?;
+    if capability_grants
+        .is_some_and(|grants| !grants.contains("Database") && !grants.contains("Database(write)"))
+    {
+        return None;
+    }
+    let tenant_column = program.tables.iter().find_map(|table| {
+        table
+            .tenant_scope
+            .as_ref()
+            .map(|scope| scope.column.clone())
+    })?;
+    let database_url = database_url?;
+    let audit_chain = auth.audit_chain;
+    Some(
+        ApiRoute::new_with_verified_context(
+            "POST",
+            "/__zelyra/mail/delivery/{event_id}/retry",
+            Some(tenant_column),
+            move |_request, path_params, verified_tenant_id, verified_session_user_id| {
+                let Some(tenant_id) = verified_tenant_id.filter(|value| *value > 0) else {
+                    return no_store(Response::json(
+                        401,
+                        r#"{"error":{"code":"Unauthorized","message":"verified tenant is required"}}"#,
+                    ));
+                };
+                let Some(actor_user_id) = verified_session_user_id.filter(|value| *value > 0)
+                else {
+                    return no_store(Response::json(
+                        401,
+                        r#"{"error":{"code":"Unauthorized","message":"verified session user is required"}}"#,
+                    ));
+                };
+                let Some(event_id) = path_params
+                    .get("event_id")
+                    .filter(|value| {
+                        !value.is_empty()
+                            && value.len() <= 128
+                            && value.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
+                            })
+                    })
+                else {
+                    return no_store(Response::json(
+                        400,
+                        r#"{"error":{"code":"InvalidEventId","message":"mail event ID is invalid"}}"#,
+                    ));
+                };
+                let details = format!("tenant_id={tenant_id};event_id={event_id}");
+                let audit_queries = match zelyra_web::audit_insert_queries_for(
+                    &audit_table,
+                    audit_chain,
+                    Some(actor_user_id),
+                    "mail.delivery.retry.requested",
+                    None,
+                    &details,
+                    is_postgres_url(&database_url),
+                ) {
+                    Ok(queries) => queries,
+                    Err(_) => {
+                        eprintln!("zelyra mail retry: audit query could not be prepared");
+                        return no_store(Response::json(
+                            503,
+                            r#"{"error":{"code":"MailRetryUnavailable","message":"mail retry is temporarily unavailable"}}"#,
+                        ));
+                    }
+                };
+                if execute_queries(&database_url, &audit_queries, true).is_err() {
+                    eprintln!("zelyra mail retry: audit recording failed");
+                    return no_store(Response::json(
+                        503,
+                        r#"{"error":{"code":"MailRetryUnavailable","message":"mail retry is temporarily unavailable"}}"#,
+                    ));
+                }
+                match zelyra_database::outbox::requeue_exhausted_tenant_mail_event(
+                    &database_url,
+                    tenant_id,
+                    event_id,
+                ) {
+                    Ok(true) => no_store(Response::json(
+                        202,
+                        r#"{"status":"queued"}"#,
+                    )),
+                    Ok(false) => no_store(Response::json(
+                        404,
+                        r#"{"error":{"code":"MailEventUnavailable","message":"mail event is unavailable for retry"}}"#,
+                    )),
+                    Err(_) => {
+                        eprintln!("zelyra mail retry: outbox recovery failed");
+                        no_store(Response::json(
+                            503,
+                            r#"{"error":{"code":"MailRetryUnavailable","message":"mail retry is temporarily unavailable"}}"#,
+                        ))
+                    }
+                }
+            },
+        )
+        .with_auth(true, vec!["mail.delivery.retry".into()])
+        .with_session_user_id(true)
+        .with_metadata(
+            Some("v1".into()),
+            false,
+            Some(zelyra_ast::ApiRateLimit {
+                requests: 10,
+                window_seconds: 60,
+            }),
+        ),
+    )
+}
+
 fn no_store(mut response: Response) -> Response {
     response
         .headers

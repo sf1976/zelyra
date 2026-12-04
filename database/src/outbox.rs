@@ -238,6 +238,60 @@ pub fn inspect_mail_tenant_page(
     )
 }
 
+/// Requeue one exhausted mail event only when its stored tenant binding
+/// matches the verified tenant supplied by the caller.
+pub fn requeue_exhausted_tenant_mail_event(
+    database_url: &str,
+    tenant_id: i64,
+    event_id: &str,
+) -> Result<bool, DatabaseError> {
+    if tenant_id <= 0 {
+        return Err(DatabaseError {
+            message: "mail outbox tenant ID must be a positive integer".into(),
+        });
+    }
+    if crate::is_postgres_url(database_url) {
+        return postgres::requeue_tenant_mail(database_url, tenant_id, event_id);
+    }
+    validate_event_id(event_id)?;
+    crate::with_mariadb_transaction(database_url, |transaction| {
+        let params = vec![
+            ("event_id".into(), QueryValue::String(event_id.into())),
+            (
+                "tenant_id".into(),
+                QueryValue::String(tenant_id.to_string()),
+            ),
+            (
+                "event_type".into(),
+                QueryValue::String("zelyra.mail.send".into()),
+            ),
+        ];
+        let result = transaction.execute(&Query {
+            sql: "SELECT `event_id` FROM `_zelyra_outbox` WHERE `event_id` = :event_id \
+                 AND `event_type` = :event_type \
+                 AND JSON_UNQUOTE(JSON_EXTRACT(`payload`, '$.tenant_id')) = :tenant_id \
+                 AND `exhausted_at` IS NOT NULL AND `delivered_at` IS NULL \
+                 AND `cancelled_at` IS NULL AND `lease_token` IS NULL FOR UPDATE"
+                .into(),
+            params: params.clone(),
+        })?;
+        if result.rows.is_empty() {
+            return Ok(false);
+        }
+        transaction.execute(&Query {
+            sql: "UPDATE `_zelyra_outbox` SET `exhausted_at` = NULL, `attempts` = 0, \
+                  `available_at` = UTC_TIMESTAMP(6), `last_error` = NULL \
+                  WHERE `event_id` = :event_id AND `event_type` = :event_type \
+                    AND JSON_UNQUOTE(JSON_EXTRACT(`payload`, '$.tenant_id')) = :tenant_id \
+                    AND `exhausted_at` IS NOT NULL AND `delivered_at` IS NULL \
+                    AND `cancelled_at` IS NULL AND `lease_token` IS NULL"
+                .into(),
+            params,
+        })?;
+        Ok(true)
+    })
+}
+
 /// Read one project's durable schedule metadata using the configured backend.
 pub fn inspect_schedule_jobs_page(
     database_url: &str,

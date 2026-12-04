@@ -146,10 +146,10 @@ jeweiligen Anbieter separat eingerichtet sein.
 
 Beide Profile verwenden die oben gezeigten SMTP-Parameter; `.env` enthält echte
 Zugangsdaten nur lokal bzw. auf dem Server. Mandantenspezifische Konten nutzen
-stattdessen `ZELYRA_MAIL_ACCOUNTS_FILE`. Die festen HTTP-API-Adapter folgen
-unten; die tenant-autorisierte Zustellübersicht-API folgt unten. Echte
-Anbieterabnahme, signierte Zustell-Webhooks, autorisierte Retries und eine
-grafische Verwaltungsseite bleiben offen.
+stattdessen `ZELYRA_MAIL_ACCOUNTS_FILE`. Die festen HTTP-API-Adapter sowie die
+tenant-autorisierte Zustellübersicht und Retry-Routen folgen unten. Echte
+Anbieterabnahme, signierte Zustell-Webhooks und eine grafische Verwaltungsseite
+bleiben offen.
 
 Anbieterhinweise: [Mailjet SMTP-Parameter](https://documentation.mailjet.com/hc/en-us/articles/360043229473-How-can-I-configure-my-SMTP-parameters),
 [Mailchimp Transactional SMTP](https://mailchimp.com/developer/transactional/docs/smtp-integration/).
@@ -205,11 +205,19 @@ protokolliert. Jede Antwort nutzt `Cache-Control: no-store`. Der Status
 `delivered` bedeutet, dass der Worker einen erfolgreichen Anbieterversuch
 gespeichert hat; er belegt keine endgültige Zustellung beim Empfänger. Diese
 API erfordert unter PostgreSQL eine unverknüpfte Audit-Tabelle; verkettetes
-PostgreSQL-Audit wird weiterhin nicht unterstützt. Sie bietet weder erneutes
-Einreihen noch eine grafische Verwaltungsseite.
-Signaturprüfung und Verarbeitung von Zustell-Webhooks, autorisierter manueller
-Retry und echte Anbieterabnahme bleiben offen. Automatische Tests kontaktieren
-keine echten Anbieter-Konten. Maßgeblich sind die offiziellen Dokumente zur
+PostgreSQL-Audit wird weiterhin nicht unterstützt. Die Übersicht bleibt
+schreibgeschützt; Wiederholungen verwenden eine separate Route, eine grafische
+Verwaltungsseite gibt es nicht. Ein erschöpftes Mail-Ereignis kann über
+`POST /__zelyra/mail/delivery/{event_id}/retry` manuell erneut eingereiht werden.
+Weise dafür getrennt vom Lesezugriff `mail.delivery.retry` zu. Die Route verlangt
+einen verifizierten Tenant und eine Sitzung, protokolliert die Retry-Anfrage in
+der Audit-Tabelle und setzt den Zähler nur zurück, wenn das Ereignis erschöpft,
+unverleast und diesem Tenant zugeordnet ist. Sie liefert `202` bei Einreihung
+und dasselbe `404` bei fehlender, nicht geeigneter oder fremder Ereignis-ID.
+Anschließend gilt die normale begrenzte Worker-Retry-Policy.
+Signaturprüfung und Verarbeitung von Zustell-Webhooks sowie echte Anbieterabnahme
+bleiben offen. Automatische Tests kontaktieren keine echten Anbieter-Konten.
+Maßgeblich sind die offiziellen Dokumente zur
 [Mailjet Send API](https://dev.mailjet.com/docs/email-api/send-api-v31/send-basic-email),
 [Mailjet-Authentifizierung](https://dev.mailjet.com/docs/email-api/email-api-overview/authentication)
 und zur [Mailchimp Transactional Send API](https://mailchimp.com/developer/transactional/api/messages/send/).

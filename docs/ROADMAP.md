@@ -169,8 +169,11 @@ bounded response omits message payload and recipient data; successful reads are
 audited. PostgreSQL uses unchained audit, matching its current database
 support. The extended tenant authorization, isolation and audit acceptance
 passes locally on MariaDB 11.4.13 and PostgreSQL 16.15; the PR CI rerun is
-pending. Provider acceptance, signed delivery webhooks, authorized retries,
-graphical administration and broad acceptance remain open; see
+pending. A separate `POST /__zelyra/mail/delivery/{event_id}/retry` route
+requires `mail.delivery.retry`; live acceptance on both databases verifies
+audit, immediate permission denial, tenant isolation, and retry of exhausted
+events only. Provider acceptance, signed delivery webhooks, graphical
+administration and broad acceptance remain open; see
 [email scope](release-plans/1.9.7-email.en.md).
 
 **1.9.7 global CLI roles:** Global NULL grants are isolated from local rows,
@@ -220,9 +223,9 @@ is planned for SMTP, relay adapters (including Mailjet/Mailchimp Transactional),
 tenant-bound delivery accounts, templates, attachments and delivery status.
 The existing outbox now accepts bounded, validated `.ics` attachments as well
 as rendered PDFs. Multi-account tenant selection, provider API adapters and the
-tenant-authorized, audited delivery overview API are implemented. Signed
-provider events, authorized retry and a graphical administration surface
-remain open.
+tenant-authorized, audited delivery overview API and permission-checked retry
+for exhausted mail events are implemented. Signed provider events and a
+graphical administration surface remain open.
 
 **1.9.7 calendar binding:** The branch now parses and type-checks a nested
 `calendar` mapping on tenant-scoped event tables, validating resource tenant
