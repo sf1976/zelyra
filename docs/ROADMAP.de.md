@@ -178,9 +178,15 @@ Abnahmetest besteht lokal mit MariaDB 11.4.13 und PostgreSQL 16.15: Er prüft
 mandantenspezifische Rollen und sofortigen Widerruf, Ablehnung vor dem Einreihen,
 die Auswahl zwischen zwei Konten eines Mandanten, ein anderes Konto für einen
 zweiten Mandanten, kontenübergreifende Ablehnung sowie Mandanten- und Konto-ID
-angenommener Outbox-Einträge. Die PR-CI führt
-denselben Test aus. Echte Anbieterabnahme, Zustell-Webhooks und eine autorisierte
-Versandübersicht bleiben offen; siehe
+angenommener Outbox-Einträge. Die eingebaute API
+`GET /__zelyra/mail/delivery` verlangt den verifizierten Tenant,
+`mail.delivery.view` und eine konfigurierte Audit-Tabelle. Die begrenzte Antwort
+enthält weder Nachricht-Payload noch Empfängerdaten; erfolgreiche Abrufe werden
+protokolliert. PostgreSQL nutzt wie derzeit unterstützt ein unverknüpftes Audit.
+Die erweiterte Prüfung zu Tenant-Rechten, Isolation und Audit
+besteht lokal mit MariaDB 11.4.13 und PostgreSQL 16.15; die erneute PR-CI läuft
+noch aus. Anbieterabnahme, signierte Zustell-Webhooks, autorisierte Retries,
+grafische Verwaltung und breite Abnahme bleiben offen; siehe
 [E-Mail-Umfang](release-plans/1.9.7-email.de.md).
 
 **1.9.7 globale CLI-Rollen:** Globale NULL-Vergaben sind von lokalen
@@ -231,7 +237,9 @@ Abnahme bleiben offen. Das gemeinsame [E-Mail-Modul](release-plans/1.9.7-email.d
 ist auf SMTP, Relays, mandantengebundene Versandkonten, Vorlagen, Anhänge und
 Versandstatus ausgelegt. Die bestehende Outbox akzeptiert nun auch begrenzte,
 validierte `.ics`-Anhänge neben gerenderten PDFs. Mandantenauswahl,
-Provider-API-Adapter und Versandübersicht bleiben offen.
+Provider-API-Adapter und die tenant-autorisierte, auditierte
+Versandübersicht-API sind umgesetzt. Signierte Anbieterereignisse, autorisierte
+Retries und eine grafische Verwaltungsoberfläche bleiben offen.
 
 **1.9.7 Kalenderbindung:** Der Zweig parst und typprüft jetzt einen
 verschachtelten `calendar`-Block in mandantengebundenen Termintabellen. Geprüft

@@ -214,6 +214,30 @@ pub fn inspect_outbox_page(
     inspect_mariadb_outbox_page(database_url, limit, offset)
 }
 
+/// Read a bounded page of mail-delivery metadata for one verified tenant.
+/// Event payloads are never returned; callers must pass the tenant ID from
+/// authenticated server context rather than request data.
+pub fn inspect_mail_tenant_page(
+    database_url: &str,
+    tenant_id: i64,
+    limit: usize,
+    offset: usize,
+) -> Result<OutboxInspectionPage, DatabaseError> {
+    if tenant_id <= 0 {
+        return Err(DatabaseError {
+            message: "mail outbox tenant ID must be a positive integer".into(),
+        });
+    }
+    inspect_mariadb_outbox_page_filtered(
+        database_url,
+        limit,
+        offset,
+        Some("zelyra.mail.send"),
+        None,
+        Some(tenant_id),
+    )
+}
+
 /// Read one project's durable schedule metadata using the configured backend.
 pub fn inspect_schedule_jobs_page(
     database_url: &str,
@@ -968,7 +992,7 @@ pub fn inspect_mariadb_outbox_page(
     limit: usize,
     offset: usize,
 ) -> Result<OutboxInspectionPage, DatabaseError> {
-    inspect_mariadb_outbox_page_filtered(database_url, limit, offset, None, None)
+    inspect_mariadb_outbox_page_filtered(database_url, limit, offset, None, None, None)
 }
 
 /// Inspect only durable native schedule jobs without exposing stored payloads.
@@ -985,6 +1009,7 @@ pub fn inspect_mariadb_schedule_jobs_page(
         offset,
         Some(SCHEDULE_JOB_EVENT_TYPE),
         Some(project_id),
+        None,
     )
 }
 
@@ -994,9 +1019,17 @@ fn inspect_mariadb_outbox_page_filtered(
     offset: usize,
     event_type: Option<&str>,
     project_id: Option<&str>,
+    tenant_id: Option<i64>,
 ) -> Result<OutboxInspectionPage, DatabaseError> {
     if crate::is_postgres_url(database_url) {
-        return postgres::inspect(database_url, limit, offset, event_type, project_id);
+        return postgres::inspect(
+            database_url,
+            limit,
+            offset,
+            event_type,
+            project_id,
+            tenant_id,
+        );
     }
     if !(1..=MAX_OUTBOX_INSPECTION_LIMIT).contains(&limit) {
         return Err(DatabaseError {
@@ -1010,17 +1043,32 @@ fn inspect_mariadb_outbox_page_filtered(
             message: format!("outbox inspection offset exceeds {MAX_OUTBOX_INSPECTION_OFFSET}"),
         });
     }
-    let where_clause = match (event_type.is_some(), project_id.is_some()) {
-        (true, true) => " WHERE `event_type` = :event_type AND JSON_UNQUOTE(JSON_EXTRACT(`payload`, '$.project_id')) = :project_id",
-        (true, false) => " WHERE `event_type` = :event_type",
-        (false, true) => " WHERE JSON_UNQUOTE(JSON_EXTRACT(`payload`, '$.project_id')) = :project_id",
-        (false, false) => "",
+    let mut filters = Vec::new();
+    if event_type.is_some() {
+        filters.push("`event_type` = :event_type");
+    }
+    if project_id.is_some() {
+        filters.push("JSON_UNQUOTE(JSON_EXTRACT(`payload`, '$.project_id')) = :project_id");
+    }
+    if tenant_id.is_some() {
+        filters.push("JSON_UNQUOTE(JSON_EXTRACT(`payload`, '$.tenant_id')) = :tenant_id");
+    }
+    let where_clause = if filters.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", filters.join(" AND "))
     };
     let mut filter_params = event_type
         .map(|event_type| vec![("event_type".into(), QueryValue::String(event_type.into()))])
         .unwrap_or_default();
     if let Some(project_id) = project_id {
         filter_params.push(("project_id".into(), QueryValue::String(project_id.into())));
+    }
+    if let Some(tenant_id) = tenant_id {
+        filter_params.push((
+            "tenant_id".into(),
+            QueryValue::String(tenant_id.to_string()),
+        ));
     }
     let count = execute_mariadb_query(
         database_url,
@@ -1345,6 +1393,8 @@ mod tests {
         assert!(inspect_mariadb_outbox("", 0).is_err());
         assert!(inspect_mariadb_outbox("", MAX_OUTBOX_INSPECTION_LIMIT + 1).is_err());
         assert!(inspect_mariadb_outbox_page("", 25, MAX_OUTBOX_INSPECTION_OFFSET + 1).is_err());
+        assert!(inspect_mail_tenant_page("", 0, 25, 0).is_err());
+        assert!(inspect_mail_tenant_page("", 7, 0, 0).is_err());
     }
 
     #[test]
@@ -1368,6 +1418,8 @@ mod tests {
             &id,
             "zelyra.mail.send",
             &serde_json::json!({
+                "tenant_id":7,
+                "account_id":"billing",
                 "to":"customer@example.test",
                 "subject":"Test",
                 "text":"Never send this fixture",
@@ -1377,8 +1429,8 @@ mod tests {
         .unwrap();
         let other_event = OutboxEvent::new(
             &other_id,
-            "orders.created",
-            &serde_json::json!({"order_id":42}),
+            "zelyra.mail.send",
+            &serde_json::json!({"tenant_id":8,"account_id":"billing","to":"other@example.test"}),
         )
         .unwrap();
         crate::with_mariadb_transaction(&database_url, |transaction| {
@@ -1395,6 +1447,11 @@ mod tests {
         assert_eq!(inspected.attachment_name.as_deref(), Some("invoice.pdf"));
         assert_eq!(inspected.status, "pending");
         assert!(page.total >= 2);
+        let tenant_mail = inspect_mail_tenant_page(&database_url, 7, 200, 0).unwrap();
+        assert_eq!(tenant_mail.total, 1);
+        assert_eq!(tenant_mail.events.len(), 1);
+        assert_eq!(tenant_mail.events[0].id, id);
+        assert!(inspect_mail_tenant_page(&database_url, 0, 200, 0).is_err());
         let first = inspect_mariadb_outbox_page(&database_url, 1, 0).unwrap();
         let second = inspect_mariadb_outbox_page(&database_url, 1, 1).unwrap();
         assert_eq!(first.events.len(), 1);

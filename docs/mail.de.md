@@ -147,8 +147,9 @@ jeweiligen Anbieter separat eingerichtet sein.
 Beide Profile verwenden die oben gezeigten SMTP-Parameter; `.env` enthält echte
 Zugangsdaten nur lokal bzw. auf dem Server. Mandantenspezifische Konten nutzen
 stattdessen `ZELYRA_MAIL_ACCOUNTS_FILE`. Die festen HTTP-API-Adapter folgen
-unten; echte Anbieterabnahme, signierte Zustell-Webhooks und eine autorisierte
-Versandübersicht bleiben offen.
+unten; die tenant-autorisierte Zustellübersicht-API folgt unten. Echte
+Anbieterabnahme, signierte Zustell-Webhooks, autorisierte Retries und eine
+grafische Verwaltungsseite bleiben offen.
 
 Anbieterhinweise: [Mailjet SMTP-Parameter](https://documentation.mailjet.com/hc/en-us/articles/360043229473-How-can-I-configure-my-SMTP-parameters),
 [Mailchimp Transactional SMTP](https://mailchimp.com/developer/transactional/docs/smtp-integration/).
@@ -190,8 +191,24 @@ Anwendungsfehler übernommen.
 
 Aktuell gilt eine erfolgreiche Annahmeantwort des Anbieters als erfolgreicher
 Outbox-Versuch. Daraus wird keine spätere Zustellung oder Bounce abgeleitet.
-Signaturprüfung und Verarbeitung von Zustell-Webhooks sowie eine rollen-
-geschützte Versandübersicht bleiben offen. Automatische Tests kontaktieren
+Eine tenant-autorisierte, payloadfreie Zustellübersicht ist unter
+`GET /__zelyra/mail/delivery` verfügbar, wenn das Projekt tenant-scoped Tabellen
+und eine `auth`-Route mit Audit-Tabelle definiert. Weise der Tenant-Rolle
+`mail.delivery.view` zu. Wähle den Tenant über den verifizierten Query-Parameter
+`tenant_id` oder den Header `X-Zelyra-Tenant`; Zelyra prüft die aktive
+Mitgliedschaft vor der Abfrage. `limit` ist standardmäßig 50 und auf 1..100
+begrenzt; `offset` ist standardmäßig 0 und auf 1.000.000 begrenzt. Die Antwort
+enthält nur Ereignis-ID, Outbox-Status, Versuchszahl und Zeitstempel; Empfänger,
+Betreff, Nachrichtentext, Anhänge und Anbieterehlertexte fehlen. Erfolgreiche
+Abrufe werden als `mail.delivery.view` in der konfigurierten Audit-Tabelle
+protokolliert. Jede Antwort nutzt `Cache-Control: no-store`. Der Status
+`delivered` bedeutet, dass der Worker einen erfolgreichen Anbieterversuch
+gespeichert hat; er belegt keine endgültige Zustellung beim Empfänger. Diese
+API erfordert unter PostgreSQL eine unverknüpfte Audit-Tabelle; verkettetes
+PostgreSQL-Audit wird weiterhin nicht unterstützt. Sie bietet weder erneutes
+Einreihen noch eine grafische Verwaltungsseite.
+Signaturprüfung und Verarbeitung von Zustell-Webhooks, autorisierter manueller
+Retry und echte Anbieterabnahme bleiben offen. Automatische Tests kontaktieren
 keine echten Anbieter-Konten. Maßgeblich sind die offiziellen Dokumente zur
 [Mailjet Send API](https://dev.mailjet.com/docs/email-api/send-api-v31/send-basic-email),
 [Mailjet-Authentifizierung](https://dev.mailjet.com/docs/email-api/email-api-overview/authentication)

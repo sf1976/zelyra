@@ -266,7 +266,7 @@ chmod 600 "${temp_dir}/project/secrets/mail-accounts.toml"
 
 export DATABASE_URL="${database_url}"
 export ZELYRA_MAIL_ACCOUNTS_FILE="${temp_dir}/project/secrets/mail-accounts.toml"
-echo "[1/5] create tenant, role, session and outbox schema"
+echo "[1/7] create tenant, role, session and outbox schema"
 "${zelyra_bin}" db setup "${temp_dir}/project/main.zyl"
 "${zelyra_bin}" outbox setup "${temp_dir}/project/main.zyl"
 token_hash="$(python3 - "${session_token}" <<'PY'
@@ -299,7 +299,7 @@ text = text.replace("tenant_id = 1", f"tenant_id = {sys.argv[2]}", 1)
 path.write_text(text, encoding="utf-8")
 PY
 
-echo "[2/5] start the server with tenant-bound accounts"
+echo "[2/7] start the server with tenant-bound accounts"
 "${zelyra_bin}" serve "${temp_dir}/project/main.zyl" "${address}" >"${temp_dir}/server.log" 2>&1 &
 server_pid=$!
 for _ in $(seq 1 40); do
@@ -318,12 +318,22 @@ request_status() {
         "${base_url}${path}?tenant_id=${tenant_id}"
 }
 
-echo "[3/5] reject a tenant with no role permission"
+overview_status() {
+    local tenant_id="$1"
+    curl --silent --show-error --output "${temp_dir}/overview.json" \
+        --dump-header "${temp_dir}/overview.headers" \
+        --write-out '%{http_code}' --request GET \
+        --header "Origin: ${base_url}" \
+        --cookie "zelyra_session=${session_token}" \
+        "${base_url}/__zelyra/mail/delivery?tenant_id=${tenant_id}&limit=10"
+}
+
+echo "[3/7] reject a tenant with no role permission"
 status="$(request_status "${tenant_b}")"
 [[ "${status}" == "403" ]]
 [[ "$(sql "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%${subject}%'" | tr -d '[:space:]')" == "0" ]]
 
-echo "[4/5] allow the authorized tenant and bind the selected provider account"
+echo "[4/7] allow the authorized tenant and bind the selected provider account"
 sql "INSERT INTO user_roles (user_id, tenant_id, role) SELECT id, ${tenant_b}, 'mail_account_operator' FROM users WHERE email = '${email}'; INSERT INTO role_permissions (tenant_id, role, permission) VALUES (${tenant_b}, 'mail_account_operator', 'billing.email.send')" >/dev/null
 status="$(request_status "${tenant_a}")"
 if [[ "${status}" != "200" ]]; then
@@ -346,7 +356,55 @@ other_queued="$(sql "SELECT payload FROM _zelyra_outbox WHERE payload LIKE '%${s
 [[ "${other_queued}" == *"\"tenant_id\":${tenant_b}"* ]]
 [[ "${other_queued}" == *"\"account_id\":\"other\""* ]]
 
-echo "[5/5] reject a forged cross-tenant account and immediately honor role revocation"
+echo "[5/7] deny the mail delivery overview without its tenant permission"
+status="$(overview_status "${tenant_a}")"
+[[ "${status}" == "403" ]]
+
+echo "[6/7] list payload-free delivery status only for the selected tenant and audit access"
+sql "INSERT INTO role_permissions (tenant_id, role, permission) VALUES (${tenant_a}, 'mail_account_operator', 'mail.delivery.view'), (${tenant_b}, 'mail_account_operator', 'mail.delivery.view')" >/dev/null
+status="$(overview_status "${tenant_a}")"
+if [[ "${status}" != "200" ]]; then
+    echo "error: authorized tenant overview returned HTTP ${status}" >&2
+    cat "${temp_dir}/overview.json" >&2
+    cat "${temp_dir}/server.log" >&2
+    exit 1
+fi
+python3 - "${temp_dir}/overview.json" "${subject}" <<'PY'
+import json, sys
+from pathlib import Path
+data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert data["total"] == 2, data
+assert len(data["events"]) == 2, data
+assert all({"id", "status", "attempts", "createdAt", "availableAt", "deliveredAt", "exhaustedAt"} == set(event) for event in data["events"]), data
+serialized = json.dumps(data)
+assert set(data) == {"total", "offset", "events"}
+for private in ("customer@example.test", sys.argv[2], "Transactional account authorization acceptance"):
+    assert private not in serialized
+PY
+grep -qi '^Cache-Control: no-store' "${temp_dir}/overview.headers"
+status="$(overview_status "${tenant_b}")"
+if [[ "${status}" != "200" ]]; then
+    echo "error: second tenant overview returned HTTP ${status}" >&2
+    cat "${temp_dir}/overview.json" >&2
+    cat "${temp_dir}/server.log" >&2
+    exit 1
+fi
+python3 - "${temp_dir}/overview.json" "${subject}" <<'PY'
+import json, sys
+from pathlib import Path
+data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert data["total"] == 1, data
+assert len(data["events"]) == 1, data
+assert set(data) == {"total", "offset", "events"}
+serialized = json.dumps(data)
+for private in ("customer@example.test", sys.argv[2], "Second tenant account selection acceptance"):
+    assert private not in serialized
+PY
+[[ "$(sql "SELECT COUNT(*) FROM auth_audit_log WHERE event = 'mail.delivery.view'" | tr -d '[:space:]')" == "2" ]]
+[[ "$(sql "SELECT COUNT(*) FROM auth_audit_log WHERE event = 'mail.delivery.view' AND details LIKE '%tenant_id=${tenant_a}%'" | tr -d '[:space:]')" == "1" ]]
+[[ "$(sql "SELECT COUNT(*) FROM auth_audit_log WHERE event = 'mail.delivery.view' AND details LIKE '%tenant_id=${tenant_b}%'" | tr -d '[:space:]')" == "1" ]]
+
+echo "[7/7] reject a forged cross-tenant account and immediately honor role revocation"
 status="$(request_status "${tenant_b}")"
 if [[ "${status}" != "500" ]]; then
     echo "error: tenant without the selected SMTP account returned HTTP ${status}" >&2
@@ -360,3 +418,6 @@ sql "DELETE FROM role_permissions WHERE tenant_id = ${tenant_a} AND role = 'mail
 status="$(request_status "${tenant_a}")"
 [[ "${status}" == "403" ]]
 [[ "$(sql "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%${subject}%'" | tr -d '[:space:]')" == "3" ]]
+sql "DELETE FROM role_permissions WHERE tenant_id = ${tenant_a} AND role = 'mail_account_operator' AND permission = 'mail.delivery.view'" >/dev/null
+status="$(overview_status "${tenant_a}")"
+[[ "${status}" == "403" ]]

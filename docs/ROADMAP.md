@@ -163,9 +163,14 @@ now passes locally on MariaDB 11.4.13 and PostgreSQL 16.15: it checks
 tenant-specific role grants and immediate revocation, denial before enqueue,
 selection between two accounts for one tenant, a distinct account for a second
 tenant, cross-tenant account rejection, and the tenant/account IDs stored in
-accepted outbox events. PR CI now runs the same test. Live provider acceptance,
-delivery webhooks, and the authorized
-delivery overview remain open; see
+accepted outbox events. The built-in `GET /__zelyra/mail/delivery` now requires
+the verified tenant, `mail.delivery.view`, and a configured audit table. Its
+bounded response omits message payload and recipient data; successful reads are
+audited. PostgreSQL uses unchained audit, matching its current database
+support. The extended tenant authorization, isolation and audit acceptance
+passes locally on MariaDB 11.4.13 and PostgreSQL 16.15; the PR CI rerun is
+pending. Provider acceptance, signed delivery webhooks, authorized retries,
+graphical administration and broad acceptance remain open; see
 [email scope](release-plans/1.9.7-email.en.md).
 
 **1.9.7 global CLI roles:** Global NULL grants are isolated from local rows,
@@ -214,8 +219,10 @@ lock-load measurement and broad HTTP/browser acceptance remain open. A [shared e
 is planned for SMTP, relay adapters (including Mailjet/Mailchimp Transactional),
 tenant-bound delivery accounts, templates, attachments and delivery status.
 The existing outbox now accepts bounded, validated `.ics` attachments as well
-as rendered PDFs. Multi-account tenant selection, provider API adapters, and
-the native sending overview remain open.
+as rendered PDFs. Multi-account tenant selection, provider API adapters and the
+tenant-authorized, audited delivery overview API are implemented. Signed
+provider events, authorized retry and a graphical administration surface
+remain open.
 
 **1.9.7 calendar binding:** The branch now parses and type-checks a nested
 `calendar` mapping on tenant-scoped event tables, validating resource tenant

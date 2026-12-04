@@ -1,6 +1,99 @@
 use super::*;
 
 #[test]
+fn mail_delivery_overview_route_requires_tenant_scope_and_audit_and_is_permission_gated() {
+    let program = parse(
+        &lex(
+            r#"
+                auth users { table: users audit: auth_audit_log }
+                table mail_requests scoped by tenant_id: Id { id: Id primary auto tenant_id: Id required }
+                fn main() {}
+            "#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let schema = zelyra_database::build_schema(&program).unwrap();
+    let auth = AuthRoute {
+        table: "users".into(),
+        login_enabled_column: None,
+        membership_table: Some("tenant_user".into()),
+        delegated_access_table: None,
+        tenant_owner_table: None,
+        tenant_owner_column: None,
+        session_table: Some("auth_sessions".into()),
+        permissions_table: None,
+        roles_table: None,
+        role_permissions_table: None,
+        audit_table: Some("auth_audit_log".into()),
+        audit_chain: false,
+        admin_path: None,
+        admin_permission: None,
+        admin_role: None,
+        login_rate_limit: zelyra_ast::ApiRateLimit {
+            requests: 5,
+            window_seconds: 900,
+        },
+        login_block_seconds: 60,
+        reset_tokens_table: None,
+        reset_rate_limits_table: None,
+        reset_rate_limit: zelyra_web::DEFAULT_RESET_RATE_LIMIT,
+        reset_block_seconds: zelyra_web::DEFAULT_RESET_BLOCK_SECONDS,
+        mfa_table: None,
+        mfa_recovery_table: None,
+        schema,
+        csrf: CsrfProtection::new("test-csrf-token"),
+    };
+    let route = mail_overview::api_route(
+        &program,
+        Some(&auth),
+        Some("mariadb://localhost/zelyra_test".into()),
+        None,
+    )
+    .expect("tenant-scoped audited projects get the built-in overview route");
+    assert_eq!(route.method, "GET");
+    assert_eq!(route.path, "/__zelyra/mail/delivery");
+    assert_eq!(route.tenant_column.as_deref(), Some("tenant_id"));
+    assert!(route.requires_auth);
+    assert!(route.session_user_id);
+    assert_eq!(route.permissions, vec!["mail.delivery.view"]);
+    assert!(
+        mail_overview::api_route(&program, None, Some("mariadb://localhost/db".into()), None,)
+            .is_none()
+    );
+    let mut unaudited = auth.clone();
+    unaudited.audit_table = None;
+    assert!(mail_overview::api_route(
+        &program,
+        Some(&unaudited),
+        Some("mariadb://localhost/db".into()),
+        None,
+    )
+    .is_none());
+    assert!(mail_overview::api_route(
+        &program,
+        Some(&auth),
+        Some("mariadb://localhost/db".into()),
+        Some(&HashSet::from(["Database(write)".into()])),
+    )
+    .is_none());
+}
+
+#[test]
+fn mail_delivery_page_parameters_are_bounded_and_reject_duplicates() {
+    assert_eq!(mail_overview::page_parameters("/overview"), Ok((50, 0)));
+    assert_eq!(
+        mail_overview::page_parameters("/overview?tenant_id=41&limit=25&offset=100"),
+        Ok((25, 100))
+    );
+    assert!(mail_overview::page_parameters("/overview?limit=0").is_err());
+    assert!(mail_overview::page_parameters("/overview?limit=101").is_err());
+    assert!(mail_overview::page_parameters("/overview?offset=1000001").is_err());
+    assert!(mail_overview::page_parameters("/overview?limit=25&limit=20").is_err());
+    assert!(mail_overview::page_parameters("/overview?tenant_id=0").is_err());
+}
+
+#[test]
 fn generated_crud_maps_file_ref_attachment_metadata_to_upload_fields() {
     let program = parse(
         &lex(r#"

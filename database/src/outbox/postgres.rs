@@ -420,6 +420,7 @@ pub(super) fn inspect(
     offset: usize,
     event_type: Option<&str>,
     project_id: Option<&str>,
+    tenant_id: Option<i64>,
 ) -> Result<OutboxInspectionPage, DatabaseError> {
     if !(1..=MAX_OUTBOX_INSPECTION_LIMIT).contains(&limit) {
         return Err(error(format!(
@@ -443,6 +444,13 @@ pub(super) fn inspect(
     if let Some(project_id) = project_id {
         filters.push("payload::jsonb ->> 'project_id' = :project_id");
         params.push(("project_id".into(), QueryValue::String(project_id.into())));
+    }
+    if let Some(tenant_id) = tenant_id {
+        filters.push("payload::jsonb ->> 'tenant_id' = :tenant_id");
+        params.push((
+            "tenant_id".into(),
+            QueryValue::String(tenant_id.to_string()),
+        ));
     }
     let where_clause = if filters.is_empty() {
         String::new()

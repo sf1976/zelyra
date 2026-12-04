@@ -75,6 +75,7 @@ mod impact;
 mod language_service;
 mod laravel_migrator;
 mod lsp;
+mod mail_overview;
 mod module_cli;
 mod module_init;
 mod module_settings;
@@ -13233,6 +13234,7 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
         &program,
         capability_grants.as_ref(),
         runtime_policy.as_ref(),
+        auth_route.as_ref(),
     );
     match task_cli::setup_declared_schedules(std::path::Path::new(&path), false) {
         Ok(messages) => {
@@ -13912,6 +13914,7 @@ fn generated_api_routes(
     program: &zelyra_ast::Program,
     capability_grants: Option<&HashSet<String>>,
     runtime_policy: Option<&RuntimePolicy>,
+    auth_route: Option<&AuthRoute>,
 ) -> Vec<ApiRoute> {
     let database_url = database_url_from_program(program);
     let (mut lowered_program, table_validation_functions) =
@@ -13919,7 +13922,7 @@ fn generated_api_routes(
     let (computed_functions, computed_column_functions) =
         zelyra_ast::build_computed_column_functions(&lowered_program);
     lowered_program.functions.extend(computed_functions);
-    program
+    let mut routes = program
         .apis
         .iter()
         .filter_map(|api| {
@@ -13982,7 +13985,13 @@ fn generated_api_routes(
                     .with_metadata(api_version, api_deprecated, api_rate_limit),
             )
         })
-        .collect()
+        .collect::<Vec<_>>();
+    if let Some(route) =
+        mail_overview::api_route(program, auth_route, database_url, capability_grants)
+    {
+        routes.push(route);
+    }
+    routes
 }
 
 #[cfg(test)]
