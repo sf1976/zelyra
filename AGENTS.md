@@ -118,6 +118,13 @@ deferral). Keep the English and German roadmaps semantically synchronized.
   diagnostics, security checks, tests, or acceptance criteria. For instructions
   or prose-only changes, use appropriate diff, consistency, and documentation
   checks rather than rebuilding unaffected compiler or Docker artifacts.
+- During an active release PR, keep the PR CI checks needed for implementation
+  feedback, but avoid rebuilding cross-platform release artifacts on every
+  intermediate commit. Keep release metadata validation on the PR; dispatch a
+  candidate artifact build once the non-artifact release gates are accepted,
+  verify the candidate and its install/update/rollback path, then create the
+  stable tag. Never treat a skipped build or gate as accepted, omit a mandatory
+  final check, or publish an unaccepted candidate.
 - Update the German and English documentation and roadmap together when the
   package's behavior is settled, before committing the completed package.
   Align affected website content at the milestone, using the established
