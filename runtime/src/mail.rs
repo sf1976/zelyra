@@ -338,11 +338,10 @@ fn deliver_api_message(
                 .filter(|value| !value.is_empty())
                 .ok_or("mail provider credentials are incomplete")?;
             let mut credentials = format!("{public_key}:{private_key}");
-            let authorization = format!(
-                "Basic {}",
-                super::base64_encode_bytes(credentials.as_bytes())
-            );
+            let mut encoded_credentials = super::base64_encode_bytes(credentials.as_bytes());
             credentials.zeroize();
+            let authorization = format!("Basic {encoded_credentials}");
+            encoded_credentials.zeroize();
             let headers = vec![
                 ("authorization".into(), authorization),
                 ("content-type".into(), "application/json".into()),
@@ -811,6 +810,127 @@ mod tests {
         assert_eq!(
             validate_mail_network_policy(Some(&overridden), Some(&wrong_host)),
             Err("mail provider host is invalid")
+        );
+    }
+
+    #[test]
+    fn outbox_selects_distinct_api_providers_only_for_the_verified_tenant() {
+        let account =
+            |host: &str, security: &str, username: Option<&str>, password: &str, from: &str| {
+                crate::MailAccount {
+                    host: host.into(),
+                    port: 443,
+                    security: security.into(),
+                    username: username.map(str::to_owned),
+                    password: Some(password.into()),
+                    ca_certificate_pem: None,
+                    from: from.into(),
+                }
+            };
+        let mut policy = MailPolicy::default();
+        policy.tenant_accounts = std::collections::HashMap::from([
+            (
+                17,
+                std::collections::HashMap::from([(
+                    "billing".into(),
+                    account(
+                        "api.mailjet.com",
+                        "mailjet_api",
+                        Some("tenant-17-public"),
+                        "tenant-17-private",
+                        "billing-17@example.test",
+                    ),
+                )]),
+            ),
+            (
+                18,
+                std::collections::HashMap::from([(
+                    "default".into(),
+                    account(
+                        "mandrillapp.com",
+                        "mandrill_api",
+                        None,
+                        "tenant-18-secret",
+                        "billing-18@example.test",
+                    ),
+                )]),
+            ),
+        ]);
+        let network = NetworkPolicy {
+            allowed_hosts: vec!["api.mailjet.com".into(), "mandrillapp.com".into()],
+            timeout_ms: 10_000,
+            max_response_bytes: 32 * 1024,
+        };
+        let mailjet_host = api_test_host(r#"{"Messages":[{"Status":"success"}]}"#);
+        let mandrill_host = api_test_host(r#"[{"email":"customer@example.test","status":"sent"}]"#);
+        let payload = |tenant_id, account_id| {
+            serde_json::json!({
+                "tenant_id": tenant_id,
+                "account_id": account_id,
+                "to": "Customer <customer@example.test>",
+                "subject": "Invoice",
+                "text": "Your invoice is ready."
+            })
+            .to_string()
+        };
+
+        let tenant_17_payload = payload(17, "billing");
+        let tenant_17_mail = mail_policy_for_delivery(Some(&policy), &tenant_17_payload, Some(17))
+            .unwrap()
+            .unwrap();
+        deliver_outbox_message(
+            "event-17",
+            &tenant_17_payload,
+            Some(&tenant_17_mail),
+            Some(&network),
+            &mailjet_host,
+        )
+        .unwrap();
+        let (tenant_17_url, tenant_17_headers, tenant_17_body) =
+            mailjet_host.request.lock().unwrap().take().unwrap();
+        assert_eq!(tenant_17_url, "https://api.mailjet.com/v3.1/send");
+        assert!(tenant_17_headers.iter().any(|(name, value)| {
+            name == "authorization"
+                && value
+                    == &format!(
+                        "Basic {}",
+                        super::super::base64_encode_bytes(b"tenant-17-public:tenant-17-private")
+                    )
+        }));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&tenant_17_body).unwrap()["Messages"][0]
+                ["From"]["Email"],
+            "billing-17@example.test"
+        );
+
+        let tenant_18_payload = payload(18, "default");
+        let tenant_18_mail = mail_policy_for_delivery(Some(&policy), &tenant_18_payload, Some(18))
+            .unwrap()
+            .unwrap();
+        deliver_outbox_message(
+            "event-18",
+            &tenant_18_payload,
+            Some(&tenant_18_mail),
+            Some(&network),
+            &mandrill_host,
+        )
+        .unwrap();
+        let (tenant_18_url, _, tenant_18_body) =
+            mandrill_host.request.lock().unwrap().take().unwrap();
+        assert_eq!(
+            tenant_18_url,
+            "https://mandrillapp.com/api/1.4/messages/send.json"
+        );
+        let tenant_18_body: serde_json::Value = serde_json::from_slice(&tenant_18_body).unwrap();
+        assert_eq!(tenant_18_body["key"], "tenant-18-secret");
+        assert_eq!(
+            tenant_18_body["message"]["from_email"],
+            "billing-18@example.test"
+        );
+
+        assert_eq!(
+            mail_policy_for_delivery(Some(&policy), &tenant_17_payload, Some(18)).unwrap_err(),
+            "mail outbox tenant does not match the verified session"
         );
     }
 
