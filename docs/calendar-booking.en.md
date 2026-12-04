@@ -152,6 +152,7 @@ same or changed-resource rescheduling checks capacity and availability
 transactionally and queues one generic update email; a same-target retry does
 not duplicate it. Reminder queueing is transactional and idempotent, but uses a
 generic message and requires an external scheduler.
-The example lacks native calendar views, public booking/management tokens, and
-external provider synchronization. Schedule management UI/API, broader browser
-acceptance, and upgrade review also remain release-gate requirements.
+The platform has a tenant-authorized native calendar view; the example does not
+provide public booking/management tokens or external provider synchronization.
+Schedule management UI/API, broader browser acceptance, and upgrade review also
+remain release-gate requirements.

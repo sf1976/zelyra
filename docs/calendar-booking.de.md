@@ -158,7 +158,7 @@ Ressourcen prüfen Kapazität und Verfügbarkeit atomar und senden eine generisc
 Aktualisierungs-Mail. Erinnerungen sind je Buchung idempotent, verwenden aber
 einen generischen Text und benötigen einen externen Scheduler. Wochenregeln und
 Datums-Ausnahmen werden im Beispiel persistiert und angewendet. Weiterhin fehlen
-Verwaltungs-UI/API für Pläne, eigene Vorlagen, native Kalenderansichten,
-öffentliche Buchungs-/Verwaltungs-Tokens und die Synchronisierung mit externen
-Anbietern. Diese Punkte bleiben zusammen mit breiter Browser- und Upgrade-
-Abnahme Release-Gates.
+Verwaltungs-UI/API für Pläne, eigene Vorlagen, öffentliche Buchungs-/
+Verwaltungs-Tokens und die Synchronisierung mit externen Anbietern. Die
+Plattform bietet eine mandantenautorisierte native Kalenderansicht. Die offenen
+Punkte bleiben zusammen mit breiter Browser- und Upgrade-Abnahme Release-Gates.
