@@ -2850,3 +2850,6 @@ An exception can also be cleared to restore the weekly schedule.
 Trusted-tenant booking-token building blocks in the example use hash-only
 storage, 15-minute expiry, revocation, and single-use transactional reservation.
 They do not yet provide public tenant resolution or management links.
+The [provider adapter](calendar-provider.en.md) offers embedding callers
+bounded Google/Microsoft event creation and conditional Google updates with
+mock-host coverage. It is not yet a complete synchronized, audited worker.

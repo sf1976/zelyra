@@ -290,6 +290,7 @@ pub fn runtime_stack_size_for_depth(depth: usize) -> usize {
     2 * 1024 * 1024 + depth.min(MAX_CONFIGURED_FUNCTION_CALL_DEPTH) * 192 * 1024
 }
 
+pub mod calendar_provider;
 mod csv;
 mod decimal_math;
 mod filesystem;

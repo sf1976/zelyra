@@ -2971,3 +2971,6 @@ Ausnahmen können entfernt werden, damit wieder die Wochenregeln gelten.
 Das Beispiel enthält Token-Bausteine für geprüfte Mandanten: Hashspeicherung,
 15 Minuten Gültigkeit, Widerruf und einmalige transaktionale Buchung. Öffentliche
 Mandantenauflösung und Verwaltungslinks sind damit noch nicht umgesetzt.
+Der [Anbieteradapter](calendar-provider.de.md) bietet Embedding-Aufrufern
+begrenzte Google-/Microsoft-Terminanlage und bedingte Google-Änderungen mit
+Mock-Host-Abnahme. Ein vollständiger synchronisierender, auditierter Worker fehlt.
