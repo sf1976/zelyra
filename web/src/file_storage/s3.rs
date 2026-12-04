@@ -1578,6 +1578,7 @@ fn object_lock_text_field(stack: &[Vec<u8>]) -> Option<ObjectLockTextField> {
 impl FileStorageBackend for S3StorageBackend {
     fn capabilities(&self) -> FileStorageCapabilities {
         FileStorageCapabilities {
+            metadata: false,
             streaming_reads: true,
             streaming_writes: true,
             listing: false,

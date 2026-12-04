@@ -135,7 +135,9 @@ versioning and Object Lock bucket configuration are read without changing
 them; version-pinned retention and Legal Hold operations read provider state
 back without Governance bypass. A regression fixture confirms v1.9.6 local
 FileRef manifests and bytes remain readable without migration. FileRef-wide
-confirmation, account authorization/audit, additional S3 acceptance services,
+bounded local metadata lookup and cursor-based listing are implemented; S3
+reports those operations unsupported. FileRef-wide confirmation, account
+authorization/audit, additional S3 acceptance services,
 SFTP, HTTPS WebDAV, FTPS, explicit legacy FTP and optional `rclone` remain open.
 `zelyra serve` can select server-owned local or S3 accounts by tenant from a
 restricted TOML file. Production database upgrade acceptance, transfer states,

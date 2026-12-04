@@ -26,6 +26,8 @@ pub use s3::{
 };
 
 const MAX_UPLOAD_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_FILE_LIST_PAGE_SIZE: usize = 128;
+const MAX_FILE_LIST_DIRECTORY_ENTRIES: usize = 10_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredFile {
@@ -35,6 +37,14 @@ pub struct StoredFile {
     pub media_type: &'static str,
     pub size_bytes: u64,
     pub sha256: String,
+}
+
+/// A bounded, tenant-scoped metadata page. `next_cursor` is the final
+/// reference in this page when more entries are available.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileStoragePage {
+    pub files: Vec<StoredFile>,
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +93,7 @@ pub struct StorageActivityLock {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileStorageCapabilities {
+    pub metadata: bool,
     pub streaming_reads: bool,
     pub streaming_writes: bool,
     pub listing: bool,
@@ -110,6 +121,33 @@ pub trait VerifiedFileStream: Read + std::fmt::Debug + Send {
 /// supplies only its authenticated tenant and opaque reference.
 pub trait FileStorageBackend: std::fmt::Debug + Send + Sync {
     fn capabilities(&self) -> FileStorageCapabilities;
+
+    /// Reads validated metadata without reading the full object body. A later
+    /// download must still verify the content hash before returning bytes.
+    fn metadata_upload(
+        &self,
+        _tenant_id: i64,
+        _file_ref: &str,
+        _max_size_bytes: u64,
+    ) -> Result<StoredFile, FileStorageError> {
+        Err(FileStorageError(
+            "storage backend does not support metadata lookup".into(),
+        ))
+    }
+
+    /// Lists metadata in reference order. Backends must cap both page size and
+    /// the work required to enumerate a tenant namespace.
+    fn list_uploads(
+        &self,
+        _tenant_id: i64,
+        _after_file_ref: Option<&str>,
+        _limit: usize,
+        _max_size_bytes: u64,
+    ) -> Result<FileStoragePage, FileStorageError> {
+        Err(FileStorageError(
+            "storage backend does not support listing".into(),
+        ))
+    }
 
     fn acquire_server_guard(
         &self,
@@ -495,21 +533,132 @@ impl FileStorage {
         file_ref: &str,
         max_size_bytes: u64,
     ) -> Result<VerifiedFileBuffer, FileStorageError> {
+        let metadata = self.read_file_metadata(tenant_id, file_ref, max_size_bytes)?;
+        let path = self.file_path(tenant_id, file_ref)?;
+        let mut file = open_private_file(&path).map_err(storage_error)?;
+        let mut digest = Sha256::new();
+        let mut prefix = Vec::with_capacity(8);
+        let mut size = 0_u64;
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let count = file.read(&mut buffer).map_err(storage_error)?;
+            if count == 0 {
+                break;
+            }
+            size = size
+                .checked_add(count as u64)
+                .ok_or_else(|| FileStorageError("stored file size is out of range".into()))?;
+            let prefix_count = 8_usize.saturating_sub(prefix.len()).min(count);
+            prefix.extend_from_slice(&buffer[..prefix_count]);
+            digest.update(&buffer[..count]);
+        }
+        if size != metadata.size_bytes
+            || !constant_time_hex_eq(&format!("{:x}", digest.finalize()), &metadata.sha256)
+            || detect_media_type(&prefix) != Some(metadata.media_type)
+        {
+            return Err(FileStorageError(
+                "stored file content does not match its manifest".into(),
+            ));
+        }
+        file.seek(SeekFrom::Start(0)).map_err(storage_error)?;
+        Ok(VerifiedFileBuffer { metadata, file })
+    }
+
+    fn list_file_metadata(
+        &self,
+        tenant_id: i64,
+        after_file_ref: Option<&str>,
+        limit: usize,
+        max_size_bytes: u64,
+    ) -> Result<FileStoragePage, FileStorageError> {
+        if limit == 0 || limit > MAX_FILE_LIST_PAGE_SIZE {
+            return Err(FileStorageError(format!(
+                "file listing limit must be between 1 and {MAX_FILE_LIST_PAGE_SIZE}"
+            )));
+        }
+        if let Some(cursor) = after_file_ref {
+            if !is_canonical_uuid(cursor) {
+                return Err(FileStorageError("file listing cursor is invalid".into()));
+            }
+        }
+        if max_size_bytes == 0 || max_size_bytes > MAX_UPLOAD_BYTES {
+            return Err(FileStorageError("file size limit is invalid".into()));
+        }
+        let tenant_directory = self.tenant_directory(tenant_id)?;
+        let mut file_refs = Vec::new();
+        let mut inspected = 0_usize;
+        for entry in fs::read_dir(tenant_directory).map_err(storage_error)? {
+            let entry = entry.map_err(storage_error)?;
+            inspected += 1;
+            if inspected > MAX_FILE_LIST_DIRECTORY_ENTRIES {
+                return Err(FileStorageError(
+                    "tenant storage namespace exceeds the bounded listing scan".into(),
+                ));
+            }
+            let file_type = entry.file_type().map_err(storage_error)?;
+            if file_type.is_symlink() || !file_type.is_file() {
+                return Err(FileStorageError(
+                    "tenant storage namespace contains an unsupported entry".into(),
+                ));
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(file_ref) = name.strip_suffix(".meta") else {
+                continue;
+            };
+            if !is_canonical_uuid(file_ref) {
+                return Err(FileStorageError(
+                    "tenant storage namespace contains an invalid metadata name".into(),
+                ));
+            }
+            if after_file_ref.is_none_or(|cursor| file_ref > cursor) {
+                file_refs.push(file_ref.to_owned());
+            }
+        }
+        file_refs.sort_unstable();
+        let has_more = file_refs.len() > limit;
+        file_refs.truncate(limit);
+        let files = file_refs
+            .into_iter()
+            .map(|file_ref| self.read_file_metadata(tenant_id, &file_ref, max_size_bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        let next_cursor = if has_more {
+            files.last().map(|file| file.file_ref.clone())
+        } else {
+            None
+        };
+        Ok(FileStoragePage { files, next_cursor })
+    }
+
+    fn read_file_metadata(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        max_size_bytes: u64,
+    ) -> Result<StoredFile, FileStorageError> {
+        if max_size_bytes == 0 || max_size_bytes > MAX_UPLOAD_BYTES {
+            return Err(FileStorageError("file size limit is invalid".into()));
+        }
         let path = self.file_path(tenant_id, file_ref)?;
         let metadata_path = self.metadata_path(tenant_id, file_ref)?;
-        let metadata = fs::symlink_metadata(&metadata_path).map_err(storage_error)?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > 512 {
+        let manifest_stat = fs::symlink_metadata(&metadata_path).map_err(storage_error)?;
+        if manifest_stat.file_type().is_symlink()
+            || !manifest_stat.is_file()
+            || manifest_stat.len() > 512
+        {
             return Err(FileStorageError(
                 "stored file manifest is not a bounded regular file".into(),
             ));
         }
-        let mut encoded = Vec::with_capacity(metadata.len() as usize);
+        let mut encoded = Vec::with_capacity(manifest_stat.len() as usize);
         open_private_file(&metadata_path)
             .map_err(storage_error)?
             .take(513)
             .read_to_end(&mut encoded)
             .map_err(storage_error)?;
-        if encoded.len() as u64 != metadata.len() || encoded.len() > 512 {
+        if encoded.len() as u64 != manifest_stat.len() || encoded.len() > 512 {
             return Err(FileStorageError("stored file manifest is invalid".into()));
         }
         let encoded = std::str::from_utf8(&encoded)
@@ -530,52 +679,23 @@ impl FileStorage {
         if fields.next().is_some() || !is_sha256_hex(sha256) {
             return Err(FileStorageError("stored file manifest is invalid".into()));
         }
-        let blob_metadata = fs::symlink_metadata(&path).map_err(storage_error)?;
-        if blob_metadata.file_type().is_symlink()
-            || !blob_metadata.is_file()
-            || blob_metadata.len() != size_bytes
-            || blob_metadata.len() > max_size_bytes
-            || blob_metadata.len() > MAX_UPLOAD_BYTES
+        let blob_stat = fs::symlink_metadata(&path).map_err(storage_error)?;
+        if blob_stat.file_type().is_symlink()
+            || !blob_stat.is_file()
+            || blob_stat.len() != size_bytes
+            || blob_stat.len() > max_size_bytes
+            || blob_stat.len() > MAX_UPLOAD_BYTES
         {
             return Err(FileStorageError(
                 "stored file size or type does not match its manifest".into(),
             ));
         }
-        let mut file = open_private_file(&path).map_err(storage_error)?;
-        let mut digest = Sha256::new();
-        let mut prefix = Vec::with_capacity(8);
-        let mut size = 0_u64;
-        let mut buffer = [0_u8; 64 * 1024];
-        loop {
-            let count = file.read(&mut buffer).map_err(storage_error)?;
-            if count == 0 {
-                break;
-            }
-            size = size
-                .checked_add(count as u64)
-                .ok_or_else(|| FileStorageError("stored file size is out of range".into()))?;
-            let prefix_count = 8_usize.saturating_sub(prefix.len()).min(count);
-            prefix.extend_from_slice(&buffer[..prefix_count]);
-            digest.update(&buffer[..count]);
-        }
-        if size != size_bytes
-            || !constant_time_hex_eq(&format!("{:x}", digest.finalize()), sha256)
-            || detect_media_type(&prefix) != Some(media_type)
-        {
-            return Err(FileStorageError(
-                "stored file content does not match its manifest".into(),
-            ));
-        }
-        file.seek(SeekFrom::Start(0)).map_err(storage_error)?;
-        Ok(VerifiedFileBuffer {
-            metadata: StoredFile {
-                file_ref: file_ref.to_owned(),
-                tenant_id,
-                media_type,
-                size_bytes,
-                sha256: sha256.to_owned(),
-            },
-            file,
+        Ok(StoredFile {
+            file_ref: file_ref.to_owned(),
+            tenant_id,
+            media_type,
+            size_bytes,
+            sha256: sha256.to_owned(),
         })
     }
 
@@ -840,14 +960,34 @@ impl FileStorage {
 impl FileStorageBackend for FileStorage {
     fn capabilities(&self) -> FileStorageCapabilities {
         FileStorageCapabilities {
+            metadata: true,
             streaming_reads: true,
             streaming_writes: true,
-            listing: false,
+            listing: true,
             deletion: true,
             versioning: false,
             immutable_retention: false,
             atomic_publish: true,
         }
+    }
+
+    fn metadata_upload(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        max_size_bytes: u64,
+    ) -> Result<StoredFile, FileStorageError> {
+        self.read_file_metadata(tenant_id, file_ref, max_size_bytes)
+    }
+
+    fn list_uploads(
+        &self,
+        tenant_id: i64,
+        after_file_ref: Option<&str>,
+        limit: usize,
+        max_size_bytes: u64,
+    ) -> Result<FileStoragePage, FileStorageError> {
+        self.list_file_metadata(tenant_id, after_file_ref, limit, max_size_bytes)
     }
 
     fn acquire_server_guard(
@@ -1347,6 +1487,79 @@ mod tests {
         assert!(backend
             .open_verified_upload(42, &expected.file_ref, 1024)
             .is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_backend_lists_metadata_with_bounded_tenant_cursor_pages() {
+        let root = temporary_root();
+        let backend = FileStorage::new(&root).expect("create private store");
+        let mut expected = Vec::new();
+        for bytes in [
+            b"%PDF-1.7\nfirst".as_slice(),
+            b"%PDF-1.7\nsecond".as_slice(),
+            b"%PDF-1.7\nthird".as_slice(),
+        ] {
+            let mut reader = Cursor::new(bytes);
+            let staged = backend
+                .stage_upload(42, &mut reader, 1024, &pdf_allowed())
+                .expect("stage tenant upload");
+            expected.push(staged.publish().expect("publish tenant upload"));
+        }
+        expected.sort_by(|left, right| left.file_ref.cmp(&right.file_ref));
+
+        let capabilities = FileStorageBackend::capabilities(&backend);
+        assert!(capabilities.metadata);
+        assert!(capabilities.listing);
+        let first = backend
+            .list_uploads(42, None, 2, 1024)
+            .expect("read first metadata page");
+        assert_eq!(first.files, expected[..2]);
+        assert_eq!(
+            first.next_cursor.as_deref(),
+            Some(expected[1].file_ref.as_str())
+        );
+
+        let second = backend
+            .list_uploads(42, first.next_cursor.as_deref(), 2, 1024)
+            .expect("read final metadata page");
+        assert_eq!(second.files, expected[2..]);
+        assert_eq!(second.next_cursor, None);
+        assert_eq!(
+            backend
+                .metadata_upload(42, &expected[0].file_ref, 1024)
+                .expect("read one tenant metadata record"),
+            expected[0]
+        );
+        let damaged_path = backend
+            .file_path(42, &expected[0].file_ref)
+            .expect("find tenant-owned test object");
+        let mut damaged_bytes = vec![b'x'; expected[0].size_bytes as usize];
+        damaged_bytes[..9].copy_from_slice(b"%PDF-1.7\n");
+        fs::write(&damaged_path, damaged_bytes).expect("damage same-size test bytes");
+        assert_eq!(
+            backend
+                .metadata_upload(42, &expected[0].file_ref, 1024)
+                .expect("metadata lookup does not read object bodies"),
+            expected[0]
+        );
+        assert!(backend
+            .open_verified_upload(42, &expected[0].file_ref, 1024)
+            .is_err());
+        assert!(backend
+            .metadata_upload(43, &expected[0].file_ref, 1024)
+            .is_err());
+        assert!(backend
+            .list_uploads(42, Some("../foreign"), 2, 1024)
+            .is_err());
+        assert!(backend.list_uploads(42, None, 0, 1024).is_err());
+
+        for file in expected {
+            backend
+                .remove_upload(42, &file.file_ref)
+                .expect("remove listed test upload");
+        }
         let _ = fs::remove_dir_all(root);
     }
 
