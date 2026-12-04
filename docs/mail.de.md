@@ -240,6 +240,17 @@ bestehenden Outbox führe `zelyra outbox setup main.zyl` erneut aus, damit die
 Tabelle angelegt wird. Mailjet-Callbacks werden nicht angenommen, weil Mailjet
 keine signierten Requests dafür bereitstellt.
 
+Provider-Callback-Metadaten lassen sich löschen, ohne die Outbox-Nachricht zu
+entfernen. `zelyra outbox prune-provider-events main.zyl --before
+<RFC3339-UTC-Zeit>` zeigt zuerst die Anzahl der Callback-Zeilen anhand ihrer
+serverseitigen `received_at`-Zeit. Füge `--confirm` erst nach Prüfung der
+Vorschau hinzu. Es gibt keine automatische Standardfrist; wähle den Stichtag
+gemäß der freigegebenen Aufbewahrungsregel der Installation. Zum Anwenden ist
+eine unverknüpfte Audit-Tabelle aus der ersten `auth`-Definition des Projekts
+erforderlich. Löschung und Audit-Eintrag laufen in derselben Datenbanktransaktion;
+`mail.delivery.provider_events.pruned` speichert Stichtag und Zeilenzahl ohne
+Benutzer-ID. Verkettete Audit-Tabellen werden nicht unterstützt.
+
 Eine tenant-autorisierte, payloadfreie Zustellübersicht ist unter
 `GET /__zelyra/mail/delivery` verfügbar, wenn das Projekt tenant-scoped Tabellen
 und eine `auth`-Route mit Audit-Tabelle definiert. Weise der Tenant-Rolle

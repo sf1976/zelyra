@@ -181,7 +181,12 @@ Tenant-/Konto-/Empfängerzuordnung, idempotenter Wiederholung und payloadfreiem
 Zustellstatus. Die datenbankgestützte HTTP-Abnahme besteht lokal auf MariaDB
 und PostgreSQL, einschließlich ungültiger Signaturen und Ablehnung
 tenantfremder Callbacks. Mailjet-Callbacks bleiben mangels dokumentierter
-Request-Signatur nicht unterstützt. Ein datenbankgestützter HTTP-Abnahmetest
+Request-Signatur nicht unterstützt. Für Callback-Metadaten gibt es nun einen
+Vorschau-/Bestätigungsbefehl, der nach serverseitiger Empfangszeit löscht; er
+entfernt keine eingereihten Outbox-Nachrichten und setzt keine Standardfrist.
+Zum Anwenden verlangt der Befehl eine unverknüpfte Audit-Tabelle und
+protokolliert Stichtag sowie gelöschte Zeilenzahl atomar. Umfassendere
+Aufbewahrungsregeln bleiben offen. Ein datenbankgestützter HTTP-Abnahmetest
 besteht lokal mit MariaDB 11.4.13 und PostgreSQL 16.15: Er prüft
 mandantenspezifische Rollen und sofortigen Widerruf, Ablehnung vor dem Einreihen,
 die Auswahl zwischen zwei Konten eines Mandanten, ein anderes Konto für einen

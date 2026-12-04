@@ -7,6 +7,7 @@ trait Executor: Send {
     }
     fn execute(&mut self, query: &Query) -> Result<QueryResult, DatabaseError>;
     fn execute_insert_affected_rows(&mut self, query: &Query) -> Result<u64, DatabaseError>;
+    fn execute_write_affected_rows(&mut self, query: &Query) -> Result<u64, DatabaseError>;
 }
 
 /// One borrowed connection. This handle cannot escape the transaction closure.
@@ -55,6 +56,29 @@ impl DecisionTransaction<'_> {
         }
         result
     }
+
+    /// Execute one validated INSERT, UPDATE, or DELETE and return its affected
+    /// row count inside the current transaction.
+    pub fn execute_write_affected_rows(&mut self, query: &Query) -> Result<u64, DatabaseError> {
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
+        }
+        let result = remaining_query_budget().and_then(|_| {
+            let command = sql::analyze_table_access(&query.sql, &[]).0;
+            if !matches!(command, Some("INSERT" | "UPDATE" | "DELETE")) {
+                return Err(DatabaseError {
+                    message:
+                        "write row counts require one validated INSERT, UPDATE, or DELETE statement"
+                            .into(),
+                });
+            }
+            self.executor.execute_write_affected_rows(query)
+        });
+        if let Err(error) = &result {
+            self.failed = Some(error.clone());
+        }
+        result
+    }
 }
 impl Executor for MariaDbTransaction<'_> {
     fn allows_generated_audit_init(&self) -> bool {
@@ -66,6 +90,10 @@ impl Executor for MariaDbTransaction<'_> {
 
     fn execute_insert_affected_rows(&mut self, query: &Query) -> Result<u64, DatabaseError> {
         self.execute_insert_affected_rows(query)
+    }
+
+    fn execute_write_affected_rows(&mut self, query: &Query) -> Result<u64, DatabaseError> {
+        self.execute_write_affected_rows(query)
     }
 }
 
@@ -231,6 +259,18 @@ impl Executor for PostgresDecision<'_> {
             .execute(&sql, &params)
             .map_err(postgres_driver_error)
     }
+
+    fn execute_write_affected_rows(&mut self, query: &Query) -> Result<u64, DatabaseError> {
+        self.set_timeout()?;
+        let (sql, params) = prepare_postgres_query(query)?;
+        let params = params
+            .iter()
+            .map(|parameter| parameter.as_ref() as &(dyn PostgresToSql + Sync))
+            .collect::<Vec<_>>();
+        self.transaction
+            .execute(&sql, &params)
+            .map_err(postgres_driver_error)
+    }
 }
 fn on_postgres_client<T>(
     client: &mut PostgresClient,
@@ -298,6 +338,11 @@ mod tests {
             self.calls += 1;
             Ok(self.affected_rows)
         }
+
+        fn execute_write_affected_rows(&mut self, _query: &Query) -> Result<u64, DatabaseError> {
+            self.calls += 1;
+            Ok(self.affected_rows)
+        }
     }
 
     #[test]
@@ -327,6 +372,45 @@ mod tests {
                 .unwrap_err();
             assert_eq!(insert, update);
         }
+        assert_eq!(executor.calls, 0);
+    }
+
+    #[test]
+    fn write_affected_row_api_accepts_delete_and_rejects_select() {
+        let mut executor = InsertCounter {
+            calls: 0,
+            affected_rows: 3,
+        };
+        let mut transaction = DecisionTransaction {
+            executor: &mut executor,
+            failed: None,
+        };
+        let deleted = transaction
+            .execute_write_affected_rows(&Query {
+                sql: "DELETE FROM delivery_events WHERE received_at < :before".into(),
+                params: vec![("before".into(), QueryValue::Timestamp(1_800_000_000_000))],
+            })
+            .unwrap();
+        assert_eq!(deleted, 3);
+        drop(transaction);
+        assert_eq!(executor.calls, 1);
+
+        let mut executor = InsertCounter {
+            calls: 0,
+            affected_rows: 0,
+        };
+        let mut transaction = DecisionTransaction {
+            executor: &mut executor,
+            failed: None,
+        };
+        let select = transaction
+            .execute_write_affected_rows(&Query {
+                sql: "SELECT fingerprint FROM delivery_events".into(),
+                params: Vec::new(),
+            })
+            .unwrap_err();
+        assert!(select.message.contains("INSERT, UPDATE, or DELETE"));
+        drop(transaction);
         assert_eq!(executor.calls, 0);
     }
 

@@ -498,6 +498,31 @@ PY
 status="$(overview_status "${tenant_b}")"
 [[ "${status}" == "200" ]]
 ! grep -q '"providerStatus":"delivered"' "${temp_dir}/overview.json"
+if [[ "${db_scheme}" == postgres* ]]; then
+    sql "CREATE FUNCTION reject_provider_prune_audit() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN IF NEW.event = 'mail.delivery.provider_events.pruned' THEN RAISE EXCEPTION 'forced audit failure'; END IF; RETURN NEW; END; \$\$; CREATE TRIGGER reject_provider_prune_audit BEFORE INSERT ON auth_audit_log FOR EACH ROW EXECUTE FUNCTION reject_provider_prune_audit()" >/dev/null
+else
+    sql "CREATE TRIGGER reject_provider_prune_audit BEFORE INSERT ON auth_audit_log FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'forced audit failure'" >/dev/null
+fi
+if "${zelyra_bin}" outbox prune-provider-events "${temp_dir}/project/main.zyl" --before 2099-01-01T00:00:00Z --confirm >"${temp_dir}/retention-failure.log" 2>&1; then
+    echo "error: provider retention succeeded despite a rejected audit insert" >&2
+    exit 1
+fi
+[[ "$(sql "SELECT COUNT(*) FROM _zelyra_mail_delivery_events WHERE outbox_event_id = '${mandrill_event}'" | tr -d '[:space:]')" == "1" ]]
+if [[ "${db_scheme}" == postgres* ]]; then
+    sql "DROP TRIGGER reject_provider_prune_audit ON auth_audit_log; DROP FUNCTION reject_provider_prune_audit()" >/dev/null
+else
+    sql "DROP TRIGGER reject_provider_prune_audit" >/dev/null
+fi
+retention_preview="$("${zelyra_bin}" outbox prune-provider-events "${temp_dir}/project/main.zyl" --before 2099-01-01T00:00:00Z)"
+[[ "${retention_preview}" == *"1 rows received before 2099-01-01T00:00:00Z would be deleted"* ]]
+[[ "$(sql "SELECT COUNT(*) FROM _zelyra_mail_delivery_events WHERE outbox_event_id = '${mandrill_event}'" | tr -d '[:space:]')" == "1" ]]
+retention_result="$("${zelyra_bin}" outbox prune-provider-events "${temp_dir}/project/main.zyl" --before 2099-01-01T00:00:00Z --confirm)"
+[[ "${retention_result}" == *"1 rows received before 2099-01-01T00:00:00Z deleted"* ]]
+[[ "$(sql "SELECT COUNT(*) FROM _zelyra_mail_delivery_events WHERE outbox_event_id = '${mandrill_event}'" | tr -d '[:space:]')" == "0" ]]
+[[ "$(sql "SELECT COUNT(*) FROM auth_audit_log WHERE event = 'mail.delivery.provider_events.pruned' AND details LIKE '%deleted_count=1%'" | tr -d '[:space:]')" == "1" ]]
+status="$(overview_status "${tenant_a}")"
+[[ "${status}" == "200" ]]
+grep -q '"providerStatus":null' "${temp_dir}/overview.json"
 
 echo "[8/9] requeue an exhausted mail event only for its verified tenant and audit the request"
 if [[ "${db_scheme}" == postgres* ]]; then

@@ -2413,6 +2413,24 @@ fn outbox_cli_rejects_invalid_inspection_options_before_loading_a_project() {
 }
 
 #[test]
+fn outbox_provider_event_retention_requires_an_rfc3339_cutoff() {
+    let arguments = ["prune-provider-events".to_owned()];
+    assert_eq!(
+        outbox_cli::outbox_command(arguments.into_iter()),
+        ExitCode::from(2)
+    );
+    let arguments = [
+        "prune-provider-events".to_owned(),
+        "--before".to_owned(),
+        "2099-01-01".to_owned(),
+    ];
+    assert_eq!(
+        outbox_cli::outbox_command(arguments.into_iter()),
+        ExitCode::from(2)
+    );
+}
+
+#[test]
 fn outbox_list_explains_how_to_create_a_missing_internal_table() {
     let missing = outbox_cli::describe_outbox_inspection_error(
         "MySqlError { ERROR 1146 (42S02): Table 'zelyra_app._zelyra_outbox' doesn't exist }",

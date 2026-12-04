@@ -35,6 +35,8 @@ pub(super) fn outbox_command(mut args: impl Iterator<Item = String>) -> ExitCode
     let mut handler_specs = Vec::new();
     let mut once = false;
     let mut lease_seconds = DEFAULT_OUTBOX_LEASE_SECONDS;
+    let mut retention_cutoff = None;
+    let mut confirm_retention = false;
     while let Some(argument) = args.next() {
         if argument == "--limit" && action == "list" {
             let Some(value) = args.next() else {
@@ -94,6 +96,20 @@ pub(super) fn outbox_command(mut args: impl Iterator<Item = String>) -> ExitCode
                     return ExitCode::from(2);
                 }
             };
+        } else if argument == "--before" && action == "prune-provider-events" {
+            let Some(value) = args.next() else {
+                outbox_usage();
+                return ExitCode::from(2);
+            };
+            retention_cutoff = match chrono::DateTime::parse_from_rfc3339(&value) {
+                Ok(value) if value.timestamp_millis() >= 0 => Some(value.timestamp_millis()),
+                _ => {
+                    eprintln!("error[E-OUTBOX-001]: --before must be an RFC 3339 UTC timestamp at or after 1970-01-01");
+                    return ExitCode::from(2);
+                }
+            };
+        } else if argument == "--confirm" && action == "prune-provider-events" {
+            confirm_retention = true;
         } else if !argument.starts_with('-') && !path_given {
             path = argument;
             path_given = true;
@@ -103,13 +119,25 @@ pub(super) fn outbox_command(mut args: impl Iterator<Item = String>) -> ExitCode
         }
     }
 
-    if !matches!(action.as_str(), "setup" | "list" | "requeue" | "run") {
+    if !matches!(
+        action.as_str(),
+        "setup" | "list" | "requeue" | "run" | "prune-provider-events"
+    ) {
         eprintln!("error[E-OUTBOX-001]: unknown outbox action `{action}`");
         outbox_usage();
         return ExitCode::from(2);
     }
     if action == "run" && handler_specs.is_empty() {
         eprintln!("error[E-OUTBOX-001]: outbox run requires at least one --handler mapping");
+        outbox_usage();
+        return ExitCode::from(2);
+    }
+    if action == "prune-provider-events" && retention_cutoff.is_none() {
+        eprintln!("error[E-OUTBOX-001]: outbox prune-provider-events requires --before <RFC3339 timestamp>");
+        outbox_usage();
+        return ExitCode::from(2);
+    }
+    if action != "prune-provider-events" && (retention_cutoff.is_some() || confirm_retention) {
         outbox_usage();
         return ExitCode::from(2);
     }
@@ -178,6 +206,62 @@ pub(super) fn outbox_command(mut args: impl Iterator<Item = String>) -> ExitCode
                 ExitCode::from(1)
             }
         },
+        "prune-provider-events" => {
+            let cutoff = retention_cutoff.expect("provider retention cutoff was validated");
+            let timestamp = chrono::DateTime::from_timestamp_millis(cutoff)
+                .expect("validated retention timestamp")
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            if confirm_retention {
+                let program = match validate(&path) {
+                    Ok(program) => program,
+                    Err(()) => return ExitCode::from(1),
+                };
+                let Some(auth) = program.auth.first() else {
+                    eprintln!("error[E-OUTBOX-010]: confirmed provider event retention requires an auth definition with an audit table");
+                    return ExitCode::from(1);
+                };
+                let Some(audit_table) = auth.audit_table.as_deref() else {
+                    eprintln!("error[E-OUTBOX-010]: confirmed provider event retention requires `audit: <table>` in the auth definition");
+                    return ExitCode::from(1);
+                };
+                if auth.audit_chain {
+                    eprintln!("error[E-OUTBOX-010]: provider event retention does not support chained audit tables");
+                    return ExitCode::from(1);
+                }
+                match zelyra_database::outbox::prune_mandrill_delivery_events_before(
+                    &database_url,
+                    cutoff,
+                    audit_table,
+                ) {
+                    Ok(deleted) => {
+                        println!("Provider delivery event retention applied: {deleted} rows received before {timestamp} deleted and audited.");
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "error[E-OUTBOX-007]: cannot apply provider event retention: {error}"
+                        );
+                        ExitCode::from(1)
+                    }
+                }
+            } else {
+                match zelyra_database::outbox::count_mandrill_delivery_events_before(
+                    &database_url,
+                    cutoff,
+                ) {
+                    Ok(count) => {
+                        println!("Provider delivery event retention preview: {count} rows received before {timestamp} would be deleted. No data changed. Re-run with --confirm to apply.");
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "error[E-OUTBOX-006]: cannot plan provider event retention: {error}"
+                        );
+                        ExitCode::from(1)
+                    }
+                }
+            }
+        }
         _ => unreachable!("action was validated above"),
     }
 }
@@ -398,7 +482,7 @@ fn print_events(events: &[zelyra_database::outbox::OutboxEventSummary], json_for
 
 fn outbox_usage() {
     eprintln!(
-        "Usage:\n  zelyra outbox setup [file.zyl]\n  zelyra outbox list [file.zyl] [--limit <1..200>] [--format text|json]\n  zelyra outbox requeue <event-id> [file.zyl]\n  zelyra outbox run [file.zyl] --handler <event.type=function_name> [--handler ...] [--once] [--lease-seconds <5..3600>]"
+        "Usage:\n  zelyra outbox setup [file.zyl]\n  zelyra outbox list [file.zyl] [--limit <1..200>] [--format text|json]\n  zelyra outbox requeue <event-id> [file.zyl]\n  zelyra outbox run [file.zyl] --handler <event.type=function_name> [--handler ...] [--once] [--lease-seconds <5..3600>]\n  zelyra outbox prune-provider-events [file.zyl] --before <RFC3339 timestamp> [--confirm]"
     );
 }
 

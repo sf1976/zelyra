@@ -229,6 +229,17 @@ table. Run `zelyra outbox setup main.zyl` after upgrading an existing outbox to
 create that table. Mailjet callbacks are not accepted because its callback
 authentication is not a signed request.
 
+Provider callback metadata can be pruned without removing its outbox message.
+`zelyra outbox prune-provider-events main.zyl --before <RFC3339-UTC-time>`
+previews the number of callback rows by their server-side `received_at` time;
+append `--confirm` only after reviewing the count. The operation retains no
+automatic default period: choose the cutoff to match the deployment's approved
+retention policy. Applying the prune requires an unchained audit table from the
+project's first `auth` definition. Deletion and audit insertion are one database
+transaction; the `mail.delivery.provider_events.pruned` record contains the
+cutoff and deleted row count, with no user actor ID. Chained audit tables are
+not supported for this operation.
+
 A tenant-authorized, payload-free delivery overview API is available at
 `GET /__zelyra/mail/delivery` when the project
 defines tenant-scoped tables and an `auth` route with an audit table. Grant

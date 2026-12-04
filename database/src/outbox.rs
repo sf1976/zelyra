@@ -339,6 +339,121 @@ pub fn record_mandrill_delivery_events(
     })
 }
 
+/// Count signature-verified provider event rows received before a UTC cutoff.
+pub fn count_mandrill_delivery_events_before(
+    database_url: &str,
+    before_unix_millis: i64,
+) -> Result<u64, DatabaseError> {
+    validate_delivery_event_cutoff(before_unix_millis)?;
+    let postgres = crate::is_postgres_url(database_url);
+    crate::with_decision_transaction(database_url, |transaction| {
+        let result = transaction.execute(&Query {
+            sql: if postgres {
+                "SELECT COUNT(*)::text FROM _zelyra_mail_delivery_events WHERE received_at < :before".into()
+            } else {
+                "SELECT COUNT(*) FROM `_zelyra_mail_delivery_events` WHERE `received_at` < :before".into()
+            },
+            params: vec![("before".into(), QueryValue::Timestamp(before_unix_millis))],
+        })?;
+        result
+            .rows
+            .first()
+            .and_then(|row| row.first())
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or_else(|| DatabaseError {
+                message: "database returned an invalid provider event count".into(),
+            })
+    })
+}
+
+/// Delete signature-verified provider event rows received before a UTC cutoff.
+/// The caller must obtain an explicit operator confirmation before invoking it.
+pub fn prune_mandrill_delivery_events_before(
+    database_url: &str,
+    before_unix_millis: i64,
+    audit_table: &str,
+) -> Result<u64, DatabaseError> {
+    validate_delivery_event_cutoff(before_unix_millis)?;
+    let postgres = crate::is_postgres_url(database_url);
+    let quoted_audit_table = quote_retention_audit_table(audit_table, postgres)?;
+    crate::with_decision_transaction(database_url, |transaction| {
+        let deleted = transaction.execute_write_affected_rows(&Query {
+            sql: if postgres {
+                "DELETE FROM _zelyra_mail_delivery_events WHERE received_at < :before".into()
+            } else {
+                "DELETE FROM `_zelyra_mail_delivery_events` WHERE `received_at` < :before".into()
+            },
+            params: vec![("before".into(), QueryValue::Timestamp(before_unix_millis))],
+        })?;
+        let details =
+            format!("source=cli;before_unix_ms={before_unix_millis};deleted_count={deleted}");
+        transaction.execute(&Query {
+            sql: format!(
+                "INSERT INTO {quoted_audit_table} \
+                 (actor_user_id, event, target_user_id, details) \
+                 VALUES (NULL, :event, NULL, :details)"
+            ),
+            params: vec![
+                (
+                    "event".into(),
+                    QueryValue::String("mail.delivery.provider_events.pruned".into()),
+                ),
+                ("details".into(), QueryValue::String(details)),
+            ],
+        })?;
+        Ok(deleted)
+    })
+}
+
+fn validate_delivery_event_cutoff(before_unix_millis: i64) -> Result<(), DatabaseError> {
+    if !(0..=253_402_300_799_000).contains(&before_unix_millis) {
+        return Err(DatabaseError {
+            message: "provider event retention cutoff is outside the supported UTC range".into(),
+        });
+    }
+    Ok(())
+}
+
+fn quote_retention_audit_table(table: &str, postgres: bool) -> Result<String, DatabaseError> {
+    if table.is_empty()
+        || table.len() > 64
+        || !table.as_bytes()[0].is_ascii_alphabetic() && table.as_bytes()[0] != b'_'
+        || !table
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return Err(DatabaseError {
+            message: "provider event retention requires a simple configured audit table name"
+                .into(),
+        });
+    }
+    Ok(if postgres {
+        format!("\"{table}\"")
+    } else {
+        format!("`{table}`")
+    })
+}
+
+#[cfg(test)]
+mod delivery_retention_tests {
+    use super::{count_mandrill_delivery_events_before, prune_mandrill_delivery_events_before};
+
+    #[test]
+    fn provider_event_retention_rejects_out_of_range_cutoffs_before_connecting() {
+        assert!(count_mandrill_delivery_events_before("", -1).is_err());
+        assert!(
+            prune_mandrill_delivery_events_before("", 253_402_300_800_000, "auth_audit_log")
+                .is_err()
+        );
+        assert!(prune_mandrill_delivery_events_before(
+            "",
+            1_800_000_000_000,
+            "auth_audit_log; DROP TABLE users"
+        )
+        .is_err());
+    }
+}
+
 fn mandrill_delivery_event_params(event: &MandrillDeliveryEvent) -> Vec<(String, QueryValue)> {
     vec![
         (
@@ -627,10 +742,31 @@ pub fn ensure_mariadb_outbox(database_url: &str) -> Result<(), DatabaseError> {
             `event_at` DATETIME(6) NOT NULL,\
             `received_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
             PRIMARY KEY (`fingerprint`),\
-            KEY `idx_zelyra_mail_delivery_event` (`outbox_event_id`, `event_at`)\
+            KEY `idx_zelyra_mail_delivery_event` (`outbox_event_id`, `event_at`),\
+            KEY `idx_zelyra_mail_delivery_received` (`received_at`)\
         ) ENGINE=InnoDB",
         Vec::new(),
     )?;
+    let received_index = execute_mariadb_query(
+        database_url,
+        "SELECT COUNT(*) AS `count` FROM information_schema.STATISTICS \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '_zelyra_mail_delivery_events' \
+           AND INDEX_NAME = 'idx_zelyra_mail_delivery_received'",
+        Vec::new(),
+    )?;
+    if received_index
+        .rows
+        .first()
+        .and_then(|row| row.first())
+        .map(String::as_str)
+        == Some("0")
+    {
+        execute_mariadb_query(
+            database_url,
+            "ALTER TABLE `_zelyra_mail_delivery_events` ADD KEY `idx_zelyra_mail_delivery_received` (`received_at`)",
+            Vec::new(),
+        )?;
+    }
     Ok(())
 }
 

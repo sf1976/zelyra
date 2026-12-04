@@ -56,6 +56,11 @@ pub(super) fn ensure(database_url: &str) -> Result<(), DatabaseError> {
         "CREATE INDEX IF NOT EXISTS idx_zelyra_mail_delivery_event ON _zelyra_mail_delivery_events (outbox_event_id, event_at)",
         Vec::new(),
     )?;
+    execute_query(
+        database_url,
+        "CREATE INDEX IF NOT EXISTS idx_zelyra_mail_delivery_received ON _zelyra_mail_delivery_events (received_at)",
+        Vec::new(),
+    )?;
     Ok(())
 }
 

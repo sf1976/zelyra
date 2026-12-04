@@ -166,7 +166,11 @@ recipient correlation, replay idempotency, and payload-free delivery status.
 Its database-backed HTTP acceptance passes locally on MariaDB and PostgreSQL,
 including invalid signatures and cross-tenant callback rejection. Mailjet
 callbacks remain unsupported because its documented callback authentication is
-not a signature. A database-backed HTTP acceptance test
+not a signature. Callback metadata now has an explicit preview/confirm prune
+command based on server-side receipt time; it does not prune queued outbox
+messages and has no default period. Applying the prune requires an unchained
+audit table and atomically records the cutoff and deleted count. Broader
+retention-policy acceptance remains open. A database-backed HTTP acceptance test
 now passes locally on MariaDB 11.4.13 and PostgreSQL 16.15: it checks
 tenant-specific role grants and immediate revocation, denial before enqueue,
 selection between two accounts for one tenant, a distinct account for a second
