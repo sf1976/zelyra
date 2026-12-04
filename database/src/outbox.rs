@@ -405,6 +405,224 @@ pub fn prune_mandrill_delivery_events_before(
     })
 }
 
+/// Selective retention cutoffs (Unix epoch milliseconds in UTC) for terminal
+/// mail outbox rows and verified provider delivery callback records.
+/// Pending, leased, or scheduled non-mail rows are never deleted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MailRetentionPolicy {
+    pub delivered_before_ms: Option<i64>,
+    pub failed_before_ms: Option<i64>,
+    pub provider_events_before_ms: Option<i64>,
+}
+
+/// Counts of terminal mail records eligible for or removed by retention pruning.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MailRetentionCounts {
+    pub delivered_mail: u64,
+    pub failed_mail: u64,
+    pub provider_events: u64,
+}
+
+fn validate_mail_retention_policy(policy: &MailRetentionPolicy) -> Result<(), DatabaseError> {
+    if policy.delivered_before_ms.is_none()
+        && policy.failed_before_ms.is_none()
+        && policy.provider_events_before_ms.is_none()
+    {
+        return Err(DatabaseError {
+            message: "mail retention requires at least one UTC cutoff".into(),
+        });
+    }
+    if let Some(cutoff) = policy.delivered_before_ms {
+        validate_delivery_event_cutoff(cutoff)?;
+    }
+    if let Some(cutoff) = policy.failed_before_ms {
+        validate_delivery_event_cutoff(cutoff)?;
+    }
+    if let Some(cutoff) = policy.provider_events_before_ms {
+        validate_delivery_event_cutoff(cutoff)?;
+    }
+    Ok(())
+}
+
+fn count_query_u64(
+    transaction: &mut crate::DecisionTransaction,
+    sql: String,
+    params: Vec<(String, QueryValue)>,
+) -> Result<u64, DatabaseError> {
+    let result = transaction.execute(&Query { sql, params })?;
+    result
+        .rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| DatabaseError {
+            message: "database returned an invalid mail retention count".into(),
+        })
+}
+
+/// Preview counts of terminal mail outbox rows and provider callback rows
+/// matching `policy` cutoffs without modifying any table.
+pub fn count_mail_retention(
+    database_url: &str,
+    policy: &MailRetentionPolicy,
+) -> Result<MailRetentionCounts, DatabaseError> {
+    validate_mail_retention_policy(policy)?;
+    let postgres = crate::is_postgres_url(database_url);
+    crate::with_decision_transaction(database_url, |transaction| {
+        let mut counts = MailRetentionCounts::default();
+        if let Some(cutoff) = policy.delivered_before_ms {
+            let sql = if postgres {
+                "SELECT COUNT(*)::text FROM _zelyra_outbox \
+                 WHERE event_type = 'zelyra.mail.send' \
+                   AND delivered_at IS NOT NULL AND delivered_at < :cutoff"
+                    .into()
+            } else {
+                "SELECT COUNT(*) FROM `_zelyra_outbox` \
+                 WHERE `event_type` = 'zelyra.mail.send' \
+                   AND `delivered_at` IS NOT NULL AND `delivered_at` < :cutoff"
+                    .into()
+            };
+            counts.delivered_mail = count_query_u64(
+                transaction,
+                sql,
+                vec![("cutoff".into(), QueryValue::Timestamp(cutoff))],
+            )?;
+        }
+        if let Some(cutoff) = policy.failed_before_ms {
+            let sql = if postgres {
+                "SELECT COUNT(*)::text FROM _zelyra_outbox \
+                 WHERE event_type = 'zelyra.mail.send' \
+                   AND delivered_at IS NULL AND lease_token IS NULL \
+                   AND ((exhausted_at IS NOT NULL AND exhausted_at < :cutoff_exh) \
+                        OR (cancelled_at IS NOT NULL AND cancelled_at < :cutoff_can))"
+                    .into()
+            } else {
+                "SELECT COUNT(*) FROM `_zelyra_outbox` \
+                 WHERE `event_type` = 'zelyra.mail.send' \
+                   AND `delivered_at` IS NULL AND `lease_token` IS NULL \
+                   AND ((`exhausted_at` IS NOT NULL AND `exhausted_at` < :cutoff_exh) \
+                        OR (`cancelled_at` IS NOT NULL AND `cancelled_at` < :cutoff_can))"
+                    .into()
+            };
+            counts.failed_mail = count_query_u64(
+                transaction,
+                sql,
+                vec![
+                    ("cutoff_exh".into(), QueryValue::Timestamp(cutoff)),
+                    ("cutoff_can".into(), QueryValue::Timestamp(cutoff)),
+                ],
+            )?;
+        }
+        if let Some(cutoff) = policy.provider_events_before_ms {
+            let sql = if postgres {
+                "SELECT COUNT(*)::text FROM _zelyra_mail_delivery_events WHERE received_at < :cutoff"
+                    .into()
+            } else {
+                "SELECT COUNT(*) FROM `_zelyra_mail_delivery_events` WHERE `received_at` < :cutoff"
+                    .into()
+            };
+            counts.provider_events = count_query_u64(
+                transaction,
+                sql,
+                vec![("cutoff".into(), QueryValue::Timestamp(cutoff))],
+            )?;
+        }
+        Ok(counts)
+    })
+}
+
+/// Atomically delete eligible terminal mail outbox rows (`delivered`, `exhausted`,
+/// or `cancelled`) and provider callback rows matching `policy` cutoffs, and record
+/// a single audit row in `audit_table`.
+pub fn prune_mail_retention(
+    database_url: &str,
+    policy: &MailRetentionPolicy,
+    audit_table: &str,
+) -> Result<MailRetentionCounts, DatabaseError> {
+    validate_mail_retention_policy(policy)?;
+    let postgres = crate::is_postgres_url(database_url);
+    let quoted_audit_table = quote_retention_audit_table(audit_table, postgres)?;
+    crate::with_decision_transaction(database_url, |transaction| {
+        let mut counts = MailRetentionCounts::default();
+        if let Some(cutoff) = policy.delivered_before_ms {
+            let sql = if postgres {
+                "DELETE FROM _zelyra_outbox \
+                 WHERE event_type = 'zelyra.mail.send' \
+                   AND delivered_at IS NOT NULL AND delivered_at < :cutoff"
+                    .into()
+            } else {
+                "DELETE FROM `_zelyra_outbox` \
+                 WHERE `event_type` = 'zelyra.mail.send' \
+                   AND `delivered_at` IS NOT NULL AND `delivered_at` < :cutoff"
+                    .into()
+            };
+            counts.delivered_mail = transaction.execute_write_affected_rows(&Query {
+                sql,
+                params: vec![("cutoff".into(), QueryValue::Timestamp(cutoff))],
+            })?;
+        }
+        if let Some(cutoff) = policy.failed_before_ms {
+            let sql = if postgres {
+                "DELETE FROM _zelyra_outbox \
+                 WHERE event_type = 'zelyra.mail.send' \
+                   AND delivered_at IS NULL AND lease_token IS NULL \
+                   AND ((exhausted_at IS NOT NULL AND exhausted_at < :cutoff_exh) \
+                        OR (cancelled_at IS NOT NULL AND cancelled_at < :cutoff_can))"
+                    .into()
+            } else {
+                "DELETE FROM `_zelyra_outbox` \
+                 WHERE `event_type` = 'zelyra.mail.send' \
+                   AND `delivered_at` IS NULL AND `lease_token` IS NULL \
+                   AND ((`exhausted_at` IS NOT NULL AND `exhausted_at` < :cutoff_exh) \
+                        OR (`cancelled_at` IS NOT NULL AND `cancelled_at` < :cutoff_can))"
+                    .into()
+            };
+            counts.failed_mail = transaction.execute_write_affected_rows(&Query {
+                sql,
+                params: vec![
+                    ("cutoff_exh".into(), QueryValue::Timestamp(cutoff)),
+                    ("cutoff_can".into(), QueryValue::Timestamp(cutoff)),
+                ],
+            })?;
+        }
+        if let Some(cutoff) = policy.provider_events_before_ms {
+            let sql = if postgres {
+                "DELETE FROM _zelyra_mail_delivery_events WHERE received_at < :cutoff".into()
+            } else {
+                "DELETE FROM `_zelyra_mail_delivery_events` WHERE `received_at` < :cutoff".into()
+            };
+            counts.provider_events = transaction.execute_write_affected_rows(&Query {
+                sql,
+                params: vec![("cutoff".into(), QueryValue::Timestamp(cutoff))],
+            })?;
+        }
+        let details = format!(
+            "source=cli;delivered_before_ms={};failed_before_ms={};provider_before_ms={};deleted_delivered={};deleted_failed={};deleted_provider_events={}",
+            policy.delivered_before_ms.map(|v| v.to_string()).unwrap_or_else(|| "none".into()),
+            policy.failed_before_ms.map(|v| v.to_string()).unwrap_or_else(|| "none".into()),
+            policy.provider_events_before_ms.map(|v| v.to_string()).unwrap_or_else(|| "none".into()),
+            counts.delivered_mail,
+            counts.failed_mail,
+            counts.provider_events,
+        );
+        transaction.execute(&Query {
+            sql: format!(
+                "INSERT INTO {quoted_audit_table} \
+                 (actor_user_id, event, target_user_id, details) \
+                 VALUES (NULL, :event, NULL, :details)"
+            ),
+            params: vec![
+                (
+                    "event".into(),
+                    QueryValue::String("mail.delivery.retention.pruned".into()),
+                ),
+                ("details".into(), QueryValue::String(details)),
+            ],
+        })?;
+        Ok(counts)
+    })
+}
+
 fn validate_delivery_event_cutoff(before_unix_millis: i64) -> Result<(), DatabaseError> {
     if !(0..=253_402_300_799_000).contains(&before_unix_millis) {
         return Err(DatabaseError {
@@ -436,7 +654,10 @@ fn quote_retention_audit_table(table: &str, postgres: bool) -> Result<String, Da
 
 #[cfg(test)]
 mod delivery_retention_tests {
-    use super::{count_mandrill_delivery_events_before, prune_mandrill_delivery_events_before};
+    use super::{
+        count_mail_retention, count_mandrill_delivery_events_before, ensure_outbox,
+        prune_mail_retention, prune_mandrill_delivery_events_before, MailRetentionPolicy,
+    };
 
     #[test]
     fn provider_event_retention_rejects_out_of_range_cutoffs_before_connecting() {
@@ -451,6 +672,147 @@ mod delivery_retention_tests {
             "auth_audit_log; DROP TABLE users"
         )
         .is_err());
+        assert!(count_mail_retention("", &MailRetentionPolicy::default()).is_err());
+        assert!(prune_mail_retention(
+            "",
+            &MailRetentionPolicy {
+                delivered_before_ms: Some(1_800_000_000_000),
+                ..Default::default()
+            },
+            "auth_audit_log; DROP TABLE users",
+        )
+        .is_err());
+    }
+
+    #[test]
+    #[ignore = "requires disposable MariaDB/PostgreSQL database zelyra_auth_cli197_test"]
+    fn live_mail_retention_prunes_only_terminal_rows_and_audits_atomically() {
+        let database_url = std::env::var("ZELYRA_TEST_DATABASE_URL")
+            .expect("set disposable MariaDB/PostgreSQL URL");
+        let parsed = url::Url::parse(&database_url).unwrap();
+        assert_eq!(parsed.path(), "/zelyra_auth_cli197_test");
+        let postgres = crate::is_postgres_url(&database_url);
+        for stmt in [
+            "DROP TABLE IF EXISTS mail_retention_audit",
+            "DROP TABLE IF EXISTS _zelyra_mail_delivery_events",
+            "DROP TABLE IF EXISTS _zelyra_outbox",
+        ] {
+            crate::execute_query(&database_url, stmt, Vec::new()).unwrap();
+        }
+        ensure_outbox(&database_url).unwrap();
+        let audit_ddl = if postgres {
+            "CREATE TABLE mail_retention_audit (id BIGSERIAL PRIMARY KEY, actor_user_id BIGINT, event VARCHAR(100) NOT NULL, target_user_id BIGINT, details VARCHAR(1000) NOT NULL)"
+        } else {
+            "CREATE TABLE mail_retention_audit (id BIGINT AUTO_INCREMENT PRIMARY KEY, actor_user_id BIGINT NULL, event VARCHAR(100) NOT NULL, target_user_id BIGINT NULL, details VARCHAR(1000) NOT NULL)"
+        };
+        crate::execute_query(&database_url, audit_ddl, Vec::new()).unwrap();
+
+        let seed = [
+            // 1. Expired delivered mail row -> should be pruned
+            (
+                "mail-delivered-old",
+                "zelyra.mail.send",
+                Some(1_700_000_000_000_i64),
+                None::<i64>,
+                None::<i64>,
+            ),
+            // 2. Fresh delivered mail row -> preserved
+            (
+                "mail-delivered-new",
+                "zelyra.mail.send",
+                Some(1_800_000_000_000_i64),
+                None,
+                None,
+            ),
+            // 3. Expired exhausted mail row -> pruned
+            (
+                "mail-failed-old",
+                "zelyra.mail.send",
+                None,
+                Some(1_700_000_000_000_i64),
+                None,
+            ),
+            // 4. Pending mail row -> NEVER pruned
+            ("mail-pending", "zelyra.mail.send", None, None, None),
+            // 5. Non-mail delivered schedule event -> NEVER pruned
+            (
+                "sched-delivered-old",
+                super::SCHEDULE_JOB_EVENT_TYPE,
+                Some(1_700_000_000_000_i64),
+                None,
+                None,
+            ),
+        ];
+        for (id, etype, delivered_ms, exhausted_ms, cancelled_ms) in seed {
+            crate::execute_query(
+                &database_url,
+                "INSERT INTO _zelyra_outbox (event_id, event_type, payload, delivered_at, exhausted_at, cancelled_at) \
+                 VALUES (:id, :etype, '{\"tenant_id\":11}', :del, :exh, :can)",
+                vec![
+                    ("id".into(), crate::QueryValue::String(id.into())),
+                    ("etype".into(), crate::QueryValue::String(etype.into())),
+                    ("del".into(), delivered_ms.map(crate::QueryValue::Timestamp).unwrap_or(crate::QueryValue::Null)),
+                    ("exh".into(), exhausted_ms.map(crate::QueryValue::Timestamp).unwrap_or(crate::QueryValue::Null)),
+                    ("can".into(), cancelled_ms.map(crate::QueryValue::Timestamp).unwrap_or(crate::QueryValue::Null)),
+                ],
+            )
+            .unwrap();
+        }
+        crate::execute_query(
+            &database_url,
+            "INSERT INTO _zelyra_mail_delivery_events (fingerprint, outbox_event_id, event_status, event_at, received_at) \
+             VALUES (:fp, 'mail-delivered-old', 'delivered', :ev, :rc)",
+            vec![
+                ("fp".into(), crate::QueryValue::String("a".repeat(64))),
+                ("ev".into(), crate::QueryValue::Timestamp(1_700_000_000_000)),
+                ("rc".into(), crate::QueryValue::Timestamp(1_700_000_000_000)),
+            ],
+        )
+        .unwrap();
+
+        let policy = MailRetentionPolicy {
+            delivered_before_ms: Some(1_750_000_000_000),
+            failed_before_ms: Some(1_750_000_000_000),
+            provider_events_before_ms: Some(1_750_000_000_000),
+        };
+        let preview = count_mail_retention(&database_url, &policy).unwrap();
+        assert_eq!(preview.delivered_mail, 1);
+        assert_eq!(preview.failed_mail, 1);
+        assert_eq!(preview.provider_events, 1);
+
+        let pruned = prune_mail_retention(&database_url, &policy, "mail_retention_audit").unwrap();
+        assert_eq!(pruned, preview);
+
+        let remaining = crate::execute_query(
+            &database_url,
+            "SELECT event_id FROM _zelyra_outbox ORDER BY event_id ASC",
+            Vec::new(),
+        )
+        .unwrap();
+        let remaining_ids: Vec<&str> = remaining.rows.iter().map(|r| r[0].as_str()).collect();
+        assert_eq!(
+            remaining_ids,
+            vec!["mail-delivered-new", "mail-pending", "sched-delivered-old"]
+        );
+
+        let audit_res = crate::execute_query(
+            &database_url,
+            "SELECT event, details FROM mail_retention_audit",
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(audit_res.rows.len(), 1);
+        assert_eq!(audit_res.rows[0][0], "mail.delivery.retention.pruned");
+        assert!(audit_res.rows[0][1]
+            .contains("deleted_delivered=1;deleted_failed=1;deleted_provider_events=1"));
+
+        for stmt in [
+            "DROP TABLE IF EXISTS mail_retention_audit",
+            "DROP TABLE IF EXISTS _zelyra_mail_delivery_events",
+            "DROP TABLE IF EXISTS _zelyra_outbox",
+        ] {
+            crate::execute_query(&database_url, stmt, Vec::new()).unwrap();
+        }
     }
 }
 

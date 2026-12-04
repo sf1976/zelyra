@@ -1770,6 +1770,32 @@ fn mail_delivery_overview_route_requires_tenant_scope_and_audit_and_is_permissio
         Some(&HashSet::from(["Database(read)".into()])),
     )
     .is_none());
+    let ui_route = mail_overview::ui_route(
+        &program,
+        Some(&auth),
+        Some("mariadb://localhost/db".into()),
+        None,
+    )
+    .expect("mail UI route requires auth, audit, and tenant scope");
+    assert_eq!(ui_route.method, "GET");
+    assert_eq!(ui_route.path, mail_overview::MAIL_DELIVERY_UI_PATH);
+    assert_eq!(ui_route.permissions, vec!["mail.delivery.view"]);
+    let shadow_ui = parse(
+        &lex(r#"
+                page "/__zelyra/mail/delivery/ui" { html { "<p>shadow</p>" } }
+                fn main() {}
+            "#)
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(project_uses_reserved_route(
+        &shadow_ui,
+        mail_overview::MAIL_DELIVERY_UI_PATH
+    ));
+    assert_eq!(
+        mail_overview::escape_html(r#"<script>alert("x&'y")</script>"#),
+        "&lt;script&gt;alert(&quot;x&amp;&#39;y&quot;)&lt;/script&gt;"
+    );
 }
 
 #[test]
@@ -1784,6 +1810,203 @@ fn mail_delivery_page_parameters_are_bounded_and_reject_duplicates() {
     assert!(mail_overview::page_parameters("/overview?offset=1000001").is_err());
     assert!(mail_overview::page_parameters("/overview?limit=25&limit=20").is_err());
     assert!(mail_overview::page_parameters("/overview?tenant_id=0").is_err());
+}
+
+#[test]
+#[ignore = "requires disposable MariaDB/PostgreSQL database zelyra_auth_cli197_test"]
+fn mail_delivery_ui_http_dispatch_checks_permissions_escaping_tenant_isolation_and_audit() {
+    let database_url = std::env::var("ZELYRA_TEST_DATABASE_URL")
+        .expect("set disposable MariaDB/PostgreSQL URL for mail delivery UI test");
+    let parsed_url = url::Url::parse(&database_url).unwrap();
+    assert_eq!(parsed_url.path(), "/zelyra_auth_cli197_test");
+    assert!(matches!(
+        parsed_url.scheme(),
+        "mariadb" | "mysql" | "postgres" | "postgresql"
+    ));
+    let postgres = zelyra_database::is_postgres_url(&database_url);
+    let engine = if postgres { "postgres" } else { "mariadb" };
+    let source = format!(
+        r#"
+        database Main {{ engine: {engine} }}
+        auth mail_ui_users {{
+            table: mail_ui_users
+            sessions: mail_ui_sessions
+            memberships: mail_ui_memberships
+            permissions: mail_ui_permissions
+            audit: mail_ui_audit
+        }}
+        table mail_ui_users {{
+            id: Id primary auto
+            active: Bool required
+        }}
+        table mail_ui_memberships {{
+            id: Id primary auto
+            user_id: Id required
+            tenant_id: Id required
+            active: Bool required
+        }}
+        table mail_ui_permissions {{
+            id: Id primary auto
+            user_id: Id required
+            tenant_id: Id?
+            permission: String(100) required
+        }}
+        table mail_ui_sessions {{
+            id: Id primary auto
+            user_id: Id required
+            token_hash: String(64) required
+            expires_at: Timestamp required
+        }}
+        table mail_ui_audit {{
+            id: Id primary auto
+            actor_user_id: Int?
+            event: String(100) required
+            target_user_id: Int?
+            details: String(1000) required
+            created_at: Timestamp default now
+        }}
+        table mail_requests scoped by tenant_id: Id {{
+            id: Id primary auto
+            tenant_id: Id required
+        }}
+        fn main() {{}}
+    "#
+    );
+    let program = parse(&lex(&source).unwrap()).unwrap();
+    let schema = zelyra_database::build_schema(&program).unwrap();
+    let auth_def = program.auth.first().unwrap();
+    let auth = AuthRoute {
+        table: auth_def.table.clone(),
+        login_enabled_column: auth_def.login_enabled_column.clone(),
+        membership_table: auth_def.membership_table.clone(),
+        delegated_access_table: auth_def.delegated_access_table.clone(),
+        tenant_owner_table: auth_def.tenant_owner_table.clone(),
+        tenant_owner_column: auth_def.tenant_owner_column.clone(),
+        session_table: auth_def.session_table.clone(),
+        permissions_table: auth_def.permissions_table.clone(),
+        roles_table: auth_def.roles_table.clone(),
+        role_permissions_table: auth_def.role_permissions_table.clone(),
+        audit_table: auth_def.audit_table.clone(),
+        audit_chain: auth_def.audit_chain,
+        admin_path: auth_def.admin_path.clone(),
+        admin_permission: auth_def.admin_permission.clone(),
+        admin_role: auth_def.admin_role.clone(),
+        login_rate_limit: zelyra_ast::ApiRateLimit {
+            requests: 5,
+            window_seconds: 900,
+        },
+        login_block_seconds: 60,
+        reset_tokens_table: None,
+        reset_rate_limits_table: None,
+        reset_rate_limit: zelyra_web::DEFAULT_RESET_RATE_LIMIT,
+        reset_block_seconds: 60,
+        mfa_table: None,
+        mfa_recovery_table: None,
+        schema: schema.clone(),
+        csrf: CsrfProtection::new("mail-ui-test-csrf"),
+    };
+
+    let cleanup = "DROP TABLE IF EXISTS _zelyra_mail_delivery_events; DROP TABLE IF EXISTS _zelyra_outbox; DROP TABLE IF EXISTS mail_ui_audit; DROP TABLE IF EXISTS mail_ui_sessions; DROP TABLE IF EXISTS mail_ui_permissions; DROP TABLE IF EXISTS mail_ui_memberships; DROP TABLE IF EXISTS mail_ui_users; DROP TABLE IF EXISTS mail_requests;";
+    let apply = |sql: &str| {
+        if postgres {
+            apply_postgres(&database_url, sql).unwrap();
+        } else {
+            apply_mariadb(&database_url, sql).unwrap();
+        }
+    };
+    apply(cleanup);
+    apply(&schema.create_sql());
+    zelyra_database::outbox::ensure_outbox(&database_url).unwrap();
+
+    apply(
+        "INSERT INTO mail_ui_users (id, active) VALUES (101, TRUE), (102, TRUE);
+         INSERT INTO mail_ui_memberships (user_id, tenant_id, active) VALUES (101, 11, TRUE), (102, 11, TRUE), (101, 12, TRUE);
+         INSERT INTO mail_ui_permissions (user_id, tenant_id, permission) VALUES (101, 11, 'mail.delivery.view');",
+    );
+    for (user_id, token) in [(101_i64, "mail-ui-one"), (102_i64, "mail-ui-two")] {
+        let token_hash = format!("{:x}", blake2::Blake2s256::digest(token.as_bytes()));
+        apply(&format!(
+            "INSERT INTO mail_ui_sessions (user_id, token_hash, expires_at) VALUES ({user_id}, '{token_hash}', '2099-01-01 00:00:00');"
+        ));
+    }
+
+    zelyra_database::execute_query(
+        &database_url,
+        "INSERT INTO _zelyra_outbox (event_id, event_type, payload, attempts, exhausted_at, last_error) VALUES \
+         ('mail-evt-11', 'zelyra.mail.send', '{\"tenant_id\":11,\"secret\":\"TOP_SECRET_VALUE\"}', 8, :ts, :err), \
+         ('mail-evt-12', 'zelyra.mail.send', '{\"tenant_id\":12,\"secret\":\"OTHER_SECRET\"}', 1, NULL, NULL)",
+        vec![
+            ("ts".into(), zelyra_database::QueryValue::Timestamp(1_700_000_000_000)),
+            ("err".into(), zelyra_database::QueryValue::String("<script>alert(\"xss\")</script>".into())),
+        ],
+    )
+    .unwrap();
+
+    let routes = vec![
+        mail_overview::api_route(&program, Some(&auth), Some(database_url.clone()), None).unwrap(),
+        mail_overview::ui_route(&program, Some(&auth), Some(database_url.clone()), None).unwrap(),
+        mail_overview::retry_api_route(&program, Some(&auth), Some(database_url.clone()), None)
+            .unwrap(),
+    ];
+    let app =
+        zelyra_web::WebApp::with_database_url(Vec::new(), Vec::new(), Some(database_url.clone()))
+            .with_auth_route(auth.clone())
+            .with_apis(routes)
+            .with_database_capability(true);
+
+    let req = |user_token: &str, tenant_id: i64| zelyra_web::Request {
+        method: "GET".into(),
+        target: format!(
+            "{}?tenant_id={tenant_id}",
+            mail_overview::MAIL_DELIVERY_UI_PATH
+        ),
+        path: mail_overview::MAIL_DELIVERY_UI_PATH.into(),
+        headers: HashMap::from([
+            ("host".into(), "localhost".into()),
+            ("cookie".into(), format!("zelyra_session={user_token}")),
+            ("origin".into(), "http://localhost".into()),
+        ]),
+        body: String::new(),
+        remote_addr: None,
+    };
+
+    assert_eq!(app.dispatch(&req("mail-ui-two", 11)).status, 403);
+    assert_eq!(app.dispatch(&req("mail-ui-one", 12)).status, 403);
+
+    let ui_resp = app.dispatch(&req("mail-ui-one", 11));
+    assert_eq!(ui_resp.status, 200, "{}", ui_resp.body);
+    assert_eq!(ui_resp.content_type, "text/html; charset=utf-8");
+    assert!(ui_resp
+        .headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-store"));
+    assert!(ui_resp
+        .headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("content-security-policy")
+            && v.contains("default-src 'none'")));
+    assert!(ui_resp.body.contains("mail-evt-11"));
+    assert!(ui_resp
+        .body
+        .contains("/__zelyra/mail/delivery/mail-evt-11/retry?tenant_id=11"));
+    assert!(ui_resp.body.contains("unknown"));
+    assert!(!ui_resp.body.contains("<script>"));
+    assert!(!ui_resp.body.contains("alert(\"xss\")"));
+    assert!(!ui_resp.body.contains("TOP_SECRET_VALUE"));
+    assert!(!ui_resp.body.contains("mail-evt-12"));
+
+    let audit_rows = zelyra_database::execute_query(
+        &database_url,
+        "SELECT event FROM mail_ui_audit WHERE event = 'mail.delivery.ui.viewed'",
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(audit_rows.rows.len(), 1);
+
+    apply("DROP TABLE mail_ui_audit;");
+    assert_eq!(app.dispatch(&req("mail-ui-one", 11)).status, 503);
+
+    apply(cleanup);
 }
 
 #[test]

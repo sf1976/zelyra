@@ -2822,3 +2822,9 @@ audit-gated endpoints (`/__zelyra/privacy/subjects/{subject_id}/export|erase`,
 `/__zelyra/privacy/keys/rotate|revoke`), explicit `502` partial-failure
 reporting on Object Lock writes, and tombstone-enforcing backup restores
 (`zelyra files restore`) are verified on MariaDB and PostgreSQL.
+
+**1.9.7 shared email (`email`):** Selectable tenant accounts, permission/role
+enforcement, Mailjet/Mandrill adapter mocks, signed Mandrill callbacks, local
+TLS SMTP sink with `.ics` attachments, graphical delivery admin UI
+(`GET /__zelyra/mail/delivery/ui`), and selective terminal retention pruning
+(`zelyra outbox prune-retention`) are verified on MariaDB and PostgreSQL.

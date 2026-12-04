@@ -2941,3 +2941,9 @@ Ledger-Tabellen (`_zelyra_privacy_file_subjects`,
 bei Object-Lock-Schreibfehlern sowie Tombstone-durchsetzende
 Backup-Wiederherstellung (`zelyra files restore`) sind auf MariaDB und
 PostgreSQL abgenommen.
+
+**1.9.7 Gemeinsames E-Mail-Modul (`email`):** Auswählbare Mandantenkonten,
+Rollenprüfung, Mailjet-/Mandrill-Adapter-Mocks, signierte Mandrill-Callbacks,
+lokaler TLS-SMTP-Sink mit `.ics`-Anhang, grafische Verwaltungsansicht
+(`GET /__zelyra/mail/delivery/ui`) sowie selektive Outbox-/Callback-Bereinigung
+(`zelyra outbox prune-retention`) sind auf MariaDB und PostgreSQL abgenommen.

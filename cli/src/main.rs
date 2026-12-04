@@ -12903,6 +12903,8 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
         || project_uses_reserved_route(&program, privacy_admin::RESERVED_SUBJECT_ERASE_PATH)
         || project_uses_reserved_route(&program, privacy_admin::KEYS_ROTATE_PATH)
         || project_uses_reserved_route(&program, privacy_admin::KEYS_REVOKE_PATH)
+        || project_uses_reserved_route(&program, mail_overview::MAIL_DELIVERY_PATH)
+        || project_uses_reserved_route(&program, mail_overview::MAIL_DELIVERY_UI_PATH)
     {
         diagnostic(
             &path,
@@ -14239,6 +14241,11 @@ fn generated_api_routes(
         .collect::<Vec<_>>();
     if let Some(route) =
         mail_overview::api_route(program, auth_route, database_url.clone(), capability_grants)
+    {
+        routes.push(route);
+    }
+    if let Some(route) =
+        mail_overview::ui_route(program, auth_route, database_url.clone(), capability_grants)
     {
         routes.push(route);
     }
