@@ -2010,6 +2010,183 @@ fn mail_delivery_ui_http_dispatch_checks_permissions_escaping_tenant_isolation_a
 }
 
 #[test]
+#[ignore = "requires disposable MariaDB/PostgreSQL database zelyra_auth_cli197_test"]
+fn calendar_views_http_dispatch_renders_tenant_scoped_views_and_audits() {
+    let database_url = std::env::var("ZELYRA_TEST_DATABASE_URL")
+        .expect("set disposable MariaDB/PostgreSQL URL for calendar view test");
+    let parsed_url = url::Url::parse(&database_url).unwrap();
+    assert_eq!(parsed_url.path(), "/zelyra_auth_cli197_test");
+    let postgres = zelyra_database::is_postgres_url(&database_url);
+    let engine = if postgres { "postgres" } else { "mariadb" };
+    let source = format!(
+        r#"
+        database Main {{ engine: {engine} }}
+        auth cal_users {{
+            table: cal_users
+            sessions: cal_sessions
+            memberships: cal_memberships
+            permissions: cal_permissions
+            audit: cal_audit
+        }}
+        table cal_users {{ id: Id primary auto active: Bool required }}
+        table cal_memberships {{ id: Id primary auto user_id: Id required tenant_id: Id required active: Bool required }}
+        table cal_permissions {{ id: Id primary auto user_id: Id required tenant_id: Id? permission: String(100) required }}
+        table cal_sessions {{ id: Id primary auto user_id: Id required token_hash: String(64) required expires_at: Timestamp required }}
+        table cal_audit {{ id: Id primary auto actor_user_id: Int? event: String(100) required target_user_id: Int? details: String(1000) required created_at: Timestamp default now }}
+        table cal_rooms scoped by tenant_id: Id {{ id: Id primary auto tenant_id: Id required }}
+        table cal_events scoped by tenant_id: Id {{
+            id: Id primary auto
+            tenant_id: Id required
+            room: cal_rooms required
+            starts_at: Timestamp required
+            ends_at: Timestamp required
+            customer_email: String(320) required
+            status: String(24) required default "Confirmed"
+            states status {{ Confirmed -> Cancelled Cancelled -> final }}
+            calendar RoomCalendar {{
+                resource: room
+                starts_at: starts_at
+                ends_at: ends_at
+                state: status
+                occupying_states: [Confirmed]
+            }}
+        }}
+        fn main() {{}}
+    "#
+    );
+    let program = parse(&lex(&source).unwrap()).unwrap();
+    let schema = zelyra_database::build_schema(&program).unwrap();
+    let auth_def = program.auth.first().unwrap();
+    let auth = AuthRoute {
+        table: auth_def.table.clone(),
+        login_enabled_column: auth_def.login_enabled_column.clone(),
+        membership_table: auth_def.membership_table.clone(),
+        delegated_access_table: auth_def.delegated_access_table.clone(),
+        tenant_owner_table: auth_def.tenant_owner_table.clone(),
+        tenant_owner_column: auth_def.tenant_owner_column.clone(),
+        session_table: auth_def.session_table.clone(),
+        permissions_table: auth_def.permissions_table.clone(),
+        roles_table: auth_def.roles_table.clone(),
+        role_permissions_table: auth_def.role_permissions_table.clone(),
+        audit_table: auth_def.audit_table.clone(),
+        audit_chain: auth_def.audit_chain,
+        admin_path: auth_def.admin_path.clone(),
+        admin_permission: auth_def.admin_permission.clone(),
+        admin_role: auth_def.admin_role.clone(),
+        login_rate_limit: zelyra_ast::ApiRateLimit {
+            requests: 5,
+            window_seconds: 900,
+        },
+        login_block_seconds: 60,
+        reset_tokens_table: None,
+        reset_rate_limits_table: None,
+        reset_rate_limit: zelyra_web::DEFAULT_RESET_RATE_LIMIT,
+        reset_block_seconds: 60,
+        mfa_table: None,
+        mfa_recovery_table: None,
+        schema: schema.clone(),
+        csrf: CsrfProtection::new("calendar-view-test-csrf"),
+    };
+    let cleanup = "DROP TABLE IF EXISTS cal_events; DROP TABLE IF EXISTS cal_rooms; DROP TABLE IF EXISTS cal_audit; DROP TABLE IF EXISTS cal_sessions; DROP TABLE IF EXISTS cal_permissions; DROP TABLE IF EXISTS cal_memberships; DROP TABLE IF EXISTS cal_users;";
+    let apply = |sql: &str| {
+        if postgres {
+            apply_postgres(&database_url, sql).unwrap();
+        } else {
+            apply_mariadb(&database_url, sql).unwrap();
+        }
+    };
+    apply(cleanup);
+    apply(&schema.create_sql());
+    apply(
+        "INSERT INTO cal_users (id, active) VALUES (101, TRUE), (102, TRUE);
+         INSERT INTO cal_memberships (user_id, tenant_id, active) VALUES (101, 11, TRUE), (102, 11, TRUE);
+         INSERT INTO cal_permissions (user_id, tenant_id, permission) VALUES (101, 11, 'calendar.view');
+         INSERT INTO cal_rooms (id, tenant_id) VALUES (7, 11), (8, 12);
+         INSERT INTO cal_events (tenant_id, room_id, starts_at, ends_at, customer_email, status) VALUES
+           (11, 7, '2026-12-04 09:00:00', '2026-12-04 10:00:00', 'secret-customer@example.test', 'Confirmed'),
+           (12, 8, '2026-12-04 09:00:00', '2026-12-04 10:00:00', 'other-tenant@example.test', 'Confirmed');",
+    );
+    for (user_id, token) in [(101_i64, "cal-one"), (102_i64, "cal-two")] {
+        let token_hash = format!("{:x}", blake2::Blake2s256::digest(token.as_bytes()));
+        apply(&format!(
+            "INSERT INTO cal_sessions (user_id, token_hash, expires_at) VALUES ({user_id}, '{token_hash}', '2099-01-01 00:00:00');"
+        ));
+    }
+    let route = calendar_views::api_route(&program, Some(&auth), Some(database_url.clone()), None)
+        .expect("calendar view route requires auth, audit and a calendar binding");
+    let app =
+        zelyra_web::WebApp::with_database_url(Vec::new(), Vec::new(), Some(database_url.clone()))
+            .with_auth_route(auth.clone())
+            .with_apis(vec![route])
+            .with_database_capability(true);
+    let req = |token: &str, tenant: i64, query: &str| zelyra_web::Request {
+        method: "GET".into(),
+        target: format!(
+            "{}?tenant_id={tenant}&{query}",
+            calendar_views::CALENDAR_VIEW_PATH
+        ),
+        path: calendar_views::CALENDAR_VIEW_PATH.into(),
+        headers: HashMap::from([
+            ("host".into(), "localhost".into()),
+            ("cookie".into(), format!("zelyra_session={token}")),
+            ("origin".into(), "http://localhost".into()),
+        ]),
+        body: String::new(),
+        remote_addr: None,
+    };
+    assert_eq!(
+        app.dispatch(&req("cal-two", 11, "view=day&date=2026-12-04"))
+            .status,
+        403
+    );
+    assert_eq!(
+        app.dispatch(&req("cal-one", 12, "view=day&date=2026-12-04"))
+            .status,
+        403
+    );
+    assert_eq!(app.dispatch(&req("cal-one", 11, "view=year")).status, 400);
+    for view in ["month", "week", "day", "list"] {
+        let response = app.dispatch(&req("cal-one", 11, &format!("view={view}&date=2026-12-04")));
+        assert_eq!(response.status, 200, "{view}: {}", response.body);
+        assert!(response.content_type.starts_with("text/html"));
+        assert!(
+            response.body.contains("booking #") || response.body.contains("1 booking(s)"),
+            "{view}"
+        );
+        assert!(!response.body.contains("secret-customer"), "{view}");
+        assert!(!response.body.contains("other-tenant"), "{view}");
+        assert!(response
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("content-security-policy")
+                && v.contains("default-src 'none'")));
+    }
+    let other_resource = app.dispatch(&req(
+        "cal-one",
+        11,
+        "view=day&date=2026-12-04&resource_id=99",
+    ));
+    assert_eq!(other_resource.status, 200);
+    assert!(other_resource.body.contains("No bookings."));
+    let printed = app.dispatch(&req("cal-one", 11, "view=week&date=2026-12-04&print=1"));
+    assert!(!printed.body.contains("aria-label=\"Calendar views\""));
+    let audit = zelyra_database::execute_query(
+        &database_url,
+        "SELECT COUNT(*) FROM cal_audit WHERE event = 'calendar.view.viewed'",
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(audit.rows[0][0], "6");
+    apply("DROP TABLE cal_audit;");
+    assert_eq!(
+        app.dispatch(&req("cal-one", 11, "view=day&date=2026-12-04"))
+            .status,
+        503
+    );
+    apply(cleanup);
+}
+
+#[test]
 fn generated_crud_maps_file_ref_attachment_metadata_to_upload_fields() {
     let program = parse(
         &lex(r#"

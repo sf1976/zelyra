@@ -58,6 +58,7 @@ mod account_cli;
 mod architecture;
 mod auth_permission_schema;
 mod auth_reset_limits;
+mod calendar_views;
 mod canonical_templates;
 mod command_dispatch;
 mod console;
@@ -12905,6 +12906,7 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
         || project_uses_reserved_route(&program, privacy_admin::KEYS_REVOKE_PATH)
         || project_uses_reserved_route(&program, mail_overview::MAIL_DELIVERY_PATH)
         || project_uses_reserved_route(&program, mail_overview::MAIL_DELIVERY_UI_PATH)
+        || project_uses_reserved_route(&program, calendar_views::CALENDAR_VIEW_PATH)
     {
         diagnostic(
             &path,
@@ -14246,6 +14248,11 @@ fn generated_api_routes(
     }
     if let Some(route) =
         mail_overview::ui_route(program, auth_route, database_url.clone(), capability_grants)
+    {
+        routes.push(route);
+    }
+    if let Some(route) =
+        calendar_views::api_route(program, auth_route, database_url.clone(), capability_grants)
     {
         routes.push(route);
     }
