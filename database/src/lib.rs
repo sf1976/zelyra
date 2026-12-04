@@ -2753,7 +2753,10 @@ fn change_order(description: &str) -> u8 {
     } else if description.starts_with("drop foreign key ") {
         1
     } else if description.starts_with("drop ") && description.contains("index ") {
-        2
+        // Keep old indexes until replacement indexes and foreign keys have
+        // been installed. MariaDB may still need an old index to support an
+        // existing FK even when the desired index has the same leading key.
+        7
     } else if description.starts_with("add column ")
         || description.starts_with("add required column ")
     {
@@ -2764,8 +2767,6 @@ fn change_order(description: &str) -> u8 {
         5
     } else if description.starts_with("add foreign key ") {
         6
-    } else if description.starts_with("drop column ") {
-        7
     } else {
         8
     }
@@ -9176,6 +9177,34 @@ mod tests {
         assert_eq!(removal.changes.len(), 1);
         assert_eq!(removal.changes[0].risk, Risk::RequiresApproval);
         assert!(removal.changes[0].sql.contains("DROP INDEX"));
+    }
+
+    #[test]
+    fn replacement_index_is_installed_before_old_fk_supporting_index_is_dropped() {
+        let current = schema(
+            "database main { engine: mariadb }\ntable users { id: Id primary auto }\ntable tenants { id: Id primary auto }\ntable user_permissions {\n id: Id primary auto\n user: User required\n permission: String(100) required\n unique { user permission }\n}",
+        );
+        let desired = schema(
+            "database main { engine: mariadb }\ntable users { id: Id primary auto }\ntable tenants { id: Id primary auto }\ntable user_permissions {\n id: Id primary auto\n user: User required\n tenant: Tenant?\n permission: String(100) required\n unique { user tenant permission }\n}",
+        );
+        let plan = diff(&desired, &current);
+        let add_index = plan
+            .changes
+            .iter()
+            .position(|change| change.description.starts_with("add unique index"))
+            .expect("replacement unique index is planned");
+        let add_foreign_key = plan
+            .changes
+            .iter()
+            .position(|change| change.description.starts_with("add foreign key"))
+            .expect("tenant foreign key is planned");
+        let drop_index = plan
+            .changes
+            .iter()
+            .position(|change| change.description.starts_with("drop unique index"))
+            .expect("obsolete unique index is planned for removal");
+        assert!(add_index < drop_index);
+        assert!(add_foreign_key < drop_index);
     }
 
     #[test]

@@ -62,7 +62,9 @@ impl Fixture {
                     "unique { tenant_id role permission }",
                 )
         };
-        let text = format!("database Main {{ engine: {engine} }}\n{model}");
+        let text = format!(
+            "database Main {{ engine: {engine} }}\n{model}\ntable contracts {{ id: Id primary auto tenant: Tenant required title: String(200) required signed_pdf: FileRef? }}\n"
+        );
         let program = zelyra_parser::parse(&zelyra_lexer::lex(&text).unwrap()).unwrap();
         let schema = zelyra_database::build_schema(&program).unwrap();
         let stamp = SystemTime::now()
@@ -124,6 +126,19 @@ impl Fixture {
         command
     }
 
+    fn database_command(&self, operation: &str, arguments: &[&str]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zelyra"));
+        command
+            .args(["db", operation])
+            .arg(&self.source)
+            .args(arguments)
+            .current_dir(&self.directory)
+            .env("DATABASE_URL", &self.url)
+            .env("ZELYRA_DATABASE_MAIN_URL", &self.url)
+            .env("ZELYRA_DB_POOL_MAX_SIZE", "1");
+        command.output().unwrap()
+    }
+
     fn run(&self, kind: &str, operation: &str, left: &str, right: &str) -> Output {
         self.command(kind, operation, left, right).output().unwrap()
     }
@@ -171,7 +186,7 @@ impl Fixture {
     }
 
     fn cleanup_tables(&self) {
-        self.apply("DROP TABLE IF EXISTS other_user_roles; DROP TABLE IF EXISTS auth_audit_log; DROP TABLE IF EXISTS user_permissions; DROP TABLE IF EXISTS user_roles; DROP TABLE IF EXISTS role_permissions; DROP TABLE IF EXISTS auth_sessions; DROP TABLE IF EXISTS tenant_memberships; DROP TABLE IF EXISTS tenants; DROP TABLE IF EXISTS users;");
+        self.apply("DROP TABLE IF EXISTS legacy_file_refs; DROP TABLE IF EXISTS contracts; DROP TABLE IF EXISTS other_user_roles; DROP TABLE IF EXISTS auth_audit_log; DROP TABLE IF EXISTS user_permissions; DROP TABLE IF EXISTS user_roles; DROP TABLE IF EXISTS role_permissions; DROP TABLE IF EXISTS auth_sessions; DROP TABLE IF EXISTS tenant_memberships; DROP TABLE IF EXISTS tenants; DROP TABLE IF EXISTS users;");
     }
 }
 
@@ -459,5 +474,87 @@ fn cli_global_role_operations_preserve_tenant_rows_and_serialize_grants() {
         db.success("role-permission", "revoke", "legacy", "legacy.read");
         assert_eq!(db.count("SELECT COUNT(*) FROM user_roles"), 0);
         assert_eq!(db.count("SELECT COUNT(*) FROM role_permissions"), 0);
+    }
+    {
+        // Upgrade real legacy global-grant tables with live data. The additive
+        // migration must preserve those rows as explicit global NULL grants,
+        // retain an existing FileRef record, and leave the file bytes readable.
+        let db = Fixture::open(true);
+        db.apply("INSERT INTO user_permissions (user_id, permission) VALUES (1, 'legacy.read'); INSERT INTO user_roles (user_id, role) VALUES (1, 'legacy_operator'); INSERT INTO role_permissions (role, permission) VALUES ('legacy_operator', 'legacy.write');");
+
+        let storage_root = db.directory.join("private-files");
+        let storage = zelyra_web::file_storage::FileStorage::new(&storage_root).unwrap();
+        let stored_file = storage
+            .stage(
+                11,
+                b"%PDF-1.7\nFileRef contents from the pre-upgrade application",
+                4096,
+                &["application/pdf".into()],
+            )
+            .unwrap()
+            .publish()
+            .unwrap();
+        db.apply(&format!(
+            "INSERT INTO contracts (id, tenant_id, title, signed_pdf) VALUES (1, 11, 'Legacy contract', '{}');",
+            stored_file.file_ref
+        ));
+
+        let engine = if db.postgres { "postgres" } else { "mariadb" };
+        let target_source = format!(
+            "database Main {{ engine: {engine} }}\n{}\ntable contracts {{ id: Id primary auto tenant: Tenant required title: String(200) required signed_pdf: FileRef? }}\n",
+            include_str!("../../examples/tenant_administration/main.zyl")
+        );
+        fs::write(&db.source, target_source).unwrap();
+        let plan_output = db.database_command("plan", &["--format=json"]);
+        assert!(
+            plan_output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&plan_output.stderr)
+        );
+        let plan: serde_json::Value =
+            serde_json::from_slice(&plan_output.stdout).expect("schema plan is JSON");
+        assert_eq!(plan["has_unsupported_changes"], false);
+        assert!(plan["changes"].as_array().is_some_and(|changes| {
+            changes.iter().any(|change| {
+                change["description"]
+                    .as_str()
+                    .is_some_and(|description| description.contains("user_permissions"))
+            })
+        }));
+        let plan_id = plan["plan_id"].as_str().expect("reviewed plan has an id");
+        let apply_output = db.database_command("apply", &["--allow-risky", "--plan-id", plan_id]);
+        assert!(
+            apply_output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&apply_output.stderr)
+        );
+
+        assert_eq!(
+            db.count("SELECT COUNT(*) FROM user_permissions WHERE user_id = 1 AND tenant_id IS NULL AND permission = 'legacy.read'"),
+            1
+        );
+        assert_eq!(
+            db.count("SELECT COUNT(*) FROM user_roles WHERE user_id = 1 AND tenant_id IS NULL AND role = 'legacy_operator'"),
+            1
+        );
+        assert_eq!(
+            db.count("SELECT COUNT(*) FROM role_permissions WHERE tenant_id IS NULL AND role = 'legacy_operator' AND permission = 'legacy.write'"),
+            1
+        );
+        assert_eq!(
+            db.count(&format!(
+                "SELECT COUNT(*) FROM contracts WHERE id = 1 AND tenant_id = 11 AND signed_pdf = '{}'",
+                stored_file.file_ref
+            )),
+            1
+        );
+        let (metadata, bytes) = storage
+            .read_verified(11, &stored_file.file_ref, 4096)
+            .unwrap();
+        assert_eq!(metadata, stored_file);
+        assert_eq!(
+            bytes,
+            b"%PDF-1.7\nFileRef contents from the pre-upgrade application"
+        );
     }
 }
