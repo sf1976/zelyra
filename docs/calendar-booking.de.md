@@ -138,6 +138,12 @@ Sitzung stammen.
 
 ## Grenzen
 
+Anwendungen können `queue_booking_reminders_with_message` mit Betreff und Text
+aufrufen. Beide müssen nicht leer sein und sind auf 200 beziehungsweise 10.000
+Zeichen begrenzt. Die Standardfunktion behält ihren generischen Text. Der
+Aufrufer liefert den Text; ein Vorlageneditor oder Scheduler entsteht dadurch
+nicht.
+
 Die Idempotenz bindet neben Ressource, Zeitraum und Einheiten auch die
 Kundenadresse. Zeilen aus früheren unveröffentlichten Versionen dieses
 Beispiels verwenden einen anderen Anfrage-Hash; ihre Wiederholungen werden

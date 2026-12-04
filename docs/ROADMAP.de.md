@@ -2953,3 +2953,7 @@ den Idempotenz-Hash. Monatszahlen verwenden die deklarierten belegenden Zuständ
 Ereignisse über Tagesgrenzen zeigen Datumsangaben. Bestehende Beispiel-Hashes
 erfordern eine Upgrade-Betrachtung; öffentliche Tokens, Anbieteradapter und
 Browserabnahme bleiben offen.
+
+Das Kalenderbeispiel akzeptiert über `queue_booking_reminders_with_message`
+auch vom Aufrufer gelieferte Betreff- und Erinnerungstexte; ein Vorlageneditor
+ist damit nicht enthalten.

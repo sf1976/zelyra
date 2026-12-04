@@ -307,7 +307,21 @@ fn queue_booking_reminders(tenant_id: TenantId, from: Timestamp,
     uses Database(read: [booking_events]),
          Database(write: [booking_events, _zelyra_outbox]), Email
 {
+    return queue_booking_reminders_with_message(tenant_id, from, until,
+        "Booking reminder", "Your confirmed room booking is coming up.")
+}
+
+// The caller chooses the message; queueing and the retry marker remain atomic.
+fn queue_booking_reminders_with_message(tenant_id: TenantId, from: Timestamp,
+                                        until: Timestamp, subject: String,
+                                        message: String) -> Result<Int, String>
+    uses Database(read: [booking_events]),
+         Database(write: [booking_events, _zelyra_outbox]), Email
+{
     if until <= from { return Err("The reminder interval must be non-empty") }
+    if len(subject) == 0 || len(subject) > 200 || len(message) == 0 || len(message) > 10000 {
+        return Err("Reminder subject and message must be non-empty and within size limits")
+    }
     transaction {
         rows = sql_decode<BookingForReminder[]>(sql<Int[]> {
             SELECT id, customer_email FROM booking_events
@@ -323,7 +337,7 @@ fn queue_booking_reminders(tenant_id: TenantId, from: Timestamp,
                 WHERE tenant_id = :tenant_id AND id = :booking_id
                   AND status = 'Confirmed' AND reminder_queued = false
             }
-            mail_queue(customer_email, "Booking reminder", "Your confirmed room booking is coming up.")
+            mail_queue(customer_email, subject, message)
         }
         return Ok(len(rows))
     }

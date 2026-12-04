@@ -1299,6 +1299,25 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         "Cancelled"
     );
     let reminder_range = (START - HOUR, START + 4 * HOUR);
+    let custom_reminder = |subject: &str, message: &str| {
+        execute_api_function_with_capabilities_and_policies(
+            &fixture.program,
+            "queue_booking_reminders_with_message",
+            vec![
+                Value::Int(7),
+                Value::Timestamp(reminder_range.0),
+                Value::Timestamp(reminder_range.1),
+                Value::String(subject.into()),
+                Value::String(message.into()),
+            ],
+            Some(&fixture.url),
+            None,
+            None,
+            Some(7),
+        )
+        .unwrap()
+    };
+    assert_denied(custom_reminder("", "message"));
     assert!(fixture.queue_reminders(9, reminder_range, Some(7)).is_err());
     assert!(fixture.queue_reminders(7, reminder_range, None).is_err());
     assert_denied(
@@ -1318,13 +1337,26 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         .parse::<i64>()
         .unwrap();
     let outbox_before_reminders = fixture.outbox_count();
+    let custom_queued = result_int(&custom_reminder("Custom subject", "Custom message")).unwrap();
+    assert!(custom_queued > 0);
+    let custom_payloads = fixture.query(
+        "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%Custom subject%' AND payload LIKE '%Custom message%'", vec![],
+    ).rows[0][0].parse::<i64>().unwrap();
+    assert_eq!(custom_payloads, custom_queued);
     let (first_reminder_run, second_reminder_run) = fixture.race_reminder_workers(reminder_range);
     let first_reminder_run = first_reminder_run.unwrap();
     let second_reminder_run = second_reminder_run.unwrap();
     let queued =
         result_int(&first_reminder_run).unwrap() + result_int(&second_reminder_run).unwrap();
-    assert_eq!(queued, reminder_candidates);
-    assert_eq!(fixture.outbox_count(), outbox_before_reminders + queued);
+    assert_eq!(queued + custom_queued, reminder_candidates);
+    assert_eq!(
+        fixture.outbox_count(),
+        outbox_before_reminders + queued + custom_queued
+    );
+    assert_eq!(
+        result_int(&custom_reminder("Custom subject", "Custom message")),
+        Some(0)
+    );
     assert_eq!(
         result_int(&fixture.queue_reminders(7, reminder_range, Some(7)).unwrap()),
         Some(0),

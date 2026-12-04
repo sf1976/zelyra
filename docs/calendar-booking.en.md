@@ -133,6 +133,11 @@ verified session.
 
 ## Boundaries
 
+Applications may call `queue_booking_reminders_with_message` with a subject
+and body; each must be nonempty and is limited to 200 and 10,000 characters
+respectively. The default reminder function retains its generic message. The
+caller supplies the text; this does not add a template editor or scheduler.
+
 Idempotency binds the customer email as well as resource, interval and units.
 Rows created by earlier unreleased versions of this example use a different
 request hash; their retries are rejected. Migrate or preserve the old handler
@@ -151,7 +156,7 @@ cancellation email; an idempotent retry does not duplicate it. Same-resource
 same or changed-resource rescheduling checks capacity and availability
 transactionally and queues one generic update email; a same-target retry does
 not duplicate it. Reminder queueing is transactional and idempotent, but uses a
-generic message and requires an external scheduler.
+generic default message and requires an external scheduler.
 The platform has a tenant-authorized native calendar view; the example does not
 provide public booking/management tokens or external provider synchronization.
 Schedule management UI/API, broader browser acceptance, and upgrade review also
