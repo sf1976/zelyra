@@ -148,6 +148,10 @@ jobs:
 
   build:
     name: Build ${{ matrix.target }}
+    # Pull requests still validate the release metadata, but cross-platform
+    # candidate artifacts are built once on manual dispatch and again for the
+    # final tag. Avoid rebuilding both targets for every intermediate commit.
+    if: github.event_name != 'pull_request'
     needs: validate
     runs-on: ${{ matrix.os }}
     strategy:
