@@ -347,6 +347,8 @@ and the [S3 IAM actions reference](https://docs.aws.amazon.com/service-authoriza
 | `ftps_ca_certificate` | Optional PEM bundle path, project-relative or absolute, up to 64 KiB; adds private trust roots for self-hosted FTPS certificates. |
 | `ZELYRA_STORAGE_ALLOW_INSECURE_FTP` | Boolean; default `false`; only with `tenant_accounts` | Explicit operator opt-in for legacy FTP. Credentials and file bytes are sent without encryption. Use only on a trusted isolated network; prefer FTPS/SFTP/WebDAV. |
 | `ftp_host`, `ftp_port`, `ftp_username`, `ftp_password` | Required for `ftp`; only loaded when `ZELYRA_STORAGE_ALLOW_INSECURE_FTP=true` | Operator-owned account; DNS is pinned and passive data connections are restricted to those host addresses. This does not authenticate the server or encrypt transport. |
+| `ZELYRA_STORAGE_RCLONE_ENABLED` | Boolean; default `false`; only with `tenant_accounts` | Explicit process grant. It starts only the configured absolute program with the private remote config, without a shell, with a cleared environment, a fixed timeout and a 100 MiB transfer limit. |
+| `rclone_program`, `rclone_config_file`, `rclone_remote` | Required for `rclone`; `root` is the remote prefix | Fixed absolute executable with safe permissions; private regular config file without a symlink, at most 64 KiB and Unix mode `0600`; remote name is one safe token. Keep credentials only in the config file. |
 
 ```toml
 [[accounts]]
@@ -406,7 +408,37 @@ ftps_ca_certificate = "secrets/ftps-ca.pem"
 # ftp_port = 21
 # ftp_username = "tenant-thirteen"
 # ftp_password = "replace-with-operator-secret"
+
+# Optional rclone remote, only after explicit operator opt-in:
+# ZELYRA_STORAGE_RCLONE_ENABLED=true
+# [[accounts]]
+# tenant_id = 14
+# backend = "rclone"
+# root = "zelyra"
+# rclone_program = "/usr/bin/rclone"
+# rclone_config_file = "/run/zelyra-secrets/rclone.conf"
+# rclone_remote = "company-private"
 ```
+
+`/run/zelyra-secrets/rclone.conf` must be an operator-owned regular file with no
+symlink, at most 64 KiB and Unix mode `0600`. Enter secrets in rclone's obscured
+format using `rclone obscure`. Example for a self-hosted WebDAV remote:
+
+```ini
+[company-private]
+type = webdav
+url = https://webdav.internal.example/dav/
+vendor = other
+user = tenant-account
+pass = <output of rclone obscure>
+```
+
+The remote is fixed by operator configuration. Requests cannot change its name,
+paths or credentials. Zelyra calls the absolute rclone program without a shell
+and with a cleared environment; operations have a five-minute deadline and a
+100 MiB transfer limit. This adapter supports metadata, upload/download, bounded
+listing and deletion; versioning, immutable retention and atomic publication
+are unavailable.
 
 ```dotenv
 ZELYRA_STORAGE_BACKEND=tenant_accounts

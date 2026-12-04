@@ -1150,6 +1150,16 @@ console = false
 # ftp_port = 21
 # ftp_username = \"tenant-thirteen\"
 # ftp_password = \"replace-with-operator-secret\"
+
+# Optional rclone remote (disabled until this explicit operator grant is true):
+# ZELYRA_STORAGE_RCLONE_ENABLED=true
+# [[accounts]]
+# tenant_id = 14
+# backend = \"rclone\"
+# root = \"zelyra\"
+# rclone_program = \"/usr/bin/rclone\"
+# rclone_config_file = \"/run/zelyra-secrets/rclone.conf\"
+# rclone_remote = \"company-private\"
 ".to_owned(),
         ),
         (
@@ -10588,8 +10598,8 @@ fn project_upload_storage_config(
 ) -> Result<zelyra_web::file_storage::UploadStorageConfig, String> {
     use zelyra_web::file_storage::{
         FileStorageBackend, FtpsStorageBackend, LegacyFtpStorageBackend, LegacyFtpStorageConfig,
-        S3StorageBackend, S3StorageConfig, SftpStorageBackend, TenantStorageRegistry,
-        UploadStorageConfig, WebDavStorageBackend,
+        RcloneStorageBackend, RcloneStorageConfig, S3StorageBackend, S3StorageConfig,
+        SftpStorageBackend, TenantStorageRegistry, UploadStorageConfig, WebDavStorageBackend,
     };
 
     let backend =
@@ -10623,6 +10633,12 @@ fn project_upload_storage_config(
             if project_bool_setting(path, "ZELYRA_STORAGE_ALLOW_INSECURE_FTP", false)? {
                 return Err("ZELYRA_STORAGE_ALLOW_INSECURE_FTP requires ZELYRA_STORAGE_BACKEND=tenant_accounts".into());
             }
+            if project_bool_setting(path, "ZELYRA_STORAGE_RCLONE_ENABLED", false)? {
+                return Err(
+                    "ZELYRA_STORAGE_RCLONE_ENABLED requires ZELYRA_STORAGE_BACKEND=tenant_accounts"
+                        .into(),
+                );
+            }
             Ok(UploadStorageConfig::LocalRoot(
                 project_root.join("storage/zelyra"),
             ))
@@ -10636,6 +10652,12 @@ fn project_upload_storage_config(
             }
             if project_bool_setting(path, "ZELYRA_STORAGE_ALLOW_INSECURE_FTP", false)? {
                 return Err("ZELYRA_STORAGE_ALLOW_INSECURE_FTP requires ZELYRA_STORAGE_BACKEND=tenant_accounts".into());
+            }
+            if project_bool_setting(path, "ZELYRA_STORAGE_RCLONE_ENABLED", false)? {
+                return Err(
+                    "ZELYRA_STORAGE_RCLONE_ENABLED requires ZELYRA_STORAGE_BACKEND=tenant_accounts"
+                        .into(),
+                );
             }
             let required = |key: &str| {
                 project_optional_setting(path, key)?
@@ -10702,6 +10724,7 @@ fn project_upload_storage_config(
             }
             let allow_legacy_ftp =
                 project_bool_setting(path, "ZELYRA_STORAGE_ALLOW_INSECURE_FTP", false)?;
+            let allow_rclone = project_bool_setting(path, "ZELYRA_STORAGE_RCLONE_ENABLED", false)?;
             let mut registry = TenantStorageRegistry::default();
             for mut account in document.accounts.drain(..) {
                 let backend: Arc<dyn FileStorageBackend> = match account.backend {
@@ -10711,6 +10734,7 @@ fn project_upload_storage_config(
                             || account.has_webdav_settings()
                             || account.has_ftps_settings()
                             || account.has_ftp_settings()
+                            || account.has_rclone_settings()
                             || account.root.is_none()
                         {
                             return Err(format!(
@@ -10736,6 +10760,7 @@ fn project_upload_storage_config(
                             || account.has_webdav_settings()
                             || account.has_ftps_settings()
                             || account.has_ftp_settings()
+                            || account.has_rclone_settings()
                         {
                             return Err(format!(
                                 "tenant {} S3 storage must not set `root`, SFTP, or WebDAV fields",
@@ -10793,6 +10818,7 @@ fn project_upload_storage_config(
                             || account.has_webdav_settings()
                             || account.has_ftps_settings()
                             || account.has_ftp_settings()
+                            || account.has_rclone_settings()
                             || account.root.is_none()
                             || account.sftp_host.is_none()
                             || account.sftp_port.is_none()
@@ -10834,6 +10860,7 @@ fn project_upload_storage_config(
                             || account.has_sftp_settings()
                             || account.has_ftps_settings()
                             || account.has_ftp_settings()
+                            || account.has_rclone_settings()
                             || account.root.is_none()
                             || account.webdav_endpoint.is_none()
                             || account.webdav_username.is_none()
@@ -10956,6 +10983,54 @@ fn project_upload_storage_config(
                         })?;
                         Arc::new(ftp)
                     }
+                    TenantStorageBackendKind::Rclone => {
+                        if !allow_rclone {
+                            return Err("rclone storage is disabled; set ZELYRA_STORAGE_RCLONE_ENABLED=true after installing and reviewing the fixed rclone executable and private remote config".into());
+                        }
+                        if account.has_s3_settings()
+                            || account.has_sftp_settings()
+                            || account.has_webdav_settings()
+                            || account.has_ftps_settings()
+                            || account.has_ftp_settings()
+                            || account.root.is_none()
+                            || account.rclone_program.is_none()
+                            || account.rclone_config_file.is_none()
+                            || account.rclone_remote.is_none()
+                        {
+                            return Err(format!(
+                                "tenant {} rclone storage requires root, rclone_program, rclone_config_file, and rclone_remote only",
+                                account.tenant_id
+                            ));
+                        }
+                        let rclone_config = RcloneStorageConfig::new(
+                            account
+                                .rclone_program
+                                .take()
+                                .expect("validated rclone program"),
+                            account
+                                .rclone_config_file
+                                .take()
+                                .expect("validated rclone config"),
+                            account
+                                .rclone_remote
+                                .take()
+                                .expect("validated rclone remote"),
+                            account
+                                .root
+                                .take()
+                                .expect("validated rclone root")
+                                .to_string_lossy()
+                                .into_owned(),
+                        )
+                        .with_explicit_process_grant();
+                        let rclone = RcloneStorageBackend::new(rclone_config).map_err(|error| {
+                            format!(
+                                "tenant {} rclone storage is invalid: {error}",
+                                account.tenant_id
+                            )
+                        })?;
+                        Arc::new(rclone)
+                    }
                 };
                 registry
                     .register(account.tenant_id, backend)
@@ -11053,6 +11128,9 @@ struct TenantStorageAccountConfig {
     ftp_port: Option<u16>,
     ftp_username: Option<String>,
     ftp_password: Option<String>,
+    rclone_program: Option<PathBuf>,
+    rclone_config_file: Option<PathBuf>,
+    rclone_remote: Option<String>,
 }
 
 impl Drop for TenantStorageAccountConfig {
@@ -11107,6 +11185,12 @@ impl TenantStorageAccountConfig {
             || self.ftp_port.is_some()
             || self.ftp_username.is_some()
             || self.ftp_password.is_some()
+    }
+
+    fn has_rclone_settings(&self) -> bool {
+        self.rclone_program.is_some()
+            || self.rclone_config_file.is_some()
+            || self.rclone_remote.is_some()
     }
 
     fn required_ftp_secret(&mut self) -> Result<String, String> {
@@ -11209,6 +11293,7 @@ enum TenantStorageBackendKind {
     Webdav,
     Ftps,
     Ftp,
+    Rclone,
 }
 
 fn read_tenant_storage_accounts(

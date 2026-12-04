@@ -604,6 +604,7 @@ fn project_storage_configuration_selects_local_or_server_owned_s3() {
         "ZELYRA_STORAGE_S3_CA_CERT",
         "ZELYRA_STORAGE_ACCOUNTS_FILE",
         "ZELYRA_STORAGE_ALLOW_INSECURE_FTP",
+        "ZELYRA_STORAGE_RCLONE_ENABLED",
     ];
     let previous = keys
         .iter()
@@ -836,6 +837,20 @@ fn project_storage_configuration_selects_local_or_server_owned_s3() {
     let missing_file =
         project_upload_storage_config(entry.to_str().unwrap(), &directory).unwrap_err();
     assert!(missing_file.contains("ZELYRA_STORAGE_ACCOUNTS_FILE is required"));
+
+    fs::write(
+        &accounts_file,
+        "[[accounts]]\ntenant_id = 14\nbackend = \"rclone\"\n",
+    )
+    .unwrap();
+    fs::write(
+        directory.join(".env"),
+        "ZELYRA_STORAGE_BACKEND=tenant_accounts\nZELYRA_STORAGE_ACCOUNTS_FILE=storage-accounts.toml\n",
+    )
+    .unwrap();
+    let rclone_disabled =
+        project_upload_storage_config(entry.to_str().unwrap(), &directory).unwrap_err();
+    assert!(rclone_disabled.contains("rclone storage is disabled"));
 
     fs::remove_dir_all(directory).unwrap();
     for (key, value) in previous {
@@ -6161,6 +6176,9 @@ fn generated_mariadb_template_uses_selected_web_port() {
     assert!(storage_accounts_example.contains("backend = \"ftps\""));
     assert!(storage_accounts_example.contains("backend = \"ftp\""));
     assert!(storage_accounts_example.contains("ZELYRA_STORAGE_ALLOW_INSECURE_FTP=true"));
+    assert!(storage_accounts_example.contains("backend = \"rclone\""));
+    assert!(storage_accounts_example.contains("ZELYRA_STORAGE_RCLONE_ENABLED=true"));
+    assert!(storage_accounts_example.contains("rclone_config_file"));
     let mail_accounts_example =
         fs::read_to_string(path.join("secrets/mail-accounts.example.toml")).unwrap();
     assert!(mail_accounts_example.contains("tenant_id = 7"));

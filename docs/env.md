@@ -369,6 +369,8 @@ und die [S3-IAM-Aktionsreferenz](https://docs.aws.amazon.com/service-authorizati
 | `ftps_ca_certificate` | Optionaler PEM-Bundle-Pfad, projekt-relativ oder absolut, maximal 64 KiB; ergänzt private Vertrauensanker für selbst betriebene FTPS-Zertifikate. |
 | `ZELYRA_STORAGE_ALLOW_INSECURE_FTP` | Boolesch; Standard `false`; nur mit `tenant_accounts` | Explizite Betreiberfreigabe für Legacy-FTP. Zugangsdaten und Dateiinhalt werden unverschlüsselt übertragen. Nur in isolierten vertrauenswürdigen Netzen; FTPS/SFTP/WebDAV bevorzugen. |
 | `ftp_host`, `ftp_port`, `ftp_username`, `ftp_password` | Bei `ftp` erforderlich; nur geladen, wenn `ZELYRA_STORAGE_ALLOW_INSECURE_FTP=true` | Betreiberkonto; DNS wird festgehalten und passive Datenverbindungen auf dieselben Hostadressen begrenzt. Das pinnt keine Identität und ersetzt keine Transportverschlüsselung. |
+| `ZELYRA_STORAGE_RCLONE_ENABLED` | Boolesch; Standard `false`; nur mit `tenant_accounts` | Explizite Prozessfreigabe. Startet ausschließlich das konfigurierte absolute Programm mit der privaten Remote-Datei, ohne Shell, mit bereinigter Umgebung, festem Zeitlimit und 100-MiB-Transfergrenze. |
+| `rclone_program`, `rclone_config_file`, `rclone_remote` | Bei `rclone` erforderlich; `root` enthält den Remote-Präfix | Festes absolutes Programm mit sicheren Ausführungsrechten; private reguläre Config-Datei ohne Symlink, maximal 64 KiB und Unix-Modus `0600`; Remote-Name ist ein sicheres einzelnes Token. Zugangsdaten gehören nur in diese Config-Datei. |
 
 ```toml
 [[accounts]]
@@ -428,7 +430,38 @@ ftps_ca_certificate = "secrets/ftps-ca.pem"
 # ftp_port = 21
 # ftp_username = "tenant-thirteen"
 # ftp_password = "replace-with-operator-secret"
+
+# Optionales rclone-Remote, nur nach explizitem Betreiber-Opt-in:
+# ZELYRA_STORAGE_RCLONE_ENABLED=true
+# [[accounts]]
+# tenant_id = 14
+# backend = "rclone"
+# root = "zelyra"
+# rclone_program = "/usr/bin/rclone"
+# rclone_config_file = "/run/zelyra-secrets/rclone.conf"
+# rclone_remote = "company-private"
 ```
+
+Die Config-Datei `/run/zelyra-secrets/rclone.conf` gehört dem Betreiber, ist
+eine reguläre Datei ohne Symlink, maximal 64 KiB groß und hat Unix-Modus `0600`.
+Geheimnisse werden mit `rclone obscure` für das rclone-Format eingetragen. Beispiel
+für ein selbst betriebenes WebDAV-Remote:
+
+```ini
+[company-private]
+type = webdav
+url = https://webdav.internal.example/dav/
+vendor = other
+user = tenant-account
+pass = <Ausgabe von rclone obscure>
+```
+
+Das Remote ist eine feste Betreiberkonfiguration. Anfragen können weder den
+Remote-Namen noch Pfade oder Zugangsdaten ändern. Das rclone-Programm wird mit
+absolutem Pfad, ohne Shell und mit bereinigter Umgebung aufgerufen; Operationen
+haben ein 5-Minuten-Limit und ein 100-MiB-Transferlimit. Der Adapter unterstützt
+Metadaten, Upload/Download, begrenztes Listing und Löschen; Versionierung,
+unveränderbare Aufbewahrung und atomare Veröffentlichung sind nicht verfügbar.
 
 ```dotenv
 ZELYRA_STORAGE_BACKEND=tenant_accounts

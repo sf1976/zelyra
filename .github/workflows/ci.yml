@@ -196,7 +196,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-test-
       - name: Install database clients and curl
-        run: sudo apt-get update && sudo apt-get install --yes mariadb-client postgresql-client sqlite3 curl openssl
+        run: sudo apt-get update && sudo apt-get install --yes mariadb-client postgresql-client sqlite3 curl openssl rclone
       - name: Verify PostgreSQL server version
         env:
           PGPASSWORD: zelyra_ci
@@ -351,9 +351,30 @@ jobs:
           ZELYRA_TEST_WEBDAV_PASSWORD: accept-pass-197
           ZELYRA_TEST_WEBDAV_ROOT: /zelyra
         run: cargo test --locked -p zelyra-web file_storage::webdav::tests::webdav_backend_roundtrips_verified_tenant_files -- --ignored --exact --nocapture
+      - name: Verify rclone tenant FileRef round trip through local WebDAV
+        env:
+          ZELYRA_TEST_RCLONE_PROGRAM: /usr/bin/rclone
+          ZELYRA_TEST_RCLONE_REMOTE: ci
+          ZELYRA_TEST_RCLONE_ROOT: zelyra
+        run: |
+          rclone_config_file="${RUNNER_TEMP}/zelyra-rclone.conf"
+          obscured_password="$(rclone obscure accept-pass-197)"
+          cat > "${rclone_config_file}" <<EOF
+          [ci]
+          type = webdav
+          url = http://127.0.0.1:8081/dav/
+          vendor = other
+          user = tenant
+          pass = ${obscured_password}
+          EOF
+          chmod 600 "${rclone_config_file}"
+          ZELYRA_TEST_RCLONE_CONFIG="${rclone_config_file}" \
+            cargo test --locked -p zelyra-web file_storage::rclone::tests::rclone_backend_roundtrips_verified_tenant_files -- --ignored --exact --nocapture
       - name: Remove local WebDAV acceptance service
         if: always()
-        run: docker rm --force zelyra-webdav-acceptance || true
+        run: |
+          docker rm --force zelyra-webdav-acceptance || true
+          if [ -n "${RUNNER_TEMP:-}" ]; then python3 -c 'from pathlib import Path; import sys; Path(sys.argv[1]).unlink(missing_ok=True)' "${RUNNER_TEMP}/zelyra-rclone.conf"; fi
       - name: Wait for local S3-compatible service
         run: curl --silent --show-error --output /dev/null --retry 30 --retry-connrefused --retry-delay 2 --retry-max-time 60 http://127.0.0.1:9090/
       - name: Verify S3 FileRef contract against a local provider

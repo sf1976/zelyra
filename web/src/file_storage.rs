@@ -21,11 +21,13 @@ mod backup;
 pub use backup::BackupSummary;
 mod ftps;
 mod legacy_ftp;
+mod rclone;
 mod s3;
 mod sftp;
 mod webdav;
 pub use ftps::{FtpsStorageBackend, FtpsStorageConfig};
 pub use legacy_ftp::{LegacyFtpStorageBackend, LegacyFtpStorageConfig};
+pub use rclone::{RcloneStorageBackend, RcloneStorageConfig};
 pub use s3::{
     S3BucketVersioningStatus, S3DefaultRetention, S3FileObjectKind, S3ObjectLockStatus,
     S3ObjectRetention, S3ObjectVersionLockStatus, S3RetentionMode, S3RetentionPeriod,
