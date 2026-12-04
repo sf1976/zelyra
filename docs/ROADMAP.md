@@ -2840,3 +2840,7 @@ The calendar example also accepts caller-provided reminder subject and body via
 Authenticated calendar views can export their selected window with `format=ical`;
 the export uses tenant authorization and audit, omits customer data, and does
 not implement public feed tokens or provider synchronization.
+
+The calendar example can add and deactivate tenant-bound weekly availability
+rules using the booking resource lock. The calling application must enforce
+administrative permissions and audit; schedule HTTP/UI remains open.

@@ -89,6 +89,48 @@ struct RoomCapacity { capacity: Int time_zone: String dst_policy: String }
 struct BookingWindow { starts_at: Timestamp ends_at: Timestamp }
 struct BookingCapacityEvent { starts_at: Timestamp ends_at: Timestamp units: Int }
 
+// Application entry points must enforce an administrator permission before
+// calling these functions. The resource lock serializes changes with booking.
+fn add_weekly_availability(tenant_id: TenantId, room_id: Id, weekday: Int,
+                           starts_at: Time, ends_at: Time) -> Result<Bool, String>
+    uses Database(read: [booking_rooms]), Database(write: [booking_weekly_rules])
+{
+    if weekday < 1 || weekday > 7 || ends_at <= starts_at {
+        return Err("A weekly rule needs an ISO weekday and a non-empty same-day interval")
+    }
+    transaction {
+        rooms = sql_decode<Id[]>(sql<Int[]> {
+            SELECT id FROM booking_rooms WHERE tenant_id = :tenant_id AND id = :room_id AND enabled = true FOR UPDATE
+        })
+        if len(rooms) != 1 { return Err("The resource is unavailable") }
+        sql {
+            INSERT INTO booking_weekly_rules (tenant_id, room_id, weekday, starts_at, ends_at, enabled)
+            VALUES (:tenant_id, :room_id, :weekday, :starts_at, :ends_at, true)
+        }
+        return Ok(true)
+    }
+}
+
+fn disable_weekly_availability(tenant_id: TenantId, room_id: Id, rule_id: Id) -> Result<Bool, String>
+    uses Database(read: [booking_rooms, booking_weekly_rules]), Database(write: [booking_weekly_rules])
+{
+    transaction {
+        rooms = sql_decode<Id[]>(sql<Int[]> {
+            SELECT id FROM booking_rooms WHERE tenant_id = :tenant_id AND id = :room_id FOR UPDATE
+        })
+        if len(rooms) != 1 { return Err("The resource is unavailable") }
+        rules = sql_decode<Id[]>(sql<Int[]> {
+            SELECT id FROM booking_weekly_rules WHERE tenant_id = :tenant_id AND room_id = :room_id AND id = :rule_id AND enabled = true FOR UPDATE
+        })
+        if len(rules) == 0 { return Ok(false) }
+        sql {
+            UPDATE booking_weekly_rules SET enabled = false
+            WHERE tenant_id = :tenant_id AND room_id = :room_id AND id = :rule_id AND enabled = true
+        }
+        return Ok(true)
+    }
+}
+
 // Persisted manual windows remain supported. Weekly rules and date exceptions
 // are expanded on demand with the resource's explicit IANA zone and DST policy.
 fn booking_availability_windows(tenant_id: TenantId, room_id: Id,

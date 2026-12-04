@@ -545,6 +545,82 @@ fn assert_denied(value: Value) {
 #[ignore = "requires disposable MariaDB/PostgreSQL database zelyra_calendar197_test"]
 fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     let fixture = CalendarFixture::open();
+    let add_rule = |tenant: i64, room: i64, weekday: i64, start: &str, end: &str, session| {
+        execute_api_function_with_capabilities_and_policies(
+            &fixture.program,
+            "add_weekly_availability",
+            vec![
+                Value::Int(tenant),
+                Value::Int(room),
+                Value::Int(weekday),
+                Value::Time(start.into()),
+                Value::Time(end.into()),
+            ],
+            Some(&fixture.url),
+            None,
+            None,
+            session,
+        )
+    };
+    assert_denied(add_rule(7, 27, 8, "09:00:00", "10:00:00", Some(7)).unwrap());
+    assert_denied(add_rule(7, 27, 1, "10:00:00", "09:00:00", Some(7)).unwrap());
+    assert_denied(add_rule(7, 99, 1, "09:00:00", "10:00:00", Some(7)).unwrap());
+    assert!(add_rule(7, 27, 1, "09:00:00", "10:00:00", Some(9)).is_err());
+    assert!(matches!(
+        add_rule(7, 27, 3, "14:00:00", "15:00:00", Some(7)).unwrap(),
+        Value::Result(Ok(_))
+    ));
+    let rule_booking = fixture
+        .call(
+            "reserve_booking",
+            7,
+            27,
+            (
+                utc_millis("2024-01-03", "14:00:00"),
+                utc_millis("2024-01-03", "15:00:00"),
+            ),
+            "new-weekly-rule",
+            Some(7),
+        )
+        .unwrap();
+    assert!(booking_id(&rule_booking).is_some());
+    let rule_id = fixture.query("SELECT id FROM booking_weekly_rules WHERE tenant_id = 7 AND room_id = 27 AND weekday = 3", vec![]).rows[0][0].parse::<i64>().unwrap();
+    let disable = |room| {
+        execute_api_function_with_capabilities_and_policies(
+            &fixture.program,
+            "disable_weekly_availability",
+            vec![Value::Int(7), Value::Int(room), Value::Int(rule_id)],
+            Some(&fixture.url),
+            None,
+            None,
+            Some(7),
+        )
+        .unwrap()
+    };
+    assert!(
+        matches!(disable(11), Value::Result(Ok(result)) if matches!(*result, Value::Bool(false)))
+    );
+    assert!(
+        matches!(disable(27), Value::Result(Ok(result)) if matches!(*result, Value::Bool(true)))
+    );
+    assert!(
+        matches!(disable(27), Value::Result(Ok(result)) if matches!(*result, Value::Bool(false)))
+    );
+    assert_denied(
+        fixture
+            .call(
+                "reserve_booking",
+                7,
+                27,
+                (
+                    utc_millis("2024-01-10", "14:00:00"),
+                    utc_millis("2024-01-10", "15:00:00"),
+                ),
+                "disabled-weekly-rule",
+                Some(7),
+            )
+            .unwrap(),
+    );
     assert_denied(
         fixture
             .call(

@@ -2961,3 +2961,7 @@ ist damit nicht enthalten.
 Authentifizierte Kalenderansichten exportieren ihren Zeitraum mit `format=ical`;
 der Export nutzt Mandantenrechte und Audit, lässt Kundendaten weg und ergänzt
 weder öffentliche Feed-Tokens noch Anbieter-Synchronisierung.
+
+Das Kalenderbeispiel kann mandantengebundene Wochenregeln unter derselben
+Ressourcensperre wie Buchungen anlegen und deaktivieren. Die aufrufende
+Anwendung muss Administratorrechte und Audit durchsetzen; HTTP/UI bleiben offen.

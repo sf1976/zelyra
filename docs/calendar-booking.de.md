@@ -138,6 +138,14 @@ Sitzung stammen.
 
 ## Grenzen
 
+Das Beispiel enthält `add_weekly_availability` und
+`disable_weekly_availability` zum Anlegen und Deaktivieren von Wochenregeln.
+Die Funktionen prüfen Eingaben und Mandanten-/Ressourcenbindung und verwenden
+dieselbe Ressourcensperre wie Buchungen. Deaktivieren ist idempotent und lässt
+bestehende Buchungen erhalten. Der Aufrufer muss Administratorrechte und Audit
+durchsetzen; ein geschützter HTTP-Endpunkt oder Planeditor entsteht dadurch
+nicht. Die Verwaltung von Datums-Ausnahmen bleibt Betreiberaufgabe.
+
 Anwendungen können `queue_booking_reminders_with_message` mit Betreff und Text
 aufrufen. Beide müssen nicht leer sein und sind auf 200 beziehungsweise 10.000
 Zeichen begrenzt. Die Standardfunktion behält ihren generischen Text. Der

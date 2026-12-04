@@ -53,9 +53,13 @@ release yet.
   resource timezone and DST policy. Existing `booking_windows` remain
   additional explicit UTC windows. Expansion fails closed above 1,000 weekly
   rules, 366 date exceptions, 100,000 exception rows, or 1,000 manual windows;
-  duplicate exceptions for one local date are rejected. This example leaves
-  rule administration to the database operator; it has no schedule editor or
-  HTTP management API.
+  duplicate exceptions for one local date are rejected. The example provides
+  `add_weekly_availability` and `disable_weekly_availability` for weekly
+  rules. They validate input, bind the tenant and resource, and serialize with
+  bookings using the resource lock. Disable is idempotent and existing bookings
+  are retained. The caller must enforce administrator permissions and audit;
+  these functions do not expose an authenticated HTTP API or schedule editor.
+  Exception administration remains an operator responsibility.
 - Tenant-scoped queries and API-session tenant binding are checked by the
   runtime. The live acceptance test exercises concurrent last-slot requests,
   tenant isolation, duplicate retries, cancellation, weighted-capacity
