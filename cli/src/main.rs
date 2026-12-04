@@ -92,6 +92,7 @@ mod route_cli;
 mod semantic_index;
 mod service_cli;
 mod smt_cli;
+mod storage_accounts_admin;
 mod task_cli;
 mod tenant_boundary;
 mod terminal;
@@ -1159,10 +1160,47 @@ console = false
 # [[accounts]]
 # tenant_id = 14
 # backend = \"rclone\"
+# provider_label = \"gdrive\"
+# location = \"eu\"
+# operator = \"Google Drive\"
+# quota_bytes = 10737418240
+# active = true
 # root = \"zelyra\"
 # rclone_program = \"/usr/bin/rclone\"
 # rclone_config_file = \"/run/zelyra-secrets/rclone.conf\"
-# rclone_remote = \"company-private\"
+# rclone_remote = \"gdrive-private\"
+#
+# Microsoft OneDrive / SharePoint via rclone (operator-owned rclone.conf):
+# [[accounts]]
+# tenant_id = 15
+# backend = \"rclone\"
+# provider_label = \"onedrive\"
+# location = \"eu\"
+# operator = \"Microsoft\"
+# quota_bytes = 10737418240
+# active = true
+# root = \"zelyra\"
+# rclone_program = \"/usr/bin/rclone\"
+# rclone_config_file = \"/run/zelyra-secrets/rclone.conf\"
+# rclone_remote = \"onedrive-private\"
+#
+# Wasabi S3-compatible object storage (replace with your Wasabi region/bucket/keys):
+# [[accounts]]
+# tenant_id = 16
+# backend = \"s3\"
+# provider_label = \"wasabi\"
+# location = \"eu-central-1\"
+# operator = \"Wasabi\"
+# quota_bytes = 10737418240
+# active = true
+# endpoint = \"https://s3.eu-central-1.wasabisys.com\"
+# region = \"eu-central-1\"
+# bucket = \"company-wasabi-files\"
+# access_key_id = \"replace-with-wasabi-key\"
+# secret_access_key = \"replace-with-wasabi-secret\"
+# prefix = \"tenant-16\"
+# allow_private_endpoint = false
+# allow_local_http = false
 ".to_owned(),
         ),
         (
@@ -10902,6 +10940,8 @@ fn project_upload_storage_config(
             let allow_rclone = project_bool_setting(path, "ZELYRA_STORAGE_RCLONE_ENABLED", false)?;
             let mut registry = TenantStorageRegistry::default();
             for mut account in document.accounts.drain(..) {
+                let backend_kind = account.backend.as_str();
+                let governance = account.take_governance_metadata()?;
                 let backend: Arc<dyn FileStorageBackend> = match account.backend {
                     TenantStorageBackendKind::Local => {
                         if account.has_s3_settings()
@@ -11207,8 +11247,18 @@ fn project_upload_storage_config(
                         Arc::new(rclone)
                     }
                 };
+                let info = zelyra_web::file_storage::TenantStorageAccountInfo {
+                    tenant_id: account.tenant_id,
+                    backend_kind: backend_kind.to_owned(),
+                    provider_label: governance.provider_label,
+                    location: governance.location,
+                    operator: governance.operator,
+                    quota_bytes: governance.quota_bytes,
+                    active: governance.active,
+                    capabilities: backend.capabilities(),
+                };
                 registry
-                    .register(account.tenant_id, backend)
+                    .register_with_info(info, backend)
                     .map_err(|error| {
                         format!(
                             "invalid storage account for tenant {}: {error}",
@@ -11275,6 +11325,11 @@ struct TenantStorageAccountsDocument {
 struct TenantStorageAccountConfig {
     tenant_id: i64,
     backend: TenantStorageBackendKind,
+    provider_label: Option<String>,
+    location: Option<String>,
+    operator: Option<String>,
+    quota_bytes: Option<u64>,
+    active: Option<bool>,
     root: Option<PathBuf>,
     endpoint: Option<String>,
     region: Option<String>,
@@ -11366,6 +11421,75 @@ impl TenantStorageAccountConfig {
         self.rclone_program.is_some()
             || self.rclone_config_file.is_some()
             || self.rclone_remote.is_some()
+    }
+
+    fn take_governance_metadata(&mut self) -> Result<TenantStorageGovernanceMetadata, String> {
+        let provider_label = self
+            .provider_label
+            .take()
+            .map(|value| {
+                let trimmed = value.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > 64
+                    || !trimmed
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+                {
+                    return Err(format!(
+                        "tenant {} storage provider_label is invalid",
+                        self.tenant_id
+                    ));
+                }
+                Ok(trimmed.to_owned())
+            })
+            .transpose()?;
+        let location = self
+            .location
+            .take()
+            .map(|value| {
+                let trimmed = value.trim();
+                if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().any(char::is_control)
+                {
+                    return Err(format!(
+                        "tenant {} storage location is invalid",
+                        self.tenant_id
+                    ));
+                }
+                Ok(trimmed.to_owned())
+            })
+            .transpose()?;
+        let operator = self
+            .operator
+            .take()
+            .map(|value| {
+                let trimmed = value.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > 128
+                    || trimmed.chars().any(char::is_control)
+                {
+                    return Err(format!(
+                        "tenant {} storage operator is invalid",
+                        self.tenant_id
+                    ));
+                }
+                Ok(trimmed.to_owned())
+            })
+            .transpose()?;
+        let quota_bytes = self.quota_bytes.take();
+        if quota_bytes.is_some_and(|quota| quota == 0) {
+            return Err(format!(
+                "tenant {} storage quota_bytes must be positive",
+                self.tenant_id
+            ));
+        }
+        let active = self.active.unwrap_or(true);
+        Ok(TenantStorageGovernanceMetadata {
+            provider_label,
+            location,
+            operator,
+            quota_bytes,
+            active,
+        })
     }
 
     fn required_ftp_secret(&mut self) -> Result<String, String> {
@@ -11469,6 +11593,28 @@ enum TenantStorageBackendKind {
     Ftps,
     Ftp,
     Rclone,
+}
+
+struct TenantStorageGovernanceMetadata {
+    provider_label: Option<String>,
+    location: Option<String>,
+    operator: Option<String>,
+    quota_bytes: Option<u64>,
+    active: bool,
+}
+
+impl TenantStorageBackendKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::S3 => "s3",
+            Self::Sftp => "sftp",
+            Self::Webdav => "webdav",
+            Self::Ftps => "ftps",
+            Self::Ftp => "ftp",
+            Self::Rclone => "rclone",
+        }
+    }
 }
 
 fn read_tenant_storage_accounts(
@@ -12742,11 +12888,21 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
         );
         return ExitCode::from(1);
     }
-    if project_uses_reserved_route(&program, file_retention_admin::RESERVED_PATH) {
+    if project_uses_reserved_route(&program, file_retention_admin::RESERVED_PATH)
+        || project_uses_reserved_route(&program, storage_accounts_admin::STORAGE_ACCOUNT_PATH)
+        || project_uses_reserved_route(
+            &program,
+            storage_accounts_admin::STORAGE_ACCOUNT_STATUS_PATH,
+        )
+        || project_uses_reserved_route(
+            &program,
+            storage_accounts_admin::RESERVED_VERSION_RESTORE_PATH,
+        )
+    {
         diagnostic(
             &path,
             "E-STORAGE-002",
-            "route for tenant-scoped file retention administration is reserved",
+            "route for tenant-scoped storage and file retention administration is reserved",
             1,
             1,
         );
@@ -14093,6 +14249,13 @@ fn generated_api_routes(
         routes.push(route);
     }
     routes.extend(file_retention_admin::api_routes(
+        program,
+        auth_route,
+        database_url.clone(),
+        capability_grants,
+        upload_storage,
+    ));
+    routes.extend(storage_accounts_admin::api_routes(
         program,
         auth_route,
         database_url,

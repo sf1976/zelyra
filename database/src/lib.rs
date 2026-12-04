@@ -32,6 +32,7 @@ pub mod inbox;
 mod numeric;
 pub mod outbox;
 pub mod sql;
+pub mod storage_transfers;
 mod temporal;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

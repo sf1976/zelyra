@@ -13,7 +13,10 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::SystemTime,
 };
 
@@ -269,13 +272,49 @@ pub trait FileStorageBackend: std::fmt::Debug + Send + Sync {
             "storage backend does not support Object Lock".into(),
         ))
     }
+
+    /// Restores a previously verified content and manifest version pair as new
+    /// current objects without deleting prior history or bypassing Object Lock.
+    fn restore_file_version(
+        &self,
+        _tenant_id: i64,
+        _file_ref: &str,
+        _content_version_id: &str,
+        _manifest_version_id: &str,
+        _max_size_bytes: u64,
+    ) -> Result<StoredFile, FileStorageError> {
+        Err(FileStorageError(
+            "storage backend does not support version restoration".into(),
+        ))
+    }
+}
+
+/// Non-secret governance metadata and live active state for a configured
+/// tenant storage account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TenantStorageAccountInfo {
+    pub tenant_id: i64,
+    pub backend_kind: String,
+    pub provider_label: Option<String>,
+    pub location: Option<String>,
+    pub operator: Option<String>,
+    pub quota_bytes: Option<u64>,
+    pub active: bool,
+    pub capabilities: FileStorageCapabilities,
+}
+
+#[derive(Debug)]
+struct TenantStorageEntry {
+    backend: Arc<dyn FileStorageBackend>,
+    info: TenantStorageAccountInfo,
+    active: Arc<AtomicBool>,
 }
 
 /// Server-owned assignment of a storage backend to authenticated tenant IDs.
 /// Requests never provide or override these mappings.
 #[derive(Debug, Default)]
 pub struct TenantStorageRegistry {
-    backends: HashMap<i64, Arc<dyn FileStorageBackend>>,
+    backends: HashMap<i64, TenantStorageEntry>,
 }
 
 impl TenantStorageRegistry {
@@ -284,25 +323,88 @@ impl TenantStorageRegistry {
         tenant_id: i64,
         backend: Arc<dyn FileStorageBackend>,
     ) -> Result<(), FileStorageError> {
-        if tenant_id < 0 {
+        let capabilities = backend.capabilities();
+        self.register_with_info(
+            TenantStorageAccountInfo {
+                tenant_id,
+                backend_kind: "custom".into(),
+                provider_label: None,
+                location: None,
+                operator: None,
+                quota_bytes: None,
+                active: true,
+                capabilities,
+            },
+            backend,
+        )
+    }
+
+    pub fn register_with_info(
+        &mut self,
+        info: TenantStorageAccountInfo,
+        backend: Arc<dyn FileStorageBackend>,
+    ) -> Result<(), FileStorageError> {
+        if info.tenant_id < 0 {
             return Err(FileStorageError(
                 "tenant id must be a non-negative integer".into(),
             ));
         }
-        if self.backends.contains_key(&tenant_id) {
+        if info.quota_bytes.is_some_and(|quota| quota == 0) {
+            return Err(FileStorageError(
+                "tenant storage quota_bytes must be positive when configured".into(),
+            ));
+        }
+        if self.backends.contains_key(&info.tenant_id) {
             return Err(FileStorageError(
                 "tenant already has a configured storage backend".into(),
             ));
         }
-        self.backends.insert(tenant_id, backend);
+        let active = Arc::new(AtomicBool::new(info.active));
+        self.backends.insert(
+            info.tenant_id,
+            TenantStorageEntry {
+                backend,
+                info,
+                active,
+            },
+        );
         Ok(())
     }
 
     fn backend(&self, tenant_id: i64) -> Result<Arc<dyn FileStorageBackend>, FileStorageError> {
-        self.backends
+        let entry = self
+            .backends
             .get(&tenant_id)
-            .cloned()
-            .ok_or_else(|| FileStorageError("tenant has no configured storage backend".into()))
+            .ok_or_else(|| FileStorageError("tenant has no configured storage backend".into()))?;
+        if !entry.active.load(Ordering::Acquire) {
+            return Err(FileStorageError(
+                "tenant storage account is deactivated".into(),
+            ));
+        }
+        Ok(Arc::clone(&entry.backend))
+    }
+
+    pub fn account_info(&self, tenant_id: i64) -> Option<TenantStorageAccountInfo> {
+        self.backends.get(&tenant_id).map(|entry| {
+            let mut info = entry.info.clone();
+            info.active = entry.active.load(Ordering::Acquire);
+            info
+        })
+    }
+
+    pub fn set_tenant_active(
+        &self,
+        tenant_id: i64,
+        active: bool,
+    ) -> Result<TenantStorageAccountInfo, FileStorageError> {
+        let entry = self
+            .backends
+            .get(&tenant_id)
+            .ok_or_else(|| FileStorageError("tenant has no configured storage backend".into()))?;
+        entry.active.store(active, Ordering::Release);
+        let mut info = entry.info.clone();
+        info.active = active;
+        Ok(info)
     }
 }
 
@@ -340,13 +442,69 @@ impl UploadStorageConfig {
         }
     }
 
+    pub fn account_info_for_tenant(
+        &self,
+        tenant_id: i64,
+    ) -> Result<TenantStorageAccountInfo, FileStorageError> {
+        if tenant_id < 0 {
+            return Err(FileStorageError(
+                "tenant id must be a non-negative integer".into(),
+            ));
+        }
+        match self {
+            Self::LocalRoot(_) => {
+                let backend = self.open()?;
+                Ok(TenantStorageAccountInfo {
+                    tenant_id,
+                    backend_kind: "local".into(),
+                    provider_label: None,
+                    location: None,
+                    operator: None,
+                    quota_bytes: None,
+                    active: true,
+                    capabilities: backend.capabilities(),
+                })
+            }
+            Self::Backend(backend) => Ok(TenantStorageAccountInfo {
+                tenant_id,
+                backend_kind: "backend".into(),
+                provider_label: None,
+                location: None,
+                operator: None,
+                quota_bytes: None,
+                active: true,
+                capabilities: backend.capabilities(),
+            }),
+            Self::TenantAccounts(registry) => registry
+                .account_info(tenant_id)
+                .ok_or_else(|| FileStorageError("tenant has no configured storage backend".into())),
+        }
+    }
+
+    pub fn set_tenant_active(
+        &self,
+        tenant_id: i64,
+        active: bool,
+    ) -> Result<TenantStorageAccountInfo, FileStorageError> {
+        match self {
+            Self::TenantAccounts(registry) => registry.set_tenant_active(tenant_id, active),
+            Self::LocalRoot(_) | Self::Backend(_) => Err(FileStorageError(
+                "account activation status requires tenant_accounts storage".into(),
+            )),
+        }
+    }
+
     pub fn acquire_server_guards(
         &self,
     ) -> Result<Vec<Box<dyn StorageActivityGuard>>, FileStorageError> {
         let backends = match self {
             Self::LocalRoot(_) => vec![self.open()?],
             Self::Backend(backend) => vec![Arc::clone(backend)],
-            Self::TenantAccounts(registry) => registry.backends.values().cloned().collect(),
+            Self::TenantAccounts(registry) => registry
+                .backends
+                .values()
+                .map(|entry| Arc::clone(&entry.backend))
+                .collect(),
         };
         if backends.is_empty() {
             return Err(FileStorageError(
@@ -1806,5 +1964,70 @@ mod tests {
         let root = temporary_root();
         assert!(FileStorage::new(&root).is_err());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn deactivated_tenant_storage_account_blocks_existing_session_immediately() {
+        let root_a = temporary_root();
+        let root_b = temporary_root();
+        let store_a = Arc::new(FileStorage::new(&root_a).unwrap());
+        let store_b = Arc::new(FileStorage::new(&root_b).unwrap());
+        let mut registry = TenantStorageRegistry::default();
+        registry
+            .register_with_info(
+                TenantStorageAccountInfo {
+                    tenant_id: 11,
+                    backend_kind: "local".into(),
+                    provider_label: Some("local-eu".into()),
+                    location: Some("de-fra".into()),
+                    operator: Some("ops".into()),
+                    quota_bytes: Some(1_048_576),
+                    active: true,
+                    capabilities: store_a.capabilities(),
+                },
+                store_a,
+            )
+            .unwrap();
+        registry.register(22, store_b).unwrap();
+
+        let config = UploadStorageConfig::TenantAccounts(Arc::new(registry));
+        let opened = config.open_for_tenant(11).unwrap();
+        let uploaded = opened
+            .stage_upload(
+                11,
+                &mut Cursor::new(b"%PDF-1.7\nhello"),
+                1024,
+                &pdf_allowed(),
+            )
+            .unwrap()
+            .publish()
+            .unwrap();
+        assert_eq!(
+            config
+                .account_info_for_tenant(11)
+                .unwrap()
+                .provider_label
+                .as_deref(),
+            Some("local-eu")
+        );
+
+        let deactivated = config.set_tenant_active(11, false).unwrap();
+        assert!(!deactivated.active);
+        assert!(config.open_for_tenant(11).is_err());
+        assert!(config.open_for_tenant(22).is_ok());
+
+        let reactivated = config.set_tenant_active(11, true).unwrap();
+        assert!(reactivated.active);
+        let mut stream = config
+            .open_for_tenant(11)
+            .unwrap()
+            .open_verified_upload(11, &uploaded.file_ref, 1024)
+            .unwrap();
+        let mut content = Vec::new();
+        stream.read_to_end(&mut content).unwrap();
+        assert_eq!(content, b"%PDF-1.7\nhello");
+
+        let _ = fs::remove_dir_all(root_a);
+        let _ = fs::remove_dir_all(root_b);
     }
 }

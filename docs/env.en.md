@@ -449,6 +449,14 @@ ZELYRA_STORAGE_BACKEND=tenant_accounts
 ZELYRA_STORAGE_ACCOUNTS_FILE=secrets/storage-accounts.toml
 ```
 
+Each entry in `storage-accounts.toml` also accepts optional governance metadata:
+`provider_label` (for example `"wasabi"`, `"gdrive"`, or `"onedrive"`),
+`location`, `operator`, `quota_bytes` (`> 0`), and `active` (default `true`).
+Deactivating an account (`active = false` or via
+`POST /__zelyra/storage/account/status` with `storage.accounts.manage` and audit)
+blocks even existing authenticated sessions immediately. For interrupted remote
+transfers, `zelyra files transfers setup|list|recover` manages `_zelyra_storage_transfers`.
+
 For Compose, place the file in the ignored `./secrets` directory. The generated
 service mounts this directory read-only at `/run/zelyra-secrets` and maps the
 host `ZELYRA_STORAGE_ACCOUNTS_FILE` setting to a fixed in-container path. The

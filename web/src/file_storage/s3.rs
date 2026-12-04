@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fmt,
     fs::File,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     path::PathBuf,
     sync::{Arc, OnceLock},
@@ -721,6 +721,198 @@ impl S3StorageBackend {
             ));
         }
         Ok(legal_hold)
+    }
+
+    /// Restores a verified `(content_version_id, manifest_version_id)` pair as
+    /// new current objects under the same tenant FileRef without deleting prior
+    /// versions or sending any Governance bypass.
+    pub fn restore_file_version(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        content_version_id: &str,
+        manifest_version_id: &str,
+        max_size_bytes: u64,
+    ) -> Result<StoredFile, FileStorageError> {
+        if tenant_id < 0 || max_size_bytes == 0 || max_size_bytes > MAX_UPLOAD_BYTES {
+            return Err(FileStorageError(
+                "file tenant or size limit is invalid".into(),
+            ));
+        }
+        validate_object_version_id(content_version_id)?;
+        validate_object_version_id(manifest_version_id)?;
+        let manifest_path = self.object_path(tenant_id, file_ref, false, true)?;
+        let object_path = self.object_path(tenant_id, file_ref, false, false)?;
+
+        let manifest_obj = self
+            .runtime
+            .block_on(self.store.get_opts(
+                &manifest_path,
+                GetOptions {
+                    version: Some(manifest_version_id.to_owned()),
+                    ..GetOptions::default()
+                },
+            ))
+            .map_err(|_| FileStorageError("requested S3 manifest version is unavailable".into()))?;
+        if manifest_obj.meta.size == 0
+            || manifest_obj.meta.size > S3_MANIFEST_MAX_BYTES
+            || manifest_obj
+                .meta
+                .version
+                .as_deref()
+                .is_some_and(|version| version != manifest_version_id)
+        {
+            return Err(FileStorageError(
+                "requested S3 manifest version is invalid".into(),
+            ));
+        }
+        let expected_manifest_size = manifest_obj.meta.size;
+        let manifest_bytes = self.runtime.block_on(manifest_obj.bytes()).map_err(|_| {
+            FileStorageError("requested S3 manifest version could not be read".into())
+        })?;
+        if manifest_bytes.len() as u64 != expected_manifest_size {
+            return Err(FileStorageError(
+                "requested S3 manifest version is invalid".into(),
+            ));
+        }
+        let metadata =
+            parse_s3_file_manifest(file_ref, tenant_id, max_size_bytes, &manifest_bytes)?;
+
+        let content_obj = self
+            .runtime
+            .block_on(self.store.get_opts(
+                &object_path,
+                GetOptions {
+                    version: Some(content_version_id.to_owned()),
+                    ..GetOptions::default()
+                },
+            ))
+            .map_err(|_| FileStorageError("requested S3 content version is unavailable".into()))?;
+        if content_obj.meta.size != metadata.size_bytes
+            || content_obj
+                .meta
+                .version
+                .as_deref()
+                .is_some_and(|version| version != content_version_id)
+        {
+            return Err(FileStorageError(
+                "requested S3 content version does not match manifest metadata".into(),
+            ));
+        }
+
+        let temp_path = std::env::temp_dir().join(format!(
+            ".zelyra-s3-restore-{}-{}.tmp",
+            std::process::id(),
+            random_uuid()?
+        ));
+        let mut spool = create_private_file(&temp_path).map_err(|_| {
+            FileStorageError("S3 version restore could not allocate private staging".into())
+        })?;
+        let verify_result = self.runtime.block_on(async {
+            let mut size = 0_u64;
+            let mut digest = Sha256::new();
+            let mut prefix = Vec::with_capacity(8);
+            let mut stream = content_obj.into_stream();
+            while let Some(chunk) = stream.try_next().await.map_err(|_| {
+                FileStorageError("requested S3 content version failed to stream".into())
+            })? {
+                size = size
+                    .checked_add(chunk.len() as u64)
+                    .ok_or_else(|| FileStorageError("restored file size is invalid".into()))?;
+                if size > metadata.size_bytes {
+                    return Err(FileStorageError("restored file size is invalid".into()));
+                }
+                let prefix_len = 8_usize.saturating_sub(prefix.len()).min(chunk.len());
+                prefix.extend_from_slice(&chunk[..prefix_len]);
+                digest.update(&chunk);
+                spool.write_all(&chunk).map_err(|_| {
+                    FileStorageError("S3 version restore could not write private staging".into())
+                })?;
+            }
+            if size != metadata.size_bytes {
+                return Err(FileStorageError("restored file size is invalid".into()));
+            }
+            Ok::<_, FileStorageError>((format!("{:x}", digest.finalize()), prefix))
+        });
+        let (actual_sha256, prefix) = match verify_result {
+            Ok(result) => result,
+            Err(error) => {
+                drop(spool);
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(error);
+            }
+        };
+        if !super::constant_time_hex_eq(&actual_sha256, &metadata.sha256)
+            || detect_media_type(&prefix) != Some(metadata.media_type)
+            || spool.seek(SeekFrom::Start(0)).is_err()
+        {
+            drop(spool);
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(FileStorageError(
+                "restored S3 content does not match its manifest".into(),
+            ));
+        }
+
+        let mut upload = match self.runtime.block_on(
+            self.store
+                .put_multipart_opts(&object_path, PutMultipartOptions::default()),
+        ) {
+            Ok(upload) => upload,
+            Err(_) => {
+                drop(spool);
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(FileStorageError(
+                    "S3 version restore upload could not be started".into(),
+                ));
+            }
+        };
+        let upload_result = self.runtime.block_on(async {
+            let mut buffer = vec![0_u8; S3_PART_SIZE];
+            loop {
+                let mut filled = 0;
+                while filled < buffer.len() {
+                    let count = spool.read(&mut buffer[filled..]).map_err(|_| {
+                        FileStorageError("S3 version restore could not read staging".into())
+                    })?;
+                    if count == 0 {
+                        break;
+                    }
+                    filled += count;
+                }
+                if filled == 0 {
+                    break;
+                }
+                upload
+                    .put_part(buffer[..filled].to_vec().into())
+                    .await
+                    .map_err(|_| FileStorageError("S3 version restore upload failed".into()))?;
+            }
+            Ok::<_, FileStorageError>(())
+        });
+        drop(spool);
+        let _ = std::fs::remove_file(&temp_path);
+        if let Err(error) = upload_result {
+            let _ = self.runtime.block_on(upload.abort());
+            return Err(error);
+        }
+        if self.runtime.block_on(upload.complete()).is_err() {
+            let _ = self.runtime.block_on(upload.abort());
+            return Err(FileStorageError(
+                "S3 version restore upload could not complete".into(),
+            ));
+        }
+        let manifest_text = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            metadata.file_ref,
+            metadata.tenant_id,
+            metadata.media_type,
+            metadata.size_bytes,
+            metadata.sha256
+        );
+        self.runtime
+            .block_on(self.store.put(&manifest_path, manifest_text.into()))
+            .map_err(|_| FileStorageError("S3 manifest version restore failed".into()))?;
+        Ok(metadata)
     }
 
     fn file_object_path(
@@ -2152,6 +2344,24 @@ impl FileStorageBackend for S3StorageBackend {
     ) -> Result<bool, FileStorageError> {
         S3StorageBackend::set_file_object_legal_hold(
             self, tenant_id, file_ref, object, version_id, enabled,
+        )
+    }
+
+    fn restore_file_version(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        content_version_id: &str,
+        manifest_version_id: &str,
+        max_size_bytes: u64,
+    ) -> Result<StoredFile, FileStorageError> {
+        S3StorageBackend::restore_file_version(
+            self,
+            tenant_id,
+            file_ref,
+            content_version_id,
+            manifest_version_id,
+            max_size_bytes,
         )
     }
 

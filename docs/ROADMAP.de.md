@@ -2923,3 +2923,11 @@ MariaDB und PostgreSQL prüfen genau eine Mail pro bestätigter Buchung, keine
 Duplikat-Mail beim Idempotenz-Retry und Rollback des Outbox-Eintrags zusammen
 mit der Fachtransaktion. Storno-/Erinnerungsmails und das restliche
 Kalender-Gate bleiben offen.
+
+**1.9.7 Speicher-Lebenszyklus (`storage-lifecycle`):** Mandantenkonten
+unterstützen `provider_label`, `location`, `operator`, `quota_bytes` und
+`active` samt Vorlagen für Wasabi S3, Google Drive und Microsoft OneDrive.
+Geschützte HTTP-Routen (`/__zelyra/storage/account`, `/status` und
+`/versions/restore`), die persistente Transfertabelle `_zelyra_storage_transfers`
+samt `zelyra files transfers setup|list|recover` sowie S3-Versionswiederherstellung
+ohne Object-Lock-Bypass sind auf MariaDB und PostgreSQL abgenommen.

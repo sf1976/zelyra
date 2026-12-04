@@ -6,6 +6,7 @@ pub(super) fn files_command(mut arguments: impl Iterator<Item = String>) -> Exit
         Some("cleanup") => files_cleanup_command(arguments),
         Some("backup") => files_backup_command(arguments),
         Some("restore") => files_restore_command(arguments),
+        Some("transfers") => files_transfers_command(arguments),
         _ => {
             usage();
             ExitCode::from(2)
@@ -334,6 +335,230 @@ fn files_restore_command(mut arguments: impl Iterator<Item = String>) -> ExitCod
     }
 }
 
+fn files_transfers_command(mut arguments: impl Iterator<Item = String>) -> ExitCode {
+    let Some(subcommand) = arguments.next() else {
+        usage();
+        return ExitCode::from(2);
+    };
+    let mut entry = "main.zyl".to_owned();
+    let mut entry_set = false;
+    let mut tenant_id: Option<i64> = None;
+    let mut state: Option<String> = None;
+    let mut limit: usize = 50;
+    let mut apply = false;
+    let mut format = "human".to_owned();
+
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--tenant" if matches!(subcommand.as_str(), "list" | "recover") => {
+                let Some(value) = arguments.next() else {
+                    eprintln!("error[E-CLI-001]: --tenant requires a positive integer");
+                    return ExitCode::from(2);
+                };
+                match value.parse::<i64>() {
+                    Ok(id) if id > 0 => tenant_id = Some(id),
+                    _ => {
+                        eprintln!("error[E-CLI-001]: --tenant requires a positive integer");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--state" if subcommand == "list" => {
+                let Some(value) = arguments.next() else {
+                    eprintln!("error[E-CLI-001]: --state requires a transfer state");
+                    return ExitCode::from(2);
+                };
+                state = Some(value);
+            }
+            "--limit" if subcommand == "list" => {
+                let Some(value) = arguments.next() else {
+                    eprintln!("error[E-CLI-001]: --limit requires 1..=200");
+                    return ExitCode::from(2);
+                };
+                match value.parse::<usize>() {
+                    Ok(n) if (1..=200).contains(&n) => limit = n,
+                    _ => {
+                        eprintln!("error[E-CLI-001]: --limit must be between 1 and 200");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--apply" if subcommand == "recover" => apply = true,
+            "--format" if matches!(subcommand.as_str(), "list" | "recover") => {
+                let Some(value) = arguments.next() else {
+                    eprintln!("error[E-CLI-001]: --format requires `human` or `json`");
+                    return ExitCode::from(2);
+                };
+                if !matches!(value.as_str(), "human" | "json") {
+                    eprintln!("error[E-CLI-001]: --format must be `human` or `json`");
+                    return ExitCode::from(2);
+                }
+                format = value;
+            }
+            value
+                if value.starts_with("--format=")
+                    && matches!(subcommand.as_str(), "list" | "recover") =>
+            {
+                let value = &value["--format=".len()..];
+                if !matches!(value, "human" | "json") {
+                    eprintln!("error[E-CLI-001]: --format must be `human` or `json`");
+                    return ExitCode::from(2);
+                }
+                format = value.to_owned();
+            }
+            value if value.starts_with('-') => {
+                eprintln!("error[E-CLI-001]: unknown files transfers option `{value}`");
+                return ExitCode::from(2);
+            }
+            value if !entry_set => {
+                entry = value.to_owned();
+                entry_set = true;
+            }
+            value => {
+                eprintln!("error[E-CLI-001]: unexpected files transfers argument `{value}`");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let (_, database_url, _) = match file_storage_context(&entry) {
+        Ok(context) => context,
+        Err(code) => return code,
+    };
+
+    match subcommand.as_str() {
+        "setup" => match zelyra_database::storage_transfers::setup_storage_transfers(&database_url)
+        {
+            Ok(()) => {
+                println!("Database storage transfer journal is ready.");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("error[E-FILE-007]: storage transfer setup failed: {error}");
+                ExitCode::from(1)
+            }
+        },
+        "list" => {
+            match zelyra_database::storage_transfers::list_storage_transfers(
+                &database_url,
+                tenant_id,
+                state.as_deref(),
+                limit,
+            ) {
+                Ok(records) => {
+                    if format == "json" {
+                        let items = records
+                            .iter()
+                            .map(|record| {
+                                json!({
+                                    "transferId": record.transfer_id,
+                                    "tenantId": record.tenant_id,
+                                    "fileRef": record.file_ref,
+                                    "idempotencyKey": record.idempotency_key,
+                                    "operation": record.operation,
+                                    "backendKind": record.backend_kind,
+                                    "state": record.state,
+                                    "expectedSha256": record.expected_sha256,
+                                    "sizeBytes": record.size_bytes,
+                                    "attempts": record.attempts,
+                                    "maxAttempts": record.max_attempts,
+                                    "lastError": record.last_error,
+                                    "createdAt": record.created_at,
+                                    "updatedAt": record.updated_at,
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        println!("{}", json!({ "transfers": items }));
+                    } else if records.is_empty() {
+                        println!("No storage transfers recorded.");
+                    } else {
+                        for record in &records {
+                            println!(
+                                "{} tenant={} op={} state={} file_ref={} attempts={}/{}",
+                                record.transfer_id,
+                                record.tenant_id,
+                                record.operation,
+                                record.state,
+                                record.file_ref,
+                                record.attempts,
+                                record.max_attempts
+                            );
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("error[E-FILE-007]: storage transfer list failed: {error}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "recover" => {
+            match zelyra_database::storage_transfers::recover_interrupted_transfers(
+                &database_url,
+                tenant_id,
+                apply,
+            ) {
+                Ok(summary) => {
+                    if format == "json" {
+                        let candidates = summary
+                            .candidates
+                            .iter()
+                            .map(|record| {
+                                json!({
+                                    "transferId": record.transfer_id,
+                                    "tenantId": record.tenant_id,
+                                    "fileRef": record.file_ref,
+                                    "operation": record.operation,
+                                    "state": record.state,
+                                    "attempts": record.attempts,
+                                    "maxAttempts": record.max_attempts,
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        println!(
+                            "{}",
+                            json!({
+                                "applied": summary.applied,
+                                "apply": apply,
+                                "candidates": candidates,
+                            })
+                        );
+                    } else {
+                        println!(
+                            "{} interrupted storage transfer(s) found (applied: {}).",
+                            summary.candidates.len(),
+                            summary.applied
+                        );
+                        for record in &summary.candidates {
+                            println!(
+                                "  {} tenant={} op={} state={} file_ref={}",
+                                record.transfer_id,
+                                record.tenant_id,
+                                record.operation,
+                                record.state,
+                                record.file_ref
+                            );
+                        }
+                        if !apply && !summary.candidates.is_empty() {
+                            println!("Preview only. Re-run with --apply to transition interrupted transfers for retry or abort.");
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("error[E-FILE-007]: storage transfer recovery failed: {error}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        _ => {
+            usage();
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn file_storage_context(entry: &str) -> Result<(Program, String, PathBuf), ExitCode> {
     let program = validate(entry).map_err(|()| ExitCode::from(1))?;
     let project_directory = Path::new(entry)
@@ -457,6 +682,6 @@ fn is_file_ref_type(
 
 fn usage() {
     eprintln!(
-        "Usage:\n  zelyra files cleanup [entry.zyl] [--min-age-days <1..3650>] [--apply --maintenance-window]\n  zelyra files backup [entry.zyl] --output <new-directory>\n  zelyra files restore [entry.zyl] --from <backup-directory> --apply"
+        "Usage:\n  zelyra files cleanup [entry.zyl] [--min-age-days <1..3650>] [--apply --maintenance-window]\n  zelyra files backup [entry.zyl] --output <new-directory>\n  zelyra files restore [entry.zyl] --from <backup-directory> --apply\n  zelyra files transfers <setup|list|recover> [entry.zyl] [options]"
     );
 }

@@ -5,6 +5,7 @@ struct RetentionRouteBackend {
     versions: Vec<zelyra_web::file_storage::S3FileVersion>,
     statuses: Mutex<HashMap<(String, String), zelyra_web::file_storage::S3ObjectVersionLockStatus>>,
     writes: Mutex<Vec<String>>,
+    restore_calls: Mutex<Vec<String>>,
     list_calls: Mutex<usize>,
 }
 
@@ -139,6 +140,27 @@ impl zelyra_web::file_storage::FileStorageBackend for RetentionRouteBackend {
         Err(zelyra_web::file_storage::FileStorageError(
             "unsupported in route test".into(),
         ))
+    }
+
+    fn restore_file_version(
+        &self,
+        tenant_id: i64,
+        file_ref: &str,
+        content_version_id: &str,
+        manifest_version_id: &str,
+        _max_size_bytes: u64,
+    ) -> Result<zelyra_web::file_storage::StoredFile, zelyra_web::file_storage::FileStorageError>
+    {
+        self.restore_calls.lock().unwrap().push(format!(
+            "restore:{content_version_id}:{manifest_version_id}"
+        ));
+        Ok(zelyra_web::file_storage::StoredFile {
+            file_ref: file_ref.to_owned(),
+            tenant_id,
+            media_type: "application/pdf",
+            size_bytes: 12,
+            sha256: "a".repeat(64),
+        })
     }
 }
 
@@ -524,6 +546,525 @@ fn file_retention_http_dispatch_checks_session_tenant_permission_preview_and_aud
     ));
     assert_eq!(audit_failure.status, 503);
     assert_eq!(backend.writes.lock().unwrap().len(), before_audit_failure);
+
+    apply(cleanup);
+}
+
+#[test]
+fn storage_accounts_admin_routes_require_tenant_audit_and_block_shadowing() {
+    let program = parse(
+        &lex(r#"
+                auth users { table: users audit: auth_audit_log }
+                table files scoped by tenant_id: Id { id: Id primary auto tenant_id: Id required }
+                fn main() {}
+            "#)
+        .unwrap(),
+    )
+    .unwrap();
+    let schema = zelyra_database::build_schema(&program).unwrap();
+    let auth = AuthRoute {
+        table: "users".into(),
+        login_enabled_column: None,
+        membership_table: Some("tenant_user".into()),
+        delegated_access_table: None,
+        tenant_owner_table: None,
+        tenant_owner_column: None,
+        session_table: Some("auth_sessions".into()),
+        permissions_table: None,
+        roles_table: None,
+        role_permissions_table: None,
+        audit_table: Some("auth_audit_log".into()),
+        audit_chain: false,
+        admin_path: None,
+        admin_permission: None,
+        admin_role: None,
+        login_rate_limit: zelyra_ast::ApiRateLimit {
+            requests: 5,
+            window_seconds: 900,
+        },
+        login_block_seconds: 60,
+        reset_tokens_table: None,
+        reset_rate_limits_table: None,
+        reset_rate_limit: zelyra_web::DEFAULT_RESET_RATE_LIMIT,
+        reset_block_seconds: 60,
+        mfa_table: None,
+        mfa_recovery_table: None,
+        schema,
+        csrf: CsrfProtection::new("storage-account-route-csrf"),
+    };
+    let storage = zelyra_web::file_storage::UploadStorageConfig::Backend(Arc::new(
+        RetentionRouteBackend::default(),
+    ));
+    let routes = storage_accounts_admin::api_routes(
+        &program,
+        Some(&auth),
+        Some("mariadb://localhost/zelyra_test".into()),
+        None,
+        Some(&storage),
+    );
+    assert_eq!(routes.len(), 3);
+    assert_eq!(routes[0].permissions, vec!["storage.accounts.view"]);
+    assert_eq!(routes[1].permissions, vec!["storage.accounts.manage"]);
+    assert_eq!(routes[2].permissions, vec!["storage.versions.restore"]);
+
+    let mut unaudited = auth.clone();
+    unaudited.audit_table = None;
+    assert!(storage_accounts_admin::api_routes(
+        &program,
+        Some(&unaudited),
+        Some("mariadb://localhost/zelyra_test".into()),
+        None,
+        Some(&storage),
+    )
+    .is_empty());
+
+    let shadow_program = parse(
+        &lex(r#"
+                page "/__zelyra/storage/account" { html { "<p>shadow</p>" } }
+                fn main() {}
+            "#)
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(project_uses_reserved_route(
+        &shadow_program,
+        storage_accounts_admin::STORAGE_ACCOUNT_PATH
+    ));
+}
+
+#[test]
+fn tenant_storage_accounts_file_parses_wasabi_gdrive_and_onedrive_metadata() {
+    let directory = env::temp_dir().join(format!(
+        "zelyra-storage-accounts-meta-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&directory).unwrap();
+    let entry = directory.join("main.zyl");
+    fs::write(&entry, "fn main() {}\n").unwrap();
+
+    let rclone_conf = directory.join("rclone.conf");
+    fs::write(&rclone_conf, "[gdrive-private]\ntype = drive\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&rclone_conf, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let rclone_prog = directory.join("rclone");
+    fs::write(&rclone_prog, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&rclone_prog, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let accounts_file = directory.join("storage-accounts.toml");
+    let toml_source = format!(
+        concat!(
+            "[[accounts]]\n",
+            "tenant_id = 16\n",
+            "backend = \"s3\"\n",
+            "provider_label = \"wasabi\"\n",
+            "location = \"eu-central-1\"\n",
+            "operator = \"Wasabi\"\n",
+            "quota_bytes = 10737418240\n",
+            "active = true\n",
+            "endpoint = \"https://127.0.0.1:9443\"\n",
+            "region = \"eu-central-1\"\n",
+            "bucket = \"company-wasabi-files\"\n",
+            "access_key_id = \"wasabi-key\"\n",
+            "secret_access_key = \"wasabi-secret\"\n",
+            "allow_private_endpoint = true\n\n",
+            "[[accounts]]\n",
+            "tenant_id = 14\n",
+            "backend = \"rclone\"\n",
+            "provider_label = \"gdrive\"\n",
+            "location = \"eu\"\n",
+            "operator = \"Google Drive\"\n",
+            "quota_bytes = 5368709120\n",
+            "active = true\n",
+            "root = \"zelyra\"\n",
+            "rclone_program = \"{}\"\n",
+            "rclone_config_file = \"{}\"\n",
+            "rclone_remote = \"gdrive-private\"\n\n",
+            "[[accounts]]\n",
+            "tenant_id = 15\n",
+            "backend = \"rclone\"\n",
+            "provider_label = \"onedrive\"\n",
+            "location = \"eu\"\n",
+            "operator = \"Microsoft\"\n",
+            "active = false\n",
+            "root = \"zelyra\"\n",
+            "rclone_program = \"{}\"\n",
+            "rclone_config_file = \"{}\"\n",
+            "rclone_remote = \"onedrive-private\"\n",
+        ),
+        rclone_prog.display(),
+        rclone_conf.display(),
+        rclone_prog.display(),
+        rclone_conf.display(),
+    );
+    fs::write(&accounts_file, toml_source).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&accounts_file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    fs::write(
+        directory.join(".env"),
+        "ZELYRA_STORAGE_BACKEND=tenant_accounts\nZELYRA_STORAGE_ACCOUNTS_FILE=storage-accounts.toml\nZELYRA_STORAGE_RCLONE_ENABLED=true\n",
+    )
+    .unwrap();
+
+    let storage = project_upload_storage_config(entry.to_str().unwrap(), &directory).unwrap();
+    let wasabi_info = storage.account_info_for_tenant(16).unwrap();
+    assert_eq!(wasabi_info.backend_kind, "s3");
+    assert_eq!(wasabi_info.provider_label.as_deref(), Some("wasabi"));
+    assert_eq!(wasabi_info.quota_bytes, Some(10_737_418_240));
+    assert!(wasabi_info.active);
+
+    let gdrive_info = storage.account_info_for_tenant(14).unwrap();
+    assert_eq!(gdrive_info.backend_kind, "rclone");
+    assert_eq!(gdrive_info.provider_label.as_deref(), Some("gdrive"));
+    assert!(storage.open_for_tenant(14).is_ok());
+
+    let onedrive_info = storage.account_info_for_tenant(15).unwrap();
+    assert_eq!(onedrive_info.provider_label.as_deref(), Some("onedrive"));
+    assert!(!onedrive_info.active);
+    assert!(
+        storage.open_for_tenant(15).is_err(),
+        "inactive configured account must fail closed"
+    );
+
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+#[ignore = "requires disposable MariaDB/PostgreSQL database zelyra_auth_cli197_test"]
+fn storage_accounts_and_version_restore_http_dispatch_enforce_permissions_deactivation_and_audit() {
+    use blake2::Digest;
+    use chrono::{TimeZone, Utc};
+    use zelyra_web::file_storage::{
+        S3FileObjectKind, S3FileVersion, S3ObjectVersionLockStatus, TenantStorageAccountInfo,
+        TenantStorageRegistry, UploadStorageConfig,
+    };
+
+    let database_url =
+        std::env::var("ZELYRA_TEST_DATABASE_URL").expect("set disposable MariaDB/PostgreSQL URL");
+    let parsed_url = url::Url::parse(&database_url).unwrap();
+    assert_eq!(parsed_url.path(), "/zelyra_auth_cli197_test");
+    assert!(matches!(
+        parsed_url.scheme(),
+        "mariadb" | "mysql" | "postgres" | "postgresql"
+    ));
+    let postgres = zelyra_database::is_postgres_url(&database_url);
+    let engine = if postgres { "postgres" } else { "mariadb" };
+    let source = format!(
+        r#"
+        database Main {{ engine: {engine} }}
+        auth storage_users {{
+            table: storage_users
+            sessions: storage_sessions
+            memberships: storage_memberships
+            permissions: storage_permissions
+            audit: storage_audit
+        }}
+        table storage_users {{
+            id: Id primary auto
+            active: Bool required
+        }}
+        table storage_memberships {{
+            id: Id primary auto
+            user_id: Id required
+            tenant_id: Id required
+            active: Bool required
+        }}
+        table storage_permissions {{
+            id: Id primary auto
+            user_id: Id required
+            tenant_id: Id?
+            permission: String(100) required
+        }}
+        table storage_sessions {{
+            id: Id primary auto
+            user_id: Id required
+            token_hash: String(64) required
+            expires_at: Timestamp required
+        }}
+        table storage_audit {{
+            id: Id primary auto
+            actor_user_id: Int?
+            event: String(100) required
+            target_user_id: Int?
+            details: String(1000) required
+            created_at: Timestamp default now
+        }}
+        table files scoped by tenant_id: Id {{
+            id: Id primary auto
+            tenant_id: Id required
+        }}
+        fn main() {{}}
+    "#
+    );
+    let program = parse(&lex(&source).unwrap()).unwrap();
+    let schema = build_schema(&program).unwrap();
+    let auth_def = program.auth.first().unwrap();
+    let auth = AuthRoute {
+        table: auth_def.table.clone(),
+        login_enabled_column: auth_def.login_enabled_column.clone(),
+        membership_table: auth_def.membership_table.clone(),
+        delegated_access_table: auth_def.delegated_access_table.clone(),
+        tenant_owner_table: auth_def.tenant_owner_table.clone(),
+        tenant_owner_column: auth_def.tenant_owner_column.clone(),
+        session_table: auth_def.session_table.clone(),
+        permissions_table: auth_def.permissions_table.clone(),
+        roles_table: auth_def.roles_table.clone(),
+        role_permissions_table: auth_def.role_permissions_table.clone(),
+        audit_table: auth_def.audit_table.clone(),
+        audit_chain: auth_def.audit_chain,
+        admin_path: auth_def.admin_path.clone(),
+        admin_permission: auth_def.admin_permission.clone(),
+        admin_role: auth_def.admin_role.clone(),
+        login_rate_limit: zelyra_ast::ApiRateLimit {
+            requests: 5,
+            window_seconds: 900,
+        },
+        login_block_seconds: 60,
+        reset_tokens_table: None,
+        reset_rate_limits_table: None,
+        reset_rate_limit: zelyra_web::DEFAULT_RESET_RATE_LIMIT,
+        reset_block_seconds: 60,
+        mfa_table: None,
+        mfa_recovery_table: None,
+        schema: schema.clone(),
+        csrf: CsrfProtection::new("storage-lifecycle-test-csrf"),
+    };
+
+    let cleanup = "DROP TABLE IF EXISTS storage_audit; DROP TABLE IF EXISTS storage_sessions; DROP TABLE IF EXISTS storage_permissions; DROP TABLE IF EXISTS storage_memberships; DROP TABLE IF EXISTS storage_users; DROP TABLE IF EXISTS files;";
+    let apply = |sql: &str| {
+        if postgres {
+            apply_postgres(&database_url, sql).unwrap();
+        } else {
+            apply_mariadb(&database_url, sql).unwrap();
+        }
+    };
+    apply(cleanup);
+    apply(&schema.create_sql());
+    apply(
+        "INSERT INTO storage_users (id,active) VALUES (1,true),(2,true);
+         INSERT INTO storage_memberships (user_id,tenant_id,active) VALUES (1,11,true),(2,11,true);
+         INSERT INTO storage_permissions (user_id,tenant_id,permission) VALUES
+            (1,11,'storage.retention.view'),
+            (1,11,'storage.accounts.view'),
+            (1,11,'storage.accounts.manage'),
+            (1,11,'storage.versions.restore');",
+    );
+    for (user_id, token) in [(1_i64, "storage-user-one"), (2_i64, "storage-user-two")] {
+        let token_hash = format!("{:x}", blake2::Blake2s256::digest(token.as_bytes()));
+        apply(&format!(
+            "INSERT INTO storage_sessions (user_id,token_hash,expires_at) VALUES ({user_id},'{token_hash}','2099-01-01 00:00:00');"
+        ));
+    }
+
+    let versions = vec![
+        S3FileVersion {
+            object: S3FileObjectKind::Content,
+            version_id: "content-v1".into(),
+            last_modified: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+            size_bytes: Some(12),
+            is_latest: false,
+            is_delete_marker: false,
+        },
+        S3FileVersion {
+            object: S3FileObjectKind::Manifest,
+            version_id: "manifest-v1".into(),
+            last_modified: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+            size_bytes: Some(90),
+            is_latest: false,
+            is_delete_marker: false,
+        },
+    ];
+    let mut statuses = HashMap::new();
+    for version in &versions {
+        statuses.insert(
+            (format!("{:?}", version.object), version.version_id.clone()),
+            S3ObjectVersionLockStatus {
+                version_id: version.version_id.clone(),
+                retention: None,
+                legal_hold: false,
+            },
+        );
+    }
+    let backend = Arc::new(RetentionRouteBackend {
+        versions,
+        statuses: Mutex::new(statuses),
+        ..Default::default()
+    });
+    let mut registry = TenantStorageRegistry::default();
+    registry
+        .register_with_info(
+            TenantStorageAccountInfo {
+                tenant_id: 11,
+                backend_kind: "s3".into(),
+                provider_label: Some("wasabi".into()),
+                location: Some("eu-central-1".into()),
+                operator: Some("Wasabi".into()),
+                quota_bytes: Some(10_737_418_240),
+                active: true,
+                capabilities: zelyra_web::file_storage::FileStorageCapabilities {
+                    metadata: true,
+                    listing: true,
+                    versioning: true,
+                    ..Default::default()
+                },
+            },
+            Arc::clone(&backend) as Arc<dyn zelyra_web::file_storage::FileStorageBackend>,
+        )
+        .unwrap();
+    let storage = UploadStorageConfig::TenantAccounts(Arc::new(registry));
+    let mut routes = file_retention_admin::api_routes(
+        &program,
+        Some(&auth),
+        Some(database_url.clone()),
+        None,
+        Some(&storage),
+    );
+    routes.extend(storage_accounts_admin::api_routes(
+        &program,
+        Some(&auth),
+        Some(database_url.clone()),
+        None,
+        Some(&storage),
+    ));
+    let app =
+        zelyra_web::WebApp::with_database_url(Vec::new(), Vec::new(), Some(database_url.clone()))
+            .with_auth_route(auth)
+            .with_apis(routes)
+            .with_upload_storage_config(storage.clone())
+            .with_database_capability(true);
+
+    let req = |method: &str, path: &str, body: &str, token: &str, tenant: i64| {
+        let query = format!("{path}?tenant_id={tenant}");
+        zelyra_web::Request {
+            method: method.to_owned(),
+            target: query,
+            path: path.to_owned(),
+            headers: HashMap::from([
+                ("host".into(), "localhost".into()),
+                ("cookie".into(), format!("zelyra_session={token}")),
+                ("origin".into(), "http://localhost".into()),
+            ]),
+            body: body.to_owned(),
+            remote_addr: None,
+        }
+    };
+
+    assert_eq!(
+        app.dispatch(&req(
+            "GET",
+            storage_accounts_admin::STORAGE_ACCOUNT_PATH,
+            "",
+            "storage-user-two",
+            11
+        ))
+        .status,
+        403
+    );
+    assert_eq!(
+        app.dispatch(&req(
+            "GET",
+            storage_accounts_admin::STORAGE_ACCOUNT_PATH,
+            "",
+            "storage-user-one",
+            22
+        ))
+        .status,
+        403
+    );
+    let account_resp = app.dispatch(&req(
+        "GET",
+        storage_accounts_admin::STORAGE_ACCOUNT_PATH,
+        "",
+        "storage-user-one",
+        11,
+    ));
+    assert_eq!(account_resp.status, 200, "{}", account_resp.body);
+    let account_json: serde_json::Value = serde_json::from_str(&account_resp.body).unwrap();
+    assert_eq!(account_json["providerLabel"], "wasabi");
+    assert_eq!(account_json["active"], true);
+
+    let preview = app.dispatch(&req(
+        "GET",
+        "/__zelyra/storage/files/550e8400-e29b-41d4-a716-446655440000/retention",
+        "",
+        "storage-user-one",
+        11,
+    ));
+    assert_eq!(preview.status, 200);
+    let preview_json: serde_json::Value = serde_json::from_str(&preview.body).unwrap();
+    let fingerprint = preview_json["fingerprint"].as_str().unwrap();
+
+    let stale_restore = app.dispatch(&req(
+        "POST",
+        "/__zelyra/storage/files/550e8400-e29b-41d4-a716-446655440000/versions/restore",
+        &format!(
+            r#"{{"preview_fingerprint":"{}","content_version_id":"content-v1","manifest_version_id":"manifest-v1"}}"#,
+            "0".repeat(64)
+        ),
+        "storage-user-one",
+        11,
+    ));
+    assert_eq!(stale_restore.status, 409);
+    assert!(backend.restore_calls.lock().unwrap().is_empty());
+
+    let restore_ok = app.dispatch(&req(
+        "POST",
+        "/__zelyra/storage/files/550e8400-e29b-41d4-a716-446655440000/versions/restore",
+        &format!(
+            r#"{{"preview_fingerprint":"{fingerprint}","content_version_id":"content-v1","manifest_version_id":"manifest-v1"}}"#
+        ),
+        "storage-user-one",
+        11,
+    ));
+    assert_eq!(restore_ok.status, 200, "{}", restore_ok.body);
+    assert_eq!(backend.restore_calls.lock().unwrap().len(), 1);
+
+    let deactivate = app.dispatch(&req(
+        "POST",
+        storage_accounts_admin::STORAGE_ACCOUNT_STATUS_PATH,
+        r#"{"active":false,"reason":"scheduled key rotation"}"#,
+        "storage-user-one",
+        11,
+    ));
+    assert_eq!(deactivate.status, 200, "{}", deactivate.body);
+    assert!(
+        storage.open_for_tenant(11).is_err(),
+        "deactivated account must fail immediately for existing sessions"
+    );
+
+    let audit_counts = zelyra_database::execute_query(
+        &database_url,
+        "SELECT COUNT(*) FROM storage_audit WHERE event IN ('storage.account.viewed','storage.versions.restored','storage.account.deactivated')",
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(audit_counts.rows[0][0], "3");
+
+    apply("DROP TABLE storage_audit;");
+    let reactivate_without_audit = app.dispatch(&req(
+        "POST",
+        storage_accounts_admin::STORAGE_ACCOUNT_STATUS_PATH,
+        r#"{"active":true,"reason":"attempt without audit"}"#,
+        "storage-user-one",
+        11,
+    ));
+    assert_eq!(reactivate_without_audit.status, 503);
+    assert!(
+        storage.open_for_tenant(11).is_err(),
+        "audit failure must keep account deactivated"
+    );
 
     apply(cleanup);
 }

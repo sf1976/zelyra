@@ -365,7 +365,7 @@ fn requested_action(request: &ApplyRequest) -> Result<RequestedAction, ()> {
     }
 }
 
-fn all_versions(
+pub(super) fn all_versions(
     backend: &dyn zelyra_web::file_storage::FileStorageBackend,
     tenant_id: i64,
     file_ref: &str,
@@ -393,7 +393,7 @@ fn all_versions(
     Ok(versions)
 }
 
-fn version_fingerprint(
+pub(super) fn version_fingerprint(
     versions: &[S3FileVersion],
     lock_states: &[(S3FileObjectKind, &str, S3ObjectVersionLockStatus)],
 ) -> String {
@@ -433,7 +433,7 @@ fn version_fingerprint(
     format!("{:x}", digest.finalize())
 }
 
-fn valid_file_ref(file_ref: &str) -> bool {
+pub(super) fn valid_file_ref(file_ref: &str) -> bool {
     file_ref.len() == 36
         && file_ref
             .bytes()
@@ -458,7 +458,7 @@ fn retention_mode_name(mode: S3RetentionMode) -> &'static str {
     }
 }
 
-fn record_audit(
+pub(super) fn record_audit(
     database_url: &str,
     audit_table: &str,
     audit_chain: bool,
@@ -485,14 +485,14 @@ fn record_audit(
     true
 }
 
-fn unavailable() -> Response {
+pub(super) fn unavailable() -> Response {
     no_store(Response::json(
         503,
         r#"{"error":"storage retention is temporarily unavailable"}"#,
     ))
 }
 
-fn no_store(mut response: Response) -> Response {
+pub(super) fn no_store(mut response: Response) -> Response {
     response
         .headers
         .push(("Cache-Control".into(), "no-store".into()));

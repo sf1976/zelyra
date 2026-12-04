@@ -2806,3 +2806,11 @@ the reservation. Live MariaDB and PostgreSQL acceptance verifies one message
 per committed booking, no duplicate on idempotent retry, and rollback of the
 outbox row with the business transaction. Cancellation/reminder mail and the
 rest of the calendar gate remain open.
+
+**1.9.7 storage lifecycle (`storage-lifecycle`):** Tenant storage accounts now
+support `provider_label`, `location`, `operator`, `quota_bytes`, and `active`
+with operator templates for Wasabi S3, Google Drive, and Microsoft OneDrive.
+Permission- and audit-gated routes (`/__zelyra/storage/account`, `/status`, and
+`/versions/restore`), the persistent `_zelyra_storage_transfers` journal with
+`zelyra files transfers setup|list|recover`, and S3 version restoration without
+bypassing Object Lock are verified on MariaDB and PostgreSQL.
