@@ -225,6 +225,7 @@ pub(crate) fn deliver_outbox_message(
         Some("mailjet_api") => {
             return deliver_api_message(
                 ApiMailContent {
+                    event_id,
                     to,
                     subject,
                     text_body,
@@ -239,6 +240,7 @@ pub(crate) fn deliver_outbox_message(
         Some("mandrill_api") => {
             return deliver_api_message(
                 ApiMailContent {
+                    event_id,
                     to,
                     subject,
                     text_body,
@@ -299,6 +301,7 @@ enum ApiProvider {
 }
 
 struct ApiMailContent<'a> {
+    event_id: &'a str,
     to: &'a str,
     subject: &'a str,
     text_body: &'a str,
@@ -312,6 +315,15 @@ fn deliver_api_message(
     host_services: &dyn HostServices,
     provider: ApiProvider,
 ) -> Result<(), &'static str> {
+    if content.event_id.is_empty()
+        || content.event_id.len() > 64
+        || !content
+            .event_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err("mail outbox event ID is invalid");
+    }
     let from = mail
         .from
         .as_deref()
@@ -368,6 +380,7 @@ fn deliver_api_message(
                 serde_json::Value::Array(vec![recipient.into()]),
             );
             message.insert("Subject".into(), serde_json::json!(content.subject));
+            message.insert("CustomID".into(), serde_json::json!(content.event_id));
             message.insert("TextPart".into(), serde_json::json!(content.text_body));
             if let Some(html) = content.html_body {
                 message.insert("HTMLPart".into(), serde_json::json!(html));
@@ -416,6 +429,10 @@ fn deliver_api_message(
                 serde_json::Value::Array(vec![recipient.into()]),
             );
             message.insert("subject".into(), serde_json::json!(content.subject));
+            message.insert(
+                "metadata".into(),
+                serde_json::json!({"zelyra_outbox_event_id": content.event_id}),
+            );
             message.insert("text".into(), serde_json::json!(content.text_body));
             if let Some(html) = content.html_body {
                 message.insert("html".into(), serde_json::json!(html));
@@ -705,6 +722,7 @@ mod tests {
         }];
         deliver_api_message(
             ApiMailContent {
+                event_id: "mailjet-event-123",
                 to: "Customer <customer@example.test>",
                 subject: "Invoice 12",
                 text_body: "Invoice attached",
@@ -737,6 +755,7 @@ mod tests {
         assert_eq!(message["To"][0]["Name"], "Customer");
         assert_eq!(message["TextPart"], "Invoice attached");
         assert_eq!(message["HTMLPart"], "<p>Invoice attached</p>");
+        assert_eq!(message["CustomID"], "mailjet-event-123");
         assert_eq!(message["Attachments"][0]["Filename"], "invoice.pdf");
         assert_eq!(
             message["Attachments"][0]["Base64Content"],
@@ -753,6 +772,7 @@ mod tests {
         let mail = account_mail("mandrill_api");
         deliver_api_message(
             ApiMailContent {
+                event_id: "mandrill-event-123",
                 to: "customer@example.test",
                 subject: "Status",
                 text_body: "Text",
@@ -773,6 +793,10 @@ mod tests {
         assert_eq!(payload["key"], "mandrill-secret");
         assert_eq!(payload["message"]["from_email"], "billing@example.test");
         assert_eq!(payload["message"]["from_name"], "Billing");
+        assert_eq!(
+            payload["message"]["metadata"]["zelyra_outbox_event_id"],
+            "mandrill-event-123"
+        );
         assert_eq!(payload["message"]["to"][0]["type"], "to");
 
         let rejected = ApiTestHost {
@@ -783,6 +807,7 @@ mod tests {
         assert_eq!(
             deliver_api_message(
                 ApiMailContent {
+                    event_id: "mandrill-event-123",
                     to: "customer@example.test",
                     subject: "Status",
                     text_body: "Text",
@@ -795,6 +820,29 @@ mod tests {
             ),
             Err("mail provider rejected the message")
         );
+    }
+
+    #[test]
+    fn provider_api_rejects_an_invalid_outbox_correlation_id_before_sending() {
+        let host = api_test_host(r#"[{"email":"customer@example.test","status":"queued"}]"#);
+        let mail = account_mail("mandrill_api");
+        assert_eq!(
+            deliver_api_message(
+                ApiMailContent {
+                    event_id: "contains spaces",
+                    to: "customer@example.test",
+                    subject: "Status",
+                    text_body: "Text",
+                    html_body: None,
+                    attachments: &[],
+                },
+                &mail,
+                &host,
+                ApiProvider::Mandrill,
+            ),
+            Err("mail outbox event ID is invalid")
+        );
+        assert!(host.request.lock().unwrap().is_none());
     }
 
     #[test]

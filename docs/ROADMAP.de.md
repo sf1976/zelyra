@@ -173,7 +173,10 @@ eine pauschale DSGVO-Konformität wird nicht zugesagt.
 Transactional v1.4 verwenden nun dieselbe Mandantenkonten-Konfiguration und
 den Public-only-Hosttransport. Anbieterantworten sind begrenzt, Fehlerdetails
 redigiert. Mocktests prüfen unterschiedliche Anbieter für zwei verifizierte
-Mandanten, ohne Anbieter zu kontaktieren. Ein datenbankgestützter HTTP-
+Mandanten, ohne Anbieter zu kontaktieren. API-Anfragen übertragen außerdem die
+opake Outbox-Ereignis-ID als Mailjet-`CustomID` oder Mandrill-Metadatum zur
+späteren Korrelation; Mocktests prüfen diese Request-Felder. Webhook-Ereignisse
+werden weiterhin nicht verarbeitet. Ein datenbankgestützter HTTP-
 Abnahmetest besteht lokal mit MariaDB 11.4.13 und PostgreSQL 16.15: Er prüft
 mandantenspezifische Rollen und sofortigen Widerruf, Ablehnung vor dem Einreihen,
 die Auswahl zwischen zwei Konten eines Mandanten, ein anderes Konto für einen

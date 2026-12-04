@@ -180,6 +180,12 @@ private account file and are redacted from debug output. The worker uses the
 public-only HTTPS transport, validates certificates, disables proxies and
 redirects, applies a 10-second timeout, and caps response bodies at 32 KiB.
 Provider error bodies and credentials are not copied into application errors.
+Each API send also carries the opaque Zelyra outbox event ID as Mailjet
+`CustomID` or the Mandrill `metadata.zelyra_outbox_event_id` field. This
+provider-side correlation value contains no message payload and does not itself
+mark recipient delivery. See the provider documentation for
+[Mailjet custom IDs](https://dev.mailjet.com/docs/email-api/send-api-v31/tag-email-messages)
+and [Mailchimp Transactional metadata](https://mailchimp.com/developer/transactional/docs/tags-metadata/).
 
 These adapters currently treat the provider's successful acceptance response
 as a successful outbox attempt. A later bounce or final recipient delivery is

@@ -158,7 +158,10 @@ remains open; no blanket GDPR compliance is claimed.
 Mailchimp Transactional v1.4 now share the tenant account configuration and
 public-only host transport. Provider responses are bounded and failure details
 are redacted. Mock tests verify distinct provider selection for two trusted
-tenants without contacting providers. A database-backed HTTP acceptance test
+tenants without contacting providers. API requests also carry the opaque
+outbox event ID as Mailjet `CustomID` or Mandrill metadata for future
+correlation; mocked tests verify the request fields. Webhook event ingestion
+remains open. A database-backed HTTP acceptance test
 now passes locally on MariaDB 11.4.13 and PostgreSQL 16.15: it checks
 tenant-specific role grants and immediate revocation, denial before enqueue,
 selection between two accounts for one tenant, a distinct account for a second

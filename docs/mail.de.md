@@ -188,6 +188,12 @@ Worker verwendet den Public-only-HTTPS-Transport, prüft Zertifikate, schaltet
 Proxys und Weiterleitungen ab, setzt ein Timeout von 10 Sekunden und begrenzt
 Antworten auf 32 KiB. Anbieterfehlertexte und Zugangsdaten werden nicht in
 Anwendungsfehler übernommen.
+Jeder API-Versand überträgt außerdem die opake Zelyra-Outbox-Ereignis-ID als
+Mailjet-`CustomID` oder im Mandrill-Feld
+`metadata.zelyra_outbox_event_id`. Dieser Zuordnungswert enthält keine
+Nachrichten-Payload und bestätigt selbst keine Empfängerzustellung. Siehe die
+Anbieterdokumentation zu [Mailjet Custom IDs](https://dev.mailjet.com/docs/email-api/send-api-v31/tag-email-messages)
+und [Mailchimp-Transactional-Metadaten](https://mailchimp.com/developer/transactional/docs/tags-metadata/).
 
 Aktuell gilt eine erfolgreiche Annahmeantwort des Anbieters als erfolgreicher
 Outbox-Versuch. Daraus wird keine spätere Zustellung oder Bounce abgeleitet.
