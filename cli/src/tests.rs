@@ -1,5 +1,190 @@
 use super::*;
 
+#[derive(Debug, Default)]
+struct RetentionRouteBackend {
+    versions: Vec<zelyra_web::file_storage::S3FileVersion>,
+    statuses: Mutex<HashMap<(String, String), zelyra_web::file_storage::S3ObjectVersionLockStatus>>,
+    writes: Mutex<Vec<String>>,
+    list_calls: Mutex<usize>,
+}
+
+impl zelyra_web::file_storage::FileStorageBackend for RetentionRouteBackend {
+    fn capabilities(&self) -> zelyra_web::file_storage::FileStorageCapabilities {
+        zelyra_web::file_storage::FileStorageCapabilities {
+            metadata: true,
+            listing: true,
+            versioning: true,
+            immutable_retention: false,
+            ..Default::default()
+        }
+    }
+
+    fn list_file_versions(
+        &self,
+        _tenant_id: i64,
+        _file_ref: &str,
+        after: Option<&str>,
+        _limit: usize,
+    ) -> Result<
+        zelyra_web::file_storage::S3FileVersionPage,
+        zelyra_web::file_storage::FileStorageError,
+    > {
+        *self.list_calls.lock().unwrap() += 1;
+        if after.is_some() {
+            return Err(zelyra_web::file_storage::FileStorageError(
+                "unexpected version cursor".into(),
+            ));
+        }
+        Ok(zelyra_web::file_storage::S3FileVersionPage {
+            versions: self.versions.clone(),
+            next_cursor: None,
+        })
+    }
+
+    fn file_object_lock_status(
+        &self,
+        _tenant_id: i64,
+        _file_ref: &str,
+        object: zelyra_web::file_storage::S3FileObjectKind,
+        version_id: &str,
+    ) -> Result<
+        zelyra_web::file_storage::S3ObjectVersionLockStatus,
+        zelyra_web::file_storage::FileStorageError,
+    > {
+        self.statuses
+            .lock()
+            .unwrap()
+            .get(&(format!("{object:?}"), version_id.to_owned()))
+            .cloned()
+            .ok_or_else(|| zelyra_web::file_storage::FileStorageError("unknown version".into()))
+    }
+
+    fn set_file_object_retention(
+        &self,
+        _tenant_id: i64,
+        _file_ref: &str,
+        object: zelyra_web::file_storage::S3FileObjectKind,
+        version_id: &str,
+        retention: zelyra_web::file_storage::S3ObjectRetention,
+    ) -> Result<
+        zelyra_web::file_storage::S3ObjectRetention,
+        zelyra_web::file_storage::FileStorageError,
+    > {
+        self.writes
+            .lock()
+            .unwrap()
+            .push(format!("retention:{object:?}:{version_id}"));
+        let mut statuses = self.statuses.lock().unwrap();
+        let status = statuses
+            .get_mut(&(format!("{object:?}"), version_id.to_owned()))
+            .ok_or_else(|| zelyra_web::file_storage::FileStorageError("unknown version".into()))?;
+        status.retention = Some(retention.clone());
+        Ok(retention)
+    }
+
+    fn set_file_object_legal_hold(
+        &self,
+        _tenant_id: i64,
+        _file_ref: &str,
+        object: zelyra_web::file_storage::S3FileObjectKind,
+        version_id: &str,
+        enabled: bool,
+    ) -> Result<bool, zelyra_web::file_storage::FileStorageError> {
+        self.writes
+            .lock()
+            .unwrap()
+            .push(format!("legal-hold:{object:?}:{version_id}"));
+        let mut statuses = self.statuses.lock().unwrap();
+        let status = statuses
+            .get_mut(&(format!("{object:?}"), version_id.to_owned()))
+            .ok_or_else(|| zelyra_web::file_storage::FileStorageError("unknown version".into()))?;
+        status.legal_hold = enabled;
+        Ok(enabled)
+    }
+
+    fn stage_upload(
+        &self,
+        _tenant_id: i64,
+        _reader: &mut dyn Read,
+        _max_size_bytes: u64,
+        _allowed_types: &[String],
+    ) -> Result<
+        Box<dyn zelyra_web::file_storage::StagedFileUpload>,
+        zelyra_web::file_storage::FileStorageError,
+    > {
+        Err(zelyra_web::file_storage::FileStorageError(
+            "unsupported in route test".into(),
+        ))
+    }
+
+    fn open_verified_upload(
+        &self,
+        _tenant_id: i64,
+        _file_ref: &str,
+        _max_size_bytes: u64,
+    ) -> Result<
+        Box<dyn zelyra_web::file_storage::VerifiedFileStream>,
+        zelyra_web::file_storage::FileStorageError,
+    > {
+        Err(zelyra_web::file_storage::FileStorageError(
+            "unsupported in route test".into(),
+        ))
+    }
+
+    fn remove_upload(
+        &self,
+        _tenant_id: i64,
+        _file_ref: &str,
+    ) -> Result<(), zelyra_web::file_storage::FileStorageError> {
+        Err(zelyra_web::file_storage::FileStorageError(
+            "unsupported in route test".into(),
+        ))
+    }
+}
+
+fn retention_test_app(
+    database_url: &str,
+    program: &Program,
+    auth: &AuthRoute,
+    backend: Arc<RetentionRouteBackend>,
+) -> zelyra_web::WebApp {
+    let storage = zelyra_web::file_storage::UploadStorageConfig::Backend(backend);
+    let routes = file_retention_admin::api_routes(
+        program,
+        Some(auth),
+        Some(database_url.to_owned()),
+        None,
+        Some(&storage),
+    );
+    zelyra_web::WebApp::with_database_url(Vec::new(), Vec::new(), Some(database_url.to_owned()))
+        .with_auth_route(auth.clone())
+        .with_apis(routes)
+        .with_upload_storage_config(storage)
+        .with_database_capability(true)
+}
+
+fn retention_request(
+    method: &str,
+    body: &str,
+    user_token: &str,
+    tenant_id: i64,
+) -> zelyra_web::Request {
+    let path = "/__zelyra/storage/files/550e8400-e29b-41d4-a716-446655440000/retention".to_owned();
+    let query = format!("{path}?tenant_id={tenant_id}");
+    zelyra_web::Request {
+        method: method.to_owned(),
+        target: query,
+        path,
+        headers: HashMap::from([
+            ("host".into(), "localhost".into()),
+            ("cookie".into(), format!("zelyra_session={user_token}")),
+            ("origin".into(), "http://localhost".into()),
+        ]),
+        body: body.to_owned(),
+        remote_addr: None,
+    }
+}
+
 #[test]
 fn file_retention_routes_require_tenant_scope_audit_database_and_storage() {
     let program = parse(
@@ -89,6 +274,258 @@ fn file_retention_routes_require_tenant_scope_audit_database_and_storage() {
         None,
     )
     .is_empty());
+}
+
+#[test]
+#[ignore = "requires disposable MariaDB/PostgreSQL database zelyra_auth_cli197_test"]
+fn file_retention_http_dispatch_checks_session_tenant_permission_preview_and_audit() {
+    use blake2::Digest;
+    use chrono::{TimeZone, Utc};
+    use zelyra_web::file_storage::{S3FileObjectKind, S3FileVersion, S3ObjectVersionLockStatus};
+
+    let database_url =
+        std::env::var("ZELYRA_TEST_DATABASE_URL").expect("set disposable MariaDB/PostgreSQL URL");
+    let parsed_url = url::Url::parse(&database_url).unwrap();
+    assert_eq!(parsed_url.path(), "/zelyra_auth_cli197_test");
+    assert!(matches!(
+        parsed_url.scheme(),
+        "mariadb" | "mysql" | "postgres" | "postgresql"
+    ));
+    let postgres = zelyra_database::is_postgres_url(&database_url);
+    let engine = if postgres { "postgres" } else { "mariadb" };
+    let source = format!(
+        r#"
+        database Main {{ engine: {engine} }}
+        auth retention_users {{
+            table: retention_users
+            sessions: retention_sessions
+            memberships: retention_memberships
+            permissions: retention_permissions
+            audit: retention_audit
+        }}
+        table retention_users {{
+            id: Id primary auto
+            active: Bool required
+        }}
+        table retention_memberships {{
+            id: Id primary auto
+            user_id: Id required
+            tenant_id: Id required
+            active: Bool required
+        }}
+        table retention_permissions {{
+            id: Id primary auto
+            user_id: Id required
+            tenant_id: Id?
+            permission: String(100) required
+        }}
+        table retention_sessions {{
+            id: Id primary auto
+            user_id: Id required
+            token_hash: String(64) required
+            expires_at: Timestamp required
+        }}
+        table retention_audit {{
+            id: Id primary auto
+            actor_user_id: Int?
+            event: String(100) required
+            target_user_id: Int?
+            details: String(1000) required
+            created_at: Timestamp default now
+        }}
+        table files scoped by tenant_id: Id {{
+            id: Id primary auto
+            tenant_id: Id required
+        }}
+        fn main() {{}}
+    "#
+    );
+    let program = parse(&lex(&source).unwrap()).unwrap();
+    let schema = build_schema(&program).unwrap();
+    let auth_def = program.auth.first().unwrap();
+    let auth = AuthRoute {
+        table: auth_def.table.clone(),
+        login_enabled_column: auth_def.login_enabled_column.clone(),
+        membership_table: auth_def.membership_table.clone(),
+        delegated_access_table: auth_def.delegated_access_table.clone(),
+        tenant_owner_table: auth_def.tenant_owner_table.clone(),
+        tenant_owner_column: auth_def.tenant_owner_column.clone(),
+        session_table: auth_def.session_table.clone(),
+        permissions_table: auth_def.permissions_table.clone(),
+        roles_table: auth_def.roles_table.clone(),
+        role_permissions_table: auth_def.role_permissions_table.clone(),
+        audit_table: auth_def.audit_table.clone(),
+        audit_chain: auth_def.audit_chain,
+        admin_path: auth_def.admin_path.clone(),
+        admin_permission: auth_def.admin_permission.clone(),
+        admin_role: auth_def.admin_role.clone(),
+        login_rate_limit: zelyra_ast::ApiRateLimit {
+            requests: 5,
+            window_seconds: 900,
+        },
+        login_block_seconds: 60,
+        reset_tokens_table: None,
+        reset_rate_limits_table: None,
+        reset_rate_limit: zelyra_web::DEFAULT_RESET_RATE_LIMIT,
+        reset_block_seconds: 60,
+        mfa_table: None,
+        mfa_recovery_table: None,
+        schema: schema.clone(),
+        csrf: CsrfProtection::new("retention-route-test-csrf"),
+    };
+
+    let cleanup = "DROP TABLE IF EXISTS retention_audit; DROP TABLE IF EXISTS retention_sessions; DROP TABLE IF EXISTS retention_permissions; DROP TABLE IF EXISTS retention_memberships; DROP TABLE IF EXISTS retention_users; DROP TABLE IF EXISTS files;";
+    let apply = |sql: &str| {
+        if postgres {
+            apply_postgres(&database_url, sql).unwrap();
+        } else {
+            apply_mariadb(&database_url, sql).unwrap();
+        }
+    };
+    apply(cleanup);
+    apply(&schema.create_sql());
+    apply(
+        "INSERT INTO retention_users (id,active) VALUES (1,true),(2,true);
+         INSERT INTO retention_memberships (user_id,tenant_id,active) VALUES (1,11,true),(2,11,true);
+         INSERT INTO retention_permissions (user_id,tenant_id,permission) VALUES (1,11,'storage.retention.view'),(1,11,'storage.retention.apply');",
+    );
+    for (user_id, token) in [(1_i64, "retention-user-one"), (2_i64, "retention-user-two")] {
+        let token_hash = format!("{:x}", blake2::Blake2s256::digest(token.as_bytes()));
+        let sql = format!(
+            "INSERT INTO retention_sessions (user_id,token_hash,expires_at) VALUES ({user_id},'{token_hash}','2099-01-01 00:00:00');"
+        );
+        apply(&sql);
+    }
+
+    let versions = vec![
+        S3FileVersion {
+            object: S3FileObjectKind::Content,
+            version_id: "content-v1".into(),
+            last_modified: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+            size_bytes: Some(12),
+            is_latest: true,
+            is_delete_marker: false,
+        },
+        S3FileVersion {
+            object: S3FileObjectKind::Manifest,
+            version_id: "manifest-v1".into(),
+            last_modified: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+            size_bytes: Some(90),
+            is_latest: true,
+            is_delete_marker: false,
+        },
+    ];
+    let mut statuses = HashMap::new();
+    for version in &versions {
+        statuses.insert(
+            (format!("{:?}", version.object), version.version_id.clone()),
+            S3ObjectVersionLockStatus {
+                version_id: version.version_id.clone(),
+                retention: None,
+                legal_hold: false,
+            },
+        );
+    }
+    let backend = Arc::new(RetentionRouteBackend {
+        versions,
+        statuses: Mutex::new(statuses),
+        ..Default::default()
+    });
+    let app = retention_test_app(&database_url, &program, &auth, Arc::clone(&backend));
+
+    let denied = app.dispatch(&retention_request("GET", "", "retention-user-two", 11));
+    assert_eq!(denied.status, 403, "membership alone must not grant access");
+    let foreign_tenant = app.dispatch(&retention_request("GET", "", "retention-user-one", 22));
+    assert_eq!(
+        foreign_tenant.status, 403,
+        "a foreign tenant must be rejected"
+    );
+    assert!(backend.writes.lock().unwrap().is_empty());
+
+    let preview = app.dispatch(&retention_request("GET", "", "retention-user-one", 11));
+    assert_eq!(
+        preview.status, 200,
+        "authorized preview must succeed: {}",
+        preview.body
+    );
+    let preview_json: serde_json::Value = serde_json::from_str(&preview.body).unwrap();
+    let fingerprint = preview_json["fingerprint"].as_str().unwrap();
+    assert_eq!(preview_json["objects"].as_array().unwrap().len(), 2);
+    let preview_audits = zelyra_database::execute_query(
+        &database_url,
+        "SELECT COUNT(*) FROM retention_audit WHERE event = 'storage.retention.preview' AND actor_user_id = 1",
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(preview_audits.rows[0][0], "1");
+
+    backend
+        .statuses
+        .lock()
+        .unwrap()
+        .get_mut(&("Content".into(), "content-v1".into()))
+        .unwrap()
+        .legal_hold = true;
+    let stale_body = format!(
+        r#"{{"preview_fingerprint":"{fingerprint}","mode":"GOVERNANCE","retain_until":"2099-01-01T00:00:00Z"}}"#
+    );
+    let stale = app.dispatch(&retention_request(
+        "POST",
+        &stale_body,
+        "retention-user-one",
+        11,
+    ));
+    assert_eq!(
+        stale.status, 409,
+        "changed provider state must invalidate confirmation"
+    );
+    assert!(backend.writes.lock().unwrap().is_empty());
+
+    backend
+        .statuses
+        .lock()
+        .unwrap()
+        .get_mut(&("Content".into(), "content-v1".into()))
+        .unwrap()
+        .legal_hold = false;
+    let current_preview = app.dispatch(&retention_request("GET", "", "retention-user-one", 11));
+    let current_fingerprint: serde_json::Value =
+        serde_json::from_str(&current_preview.body).unwrap();
+    let current_fingerprint = current_fingerprint["fingerprint"].as_str().unwrap();
+    let apply_body = format!(
+        r#"{{"preview_fingerprint":"{current_fingerprint}","mode":"GOVERNANCE","retain_until":"2099-01-01T00:00:00Z"}}"#
+    );
+    let applied = app.dispatch(&retention_request(
+        "POST",
+        &apply_body,
+        "retention-user-one",
+        11,
+    ));
+    assert_eq!(
+        applied.status, 200,
+        "confirmed provider update must succeed: {}",
+        applied.body
+    );
+    assert_eq!(backend.writes.lock().unwrap().len(), 2);
+
+    let latest_preview = app.dispatch(&retention_request("GET", "", "retention-user-one", 11));
+    let latest_fingerprint: serde_json::Value = serde_json::from_str(&latest_preview.body).unwrap();
+    apply("DROP TABLE retention_audit;");
+    let before_audit_failure = backend.writes.lock().unwrap().len();
+    let unaudited_body = format!(
+        r#"{{"preview_fingerprint":"{}","legal_hold":true}}"#,
+        latest_fingerprint["fingerprint"].as_str().unwrap()
+    );
+    let audit_failure = app.dispatch(&retention_request(
+        "POST",
+        &unaudited_body,
+        "retention-user-one",
+        11,
+    ));
+    assert_eq!(audit_failure.status, 503);
+    assert_eq!(backend.writes.lock().unwrap().len(), before_audit_failure);
+
+    apply(cleanup);
 }
 
 #[test]
