@@ -57,7 +57,11 @@ pub fn compile(program: &MirProgram, entry_name: &str) -> Result<BytecodeProgram
                     | "Database"
                     | "Database(read)"
                     | "Database(write)"
-            )
+            ) && !(capability.starts_with("Email(")
+                && zelyra_runtime::project_grants_capability(
+                    &HashSet::from([capability.clone()]),
+                    "Email",
+                ))
         }) {
             return Err(vec![bytecode_error(
                 "bytecode backend does not support one or more declared capabilities",
@@ -1909,19 +1913,26 @@ impl FunctionCompiler<'_> {
                             },
                         )),
                         MirExpressionKind::Call { name, args, .. }
-                            if name == "mail_queue" && matches!(args.len(), 3..=6) =>
+                            if (name == "mail_queue" && matches!(args.len(), 3..=6))
+                                || (name == "mail_queue_account"
+                                    && matches!(args.len(), 4..=7)) =>
                         {
+                            let account_selected = name == "mail_queue_account";
                             if !args.iter().all(|argument| {
                                 is_pure_mail_mir_expression(self.program, *argument)
                             }) {
                                 return Err(vec![bytecode_error(
-                                    "bytecode mail_queue arguments must be pure expressions",
+                                    "bytecode mail queue arguments must be pure expressions",
                                     expression.span,
                                 )]);
                             }
                             self.emit(
                                 BytecodeOp::HostCallPreflight {
-                                    name: "mail_queue".into(),
+                                    name: if account_selected {
+                                        "mail_queue_account".into()
+                                    } else {
+                                        "mail_queue".into()
+                                    },
                                     arguments: 0,
                                 },
                                 expression.span,
@@ -1948,11 +1959,12 @@ impl FunctionCompiler<'_> {
                                 arguments: args.len(),
                                 argument_spans,
                                 call_span: expression.span,
+                                account_selected,
                             });
                         }
                         _ => {
                             return Err(vec![bytecode_error(
-                                "bytecode v21 transactions support SQL statements and 3-to-6-argument mail_queue calls",
+                                "bytecode transactions support SQL statements, mail_queue, and mail_queue_account calls with their checked arities",
                                 expression.span,
                             )]);
                         }

@@ -564,8 +564,12 @@ impl Writer {
                             arguments,
                             argument_spans,
                             call_span,
+                            account_selected,
                         } => {
-                            if argument_spans.len() != *arguments || !matches!(arguments, 3..=6) {
+                            let argument_offset = usize::from(*account_selected);
+                            if argument_spans.len() != *arguments
+                                || !(3 + argument_offset..=6 + argument_offset).contains(arguments)
+                            {
                                 return Err(error(
                                     "invalid bytecode transactional mail_queue metadata",
                                 ));
@@ -576,6 +580,7 @@ impl Writer {
                                 self.span(*span)?;
                             }
                             self.span(*call_span)?;
+                            self.u8(u8::from(*account_selected))?;
                         }
                     }
                 }
@@ -1410,20 +1415,29 @@ impl<'a> Reader<'a> {
                                 ));
                             }
                             1 => {
-                                let arguments = self.count(6, "mail_queue argument")?;
-                                if !matches!(arguments, 3..=6) {
-                                    return Err(error(
-                                        "invalid bytecode transactional mail_queue arity",
-                                    ));
-                                }
+                                let arguments = self.count(7, "mail_queue argument")?;
                                 let mut argument_spans = Vec::with_capacity(arguments);
                                 for _ in 0..arguments {
                                     argument_spans.push(self.span()?);
                                 }
+                                let call_span = self.span()?;
+                                let account_selected = match self.u8()? {
+                                    0 => false,
+                                    1 => true,
+                                    _ => return Err(error("invalid account-selected flag")),
+                                };
+                                let argument_offset = usize::from(account_selected);
+                                if !(3 + argument_offset..=6 + argument_offset).contains(&arguments)
+                                {
+                                    return Err(error(
+                                        "invalid bytecode transactional mail_queue arity",
+                                    ));
+                                }
                                 operations.push(BytecodeTransactionOperation::MailQueue {
                                     arguments,
                                     argument_spans,
-                                    call_span: self.span()?,
+                                    call_span,
+                                    account_selected,
                                 });
                             }
                             _ => return Err(error("unknown bytecode transaction operation")),

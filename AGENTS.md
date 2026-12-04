@@ -134,6 +134,33 @@ deferral). Keep the English and German roadmaps semantically synchronized.
   what remains for the next release. State blockers and limitations explicitly.
   Estimate remaining effort from identified gaps; do not invent speedup claims.
 
+### Release completion protocol
+
+- At the start of a release task, inspect its frozen scope, acceptance criteria,
+  release plan, open pull request, CI state, and any existing candidate or
+  publication. Preserve that scope unless the project owner changes it.
+- Keep the release plan as the durable checklist. For every gate, record a
+  clear state (open, in progress, accepted, or blocked) and the evidence and
+  revision that support acceptance. A skipped check, unbuilt artifact, or
+  unverified path remains open; do not infer completion from implementation or
+  from an earlier revision's results.
+- When asked to continue, resume from the current checklist and work through
+  the remaining release items. Do not restart the audit unnecessarily, report
+  the release as finished while required items remain, or stop at a status
+  summary when implementation work is still authorized and possible.
+- Use the smallest set of checks that proves each acceptance criterion. Keep
+  mandatory security, compatibility, data-safety, and release checks. Avoid
+  rerunning successful checks when the relevant code and evidence have not
+  changed; rerun them when later changes, failures, or uncertain evidence make
+  them relevant again. Prefer targeted local checks during development and one
+  complete applicable verification on the final candidate.
+- Publish only after every mandatory gate is accepted against the final
+  candidate, its actual artifacts and install, update, and rollback paths have
+  been verified, and the candidate has received final acceptance. Only then
+  create/publish the stable release and verify the resulting tag and release
+  artifacts. Keep the release marked in progress while any required gate or
+  acceptance is outstanding.
+
 Keep implementation files organized around cohesive responsibilities. When a
 file grows beyond roughly 8,000 lines, look for bounded feature or layer
 extractions that improve navigation and review. Do not split at arbitrary

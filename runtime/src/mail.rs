@@ -41,7 +41,7 @@ pub fn prepare_mail_queue_query_for_tenant(
     )
 }
 
-pub(crate) fn prepare_mail_queue_query_for_account(
+pub fn prepare_mail_queue_query_for_account(
     values: &[Value],
     argument_spans: &[Span],
     call_span: Span,
