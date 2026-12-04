@@ -73,9 +73,23 @@ fn mail_delivery_overview_route_requires_tenant_scope_and_audit_and_is_permissio
         mail_overview::api_route(&program, None, Some("mariadb://localhost/db".into()), None,)
             .is_none()
     );
+    assert!(mail_overview::retry_api_route(
+        &program,
+        None,
+        Some("mariadb://localhost/db".into()),
+        None,
+    )
+    .is_none());
     let mut unaudited = auth.clone();
     unaudited.audit_table = None;
     assert!(mail_overview::api_route(
+        &program,
+        Some(&unaudited),
+        Some("mariadb://localhost/db".into()),
+        None,
+    )
+    .is_none());
+    assert!(mail_overview::retry_api_route(
         &program,
         Some(&unaudited),
         Some("mariadb://localhost/db".into()),
@@ -89,6 +103,13 @@ fn mail_delivery_overview_route_requires_tenant_scope_and_audit_and_is_permissio
         Some(&HashSet::from(["Database(write)".into()])),
     )
     .is_none());
+    assert!(mail_overview::retry_api_route(
+        &program,
+        Some(&auth),
+        Some("mariadb://localhost/db".into()),
+        Some(&HashSet::from(["Database(write)".into()])),
+    )
+    .is_some());
     assert!(mail_overview::retry_api_route(
         &program,
         Some(&auth),
