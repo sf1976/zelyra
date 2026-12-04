@@ -94,6 +94,8 @@ cp examples/native_calendar_booking.zyl /tmp/zelyra-calendar-demo/main.zyl
 [capabilities]
 database = true
 email = true
+clock = true
+random = true
 ```
 
 Save that TOML as `/tmp/zelyra-calendar-demo/zelyra.toml`, then run:
@@ -141,6 +143,17 @@ functions keep those nominal types; HTTP tenant identity must come from the
 verified session.
 
 ## Boundaries
+
+The example's trusted-tenant token functions use two cryptographically random
+UUIDs per bearer token and persist only its SHA-256 hash. The token is bound
+to a tenant and room, expires after 15 minutes using the server clock, and may
+be revoked. `reserve_with_booking_token` locks the token and atomically consumes
+it with the reservation; a failed reservation rolls consumption back. A
+successful token is single-use, including on retry. `Clock` and `Random` are
+explicitly required. Issuance and revocation require an administrator check
+and audit supplied by the calling application. These functions require a
+server-verified tenant; they are not public routes, do not resolve a tenant
+from an untrusted request, and do not provide booking-management tokens.
 
 Applications may call `queue_booking_reminders_with_message` with a subject
 and body; each must be nonempty and is limited to 200 and 10,000 characters

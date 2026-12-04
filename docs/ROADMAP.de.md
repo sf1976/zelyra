@@ -2968,3 +2968,6 @@ Anwendung muss Administratorrechte und Audit durchsetzen; HTTP/UI bleiben offen.
 Datums-Ausnahmen ersetzt das Beispiel ebenfalls atomar unter derselben Sperre;
 eine leere Fensterliste schließt den Tag, bestehende Buchungen bleiben erhalten.
 Ausnahmen können entfernt werden, damit wieder die Wochenregeln gelten.
+Das Beispiel enthält Token-Bausteine für geprüfte Mandanten: Hashspeicherung,
+15 Minuten Gültigkeit, Widerruf und einmalige transaktionale Buchung. Öffentliche
+Mandantenauflösung und Verwaltungslinks sind damit noch nicht umgesetzt.

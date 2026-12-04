@@ -31,7 +31,7 @@ fn native_calendar_builtins_reach_the_cli_and_pure_backends() {
     fs::copy(example, &checked_source).unwrap();
     fs::write(
         check_directory.join("zelyra.toml"),
-        "[capabilities]\ndatabase = true\nemail = true\n",
+        "[capabilities]\ndatabase = true\nemail = true\nclock = true\nrandom = true\n",
     )
     .unwrap();
     let checked = run(&["check", checked_source.to_str().unwrap()]);
@@ -212,7 +212,7 @@ impl CalendarFixture {
         zelyra_database::execute_query(&self.url, sql, params).unwrap()
     }
     fn cleanup(&self) {
-        self.apply("DROP TABLE IF EXISTS booking_date_exception_windows; DROP TABLE IF EXISTS booking_date_exceptions; DROP TABLE IF EXISTS booking_weekly_rules; DROP TABLE IF EXISTS booking_events; DROP TABLE IF EXISTS booking_windows; DROP TABLE IF EXISTS booking_rooms;");
+        self.apply("DROP TABLE IF EXISTS booking_date_exception_windows; DROP TABLE IF EXISTS booking_date_exceptions; DROP TABLE IF EXISTS booking_weekly_rules; DROP TABLE IF EXISTS booking_tokens; DROP TABLE IF EXISTS booking_events; DROP TABLE IF EXISTS booking_windows; DROP TABLE IF EXISTS booking_rooms;");
     }
     fn count(&self, room: i64) -> i64 {
         self.query(
@@ -1378,7 +1378,7 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     fs::write(&entry, source).unwrap();
     fs::write(
         directory.join("zelyra.toml"),
-        "[capabilities]\ndatabase = true\nemail = true\n",
+        "[capabilities]\ndatabase = true\nemail = true\nclock = true\nrandom = true\n",
     )
     .unwrap();
     let result = Command::new(binary())
@@ -1631,4 +1631,111 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
             )
             .unwrap(),
     );
+
+    let issue = || match execute_api_function_with_capabilities_and_policies(
+        &fixture.program,
+        "issue_booking_token",
+        vec![Value::Int(7), Value::Int(26)],
+        Some(&fixture.url),
+        None,
+        None,
+        Some(7),
+    )
+    .unwrap()
+    {
+        Value::Result(Ok(value)) => match *value {
+            Value::String(value) => value,
+            other => panic!("unexpected token: {other:?}"),
+        },
+        other => panic!("token issuance failed: {other:?}"),
+    };
+    let redeem = |token: &str, start: i64, tenant: i64, session: Option<i64>| {
+        execute_api_function_with_capabilities_and_policies(
+            &fixture.program,
+            "reserve_with_booking_token",
+            vec![
+                Value::Int(tenant),
+                Value::String(token.into()),
+                Value::Timestamp(start),
+                Value::Timestamp(start + HOUR),
+                Value::String("token-request".into()),
+                Value::String("token@example.test".into()),
+                Value::Int(1),
+            ],
+            Some(&fixture.url),
+            None,
+            None,
+            session,
+        )
+    };
+    let token = issue();
+    assert_eq!(token.len(), 72);
+    let rows = fixture.query(
+        "SELECT token_hash FROM booking_tokens WHERE tenant_id = 7",
+        vec![],
+    );
+    assert_eq!(rows.rows.len(), 1);
+    assert_ne!(rows.rows[0][0], token);
+    assert!(redeem(&token, START + 3 * HOUR, 7, Some(9)).is_err());
+    assert_denied(redeem(&token, START + 3 * HOUR, 9, Some(9)).unwrap());
+    assert_denied(redeem(&token, START + 5 * HOUR, 7, Some(7)).unwrap());
+    let gate = Arc::new(Barrier::new(3));
+    let results = thread::scope(|scope| {
+        let a = Arc::clone(&gate);
+        let token_ref = &token;
+        let redeem_ref = &redeem;
+        let first = scope.spawn(move || {
+            a.wait();
+            redeem_ref(token_ref, START + 3 * HOUR, 7, Some(7))
+        });
+        let b = Arc::clone(&gate);
+        let second = scope.spawn(move || {
+            b.wait();
+            redeem_ref(token_ref, START + 3 * HOUR, 7, Some(7))
+        });
+        gate.wait();
+        [
+            first.join().unwrap().unwrap(),
+            second.join().unwrap().unwrap(),
+        ]
+    });
+    assert_eq!(
+        results
+            .iter()
+            .filter(|value| booking_id(value).is_some())
+            .count(),
+        1
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|value| matches!(value, Value::Result(Err(_))))
+            .count(),
+        1
+    );
+
+    let revoked = issue();
+    let revoke = |value: &str| {
+        execute_api_function_with_capabilities_and_policies(
+            &fixture.program,
+            "revoke_booking_token",
+            vec![Value::Int(7), Value::String(value.into())],
+            Some(&fixture.url),
+            None,
+            None,
+            Some(7),
+        )
+        .unwrap()
+    };
+    assert!(
+        matches!(revoke(&revoked), Value::Result(Ok(value)) if matches!(*value, Value::Bool(true)))
+    );
+    assert!(
+        matches!(revoke(&revoked), Value::Result(Ok(value)) if matches!(*value, Value::Bool(false)))
+    );
+    assert_denied(redeem(&revoked, START + 3 * HOUR, 7, Some(7)).unwrap());
+
+    let expired = issue();
+    fixture.apply("UPDATE booking_tokens SET expires_at = '2020-01-01 00:00:00' WHERE tenant_id = 7 AND consumed = false AND revoked = false");
+    assert_denied(redeem(&expired, START + 3 * HOUR, 7, Some(7)).unwrap());
 }

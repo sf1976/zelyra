@@ -52,6 +52,18 @@ table booking_windows scoped by tenant_id: TenantId {
     validate { ends_at > starts_at: "Availability must end after it starts" }
 }
 
+// Issued to a verified tenant and bound to one resource. Only a SHA-256 hash
+// is persisted; the raw bearer value is returned once to the issuing caller.
+table booking_tokens scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    room: booking_rooms required
+    token_hash: String(64) required unique
+    expires_at: Timestamp required
+    consumed: Bool required default false
+    revoked: Bool required default false
+}
+
 table booking_events scoped by tenant_id: TenantId {
     id: Id primary auto
     tenant_id: TenantId required
@@ -88,6 +100,50 @@ struct BookingDateException { id: Id on_date: Date closed: Bool starts_at: Time?
 struct RoomCapacity { capacity: Int time_zone: String dst_policy: String }
 struct BookingWindow { starts_at: Timestamp ends_at: Timestamp }
 struct BookingCapacityEvent { starts_at: Timestamp ends_at: Timestamp units: Int }
+struct BookingToken { room_id: Id expires_at: Timestamp consumed: Bool revoked: Bool }
+
+// These are trusted-tenant building blocks, not public endpoints. Issuance
+// requires an administrator permission and audit in the calling application.
+fn issue_booking_token(tenant_id: TenantId, room_id: Id) -> Result<String, String>
+    uses Random, Clock, Database(read: [booking_rooms]), Database(write: [booking_tokens])
+{
+    token = uuid_v4() + uuid_v4()
+    token_hash = hash_sha256(token)
+    issued_at = now()
+    mutable expires_at = issued_at
+    match timestamp_add_result(issued_at, duration_ms(900000)) {
+        Err(message) => { return Err(message) }
+        Ok(deadline) => { expires_at = deadline }
+    }
+    transaction {
+        rooms = sql_decode<Id[]>(sql<Int[]> {
+            SELECT id FROM booking_rooms WHERE tenant_id = :tenant_id AND id = :room_id AND enabled = true FOR UPDATE
+        })
+        if len(rooms) != 1 { return Err("The resource is unavailable") }
+        sql {
+            INSERT INTO booking_tokens (tenant_id, room_id, token_hash, expires_at, consumed, revoked)
+            VALUES (:tenant_id, :room_id, :token_hash, :expires_at, false, false)
+        }
+        return Ok(token)
+    }
+}
+
+fn revoke_booking_token(tenant_id: TenantId, token: String) -> Result<Bool, String>
+    uses Database(read: [booking_tokens]), Database(write: [booking_tokens])
+{
+    if len(token) != 72 { return Err("Invalid booking token") }
+    token_hash = hash_sha256(token)
+    transaction {
+        rows = sql_decode<Id[]>(sql<Int[]> {
+            SELECT id FROM booking_tokens WHERE tenant_id = :tenant_id AND token_hash = :token_hash AND consumed = false AND revoked = false FOR UPDATE
+        })
+        if len(rows) == 0 { return Ok(false) }
+        sql {
+            UPDATE booking_tokens SET revoked = true WHERE tenant_id = :tenant_id AND token_hash = :token_hash AND consumed = false AND revoked = false
+        }
+        return Ok(true)
+    }
+}
 
 // Application entry points must enforce an administrator permission before
 // calling these functions. The resource lock serializes changes with booking.
@@ -391,6 +447,41 @@ fn reserve_booking(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
         })
         mail_queue(customer_email, "Booking confirmed", "Your room booking is confirmed.")
         return Ok(booking_id)
+    }
+}
+
+// Consuming the token and reserving share one transaction; failed bookings
+// roll back consumption. The caller must supply a server-verified tenant.
+fn reserve_with_booking_token(tenant_id: TenantId, token: String,
+                              starts_at: Timestamp, ends_at: Timestamp,
+                              request_key: String, customer_email: String,
+                              requested_units: Int) -> Result<Id, String>
+    uses Clock, Database(read: [booking_tokens, booking_rooms, booking_windows, booking_weekly_rules,
+                               booking_date_exceptions, booking_date_exception_windows, booking_events]),
+         Database(write: [booking_tokens, booking_events, _zelyra_outbox]), Email
+{
+    if len(token) != 72 { return Err("Invalid booking token") }
+    token_hash = hash_sha256(token)
+    transaction {
+        rows = sql_decode<BookingToken[]>(sql<Int[]> {
+            SELECT room_id, expires_at, consumed, revoked FROM booking_tokens
+            WHERE tenant_id = :tenant_id AND token_hash = :token_hash FOR UPDATE
+        })
+        if len(rows) != 1 { return Err("Invalid booking token") }
+        if rows[0].consumed || rows[0].revoked || rows[0].expires_at <= now() {
+            return Err("Invalid booking token")
+        }
+        result = reserve_booking(tenant_id, rows[0].room_id, starts_at, ends_at, request_key, customer_email, requested_units)
+        match result {
+            Err(message) => { return Err(message) }
+            Ok(id) => {
+                sql {
+                    UPDATE booking_tokens SET consumed = true
+                    WHERE tenant_id = :tenant_id AND token_hash = :token_hash AND consumed = false AND revoked = false
+                }
+                return Ok(id)
+            }
+        }
     }
 }
 

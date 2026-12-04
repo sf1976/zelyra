@@ -2847,3 +2847,6 @@ administrative permissions and audit; schedule HTTP/UI remains open.
 The example also replaces date exceptions atomically under the same lock;
 empty windows close the date, and existing bookings are retained.
 An exception can also be cleared to restore the weekly schedule.
+Trusted-tenant booking-token building blocks in the example use hash-only
+storage, 15-minute expiry, revocation, and single-use transactional reservation.
+They do not yet provide public tenant resolution or management links.

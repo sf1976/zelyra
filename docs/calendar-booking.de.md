@@ -88,6 +88,8 @@ cp examples/native_calendar_booking.zyl /tmp/zelyra-calendar-demo/main.zyl
 [capabilities]
 database = true
 email = true
+clock = true
+random = true
 ```
 
 Speichere diese TOML-Datei als `/tmp/zelyra-calendar-demo/zelyra.toml`. Danach:
@@ -137,6 +139,18 @@ nominalen Typen bei; bei HTTP muss die Mandantenidentität aus der verifizierten
 Sitzung stammen.
 
 ## Grenzen
+
+Die Token-Funktionen des Beispiels binden ein aus zwei kryptografisch zufälligen
+UUIDs erzeugtes Token an Mandant und Raum und speichern nur dessen SHA-256-Hash.
+Es läuft nach 15 Minuten anhand der Serveruhr ab und kann widerrufen werden.
+`reserve_with_booking_token` sperrt und verbraucht es atomar mit der Buchung;
+eine fehlgeschlagene Buchung rollt den Verbrauch zurück. Ein erfolgreicher
+Token ist auch beim Retry nur einmal nutzbar. `Clock` und `Random` müssen
+ausdrücklich aktiviert sein. Die aufrufende Anwendung muss Ausgabe und Widerruf
+mit Administratorrechten und Audit schützen. Die Funktionen setzen einen
+serverseitig geprüften Mandanten voraus; sie sind keine öffentlichen Routen,
+lösen keinen Mandanten aus ungeprüften Eingaben auf und bieten keine Tokens
+für die Buchungsverwaltung.
 
 Das Beispiel enthält `add_weekly_availability` und
 `disable_weekly_availability` zum Anlegen und Deaktivieren von Wochenregeln.
