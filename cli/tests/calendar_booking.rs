@@ -1337,22 +1337,29 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         .parse::<i64>()
         .unwrap();
     let outbox_before_reminders = fixture.outbox_count();
-    let custom_queued = result_int(&custom_reminder("Custom subject", "Custom message")).unwrap();
-    assert!(custom_queued > 0);
-    let custom_payloads = fixture.query(
-        "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%Custom subject%' AND payload LIKE '%Custom message%'", vec![],
-    ).rows[0][0].parse::<i64>().unwrap();
-    assert_eq!(custom_payloads, custom_queued);
     let (first_reminder_run, second_reminder_run) = fixture.race_reminder_workers(reminder_range);
     let first_reminder_run = first_reminder_run.unwrap();
     let second_reminder_run = second_reminder_run.unwrap();
     let queued =
         result_int(&first_reminder_run).unwrap() + result_int(&second_reminder_run).unwrap();
-    assert_eq!(queued + custom_queued, reminder_candidates);
-    assert_eq!(
-        fixture.outbox_count(),
-        outbox_before_reminders + queued + custom_queued
+    assert!(
+        queued > 0,
+        "parallel workers must contend over actual reminders"
     );
+    assert_eq!(queued, reminder_candidates);
+    assert_eq!(fixture.outbox_count(), outbox_before_reminders + queued);
+    fixture.query(
+        "INSERT INTO booking_events (tenant_id, room_id, starts_at, ends_at, units, customer_email, status, request_key_hash, request_hash) VALUES (7, 11, :start, :end, 1, 'custom@example.test', 'Confirmed', :key, :hash)",
+        vec![("start".into(), QueryValue::Timestamp(START)), ("end".into(), QueryValue::Timestamp(START + HOUR)), ("key".into(), QueryValue::String("c".repeat(64))), ("hash".into(), QueryValue::String("d".repeat(64)))],
+    );
+    assert_eq!(
+        result_int(&custom_reminder("Custom subject", "Custom message")),
+        Some(1)
+    );
+    let custom_payloads = fixture.query(
+        "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%Custom subject%' AND payload LIKE '%Custom message%'", vec![],
+    ).rows[0][0].parse::<i64>().unwrap();
+    assert_eq!(custom_payloads, 1);
     assert_eq!(
         result_int(&custom_reminder("Custom subject", "Custom message")),
         Some(0)
