@@ -149,7 +149,8 @@ Fetch Metadata for a top-level navigation, even when Origin and Referer are
 absent. Cross-site requests remain subject to origin checks. Browsers without
 those headers still need a same-origin Referer. Chromium acceptance covers
 month, week, day, list, print and tenant isolation with JavaScript disabled on
-both databases; public-flow browser acceptance remains open.
+both databases. Public booking, rescheduling, cancellation and feed requests
+also run in Chromium on both databases; the interactive public UI remains open.
 
 ## Optional public booking endpoint
 
@@ -190,8 +191,9 @@ must be synchronized; both check expiry.
 The token hash resolves one tenant and is locked during booking. Token status,
 the matching reservation, and its audit row are checked before the common
 transaction commits. Audit failure rolls back the booking and token use.
-Tokens are single-use: after success a retry returns `404`. There is no public
-management, cancellation or rescheduling endpoint in this example.
+Tokens are single-use: after success a retry returns `404`. The booking token
+itself grants no management operation. Separate cancellation and rescheduling
+tokens and endpoints are described below.
 
 ## Optional public cancellation
 
@@ -347,8 +349,8 @@ same or changed-resource rescheduling checks capacity and availability
 transactionally and queues one generic update email; a same-target retry does
 not duplicate it. Reminder queueing is transactional and idempotent, but uses a
 generic default message and requires an external scheduler.
-The platform has a tenant-authorized native calendar view. The optional route
-provides public booking, cancellation and time-only rescheduling; complete
-provider synchronization remains open.
+The platform has a tenant-authorized native calendar view. Optional routes
+provide public booking, cancellation, time-only rescheduling, and a bounded
+iCalendar feed; complete provider synchronization remains open.
 Schedule management UI/API, broader browser acceptance, and upgrade review also
 remain release-gate requirements.

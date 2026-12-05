@@ -35,6 +35,7 @@ Aufrufer separat speichern; ein Fehler beweist keine ausgebliebene Änderung.
 
 Mock-Host-Tests prüfen Anfragen, Netzwerkpolicy, bedingte Google-Änderungen,
 Konflikte, mandanten-/kalendergebundene Kennungen und unklare Antworten. Es
-wurde kein echtes Google- oder Microsoft-Konto verwendet. Öffentliche Tokens,
-automatische Synchronisierung, Abgleich, Retry, Audit und Microsoft-Änderungen
-bleiben offene Release-Arbeiten.
+wurde kein echtes Google- oder Microsoft-Konto verwendet. Automatische
+Synchronisierung, persistenter Abgleich/Retry/Audit und Microsoft-Änderungen
+bleiben offen. Öffentliche Kalender-Tokenendpunkte sind vom Provideradapter
+getrennt und in der [Buchungsanleitung](calendar-booking.de.md) beschrieben.

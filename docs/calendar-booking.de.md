@@ -145,8 +145,9 @@ Fetch Metadata für eine Navigation auf oberster Ebene senden, auch wenn Origin
 und Referer fehlen. Fremde Anfragen unterliegen weiter der Origin-Prüfung.
 Browser ohne diese Header benötigen weiterhin einen gleichursprünglichen
 Referer. Die Chromium-Abnahme prüft Monat, Woche, Tag, Liste, Druck und
-Mandantentrennung ohne JavaScript auf beiden Datenbanken; die Browserabnahme
-der öffentlichen Abläufe bleibt offen.
+Mandantentrennung ohne JavaScript auf beiden Datenbanken. Öffentliche Buchungs-,
+Umbuchungs-, Stornierungs- und Feed-Anfragen laufen ebenfalls in Chromium auf
+beiden Datenbanken; die öffentliche Bedienoberfläche bleibt offen.
 
 ## Optionaler öffentlicher Buchungsendpunkt
 
@@ -190,8 +191,9 @@ und Datenbankuhr müssen synchron laufen; beide prüfen den Ablauf.
 Der Token-Hash löst einen Mandanten auf und wird während der Buchung gesperrt.
 Tokenzustand, zugehörige Buchung und Auditzeile werden vor dem Commit der
 gemeinsamen Transaktion geprüft. Ein Auditfehler rollt Buchung und Tokenverbrauch
-zurück. Tokens sind einmalig: Nach Erfolg liefert ein Retry `404`. Öffentliche
-Verwaltung, Stornierung und Umbuchung bietet dieses Beispiel noch nicht.
+zurück. Tokens sind einmalig: Nach Erfolg liefert ein Retry `404`. Das
+Buchungstoken selbst berechtigt zu keiner Verwaltungsoperation. Separate
+Storno- und Umbuchungstokens und Endpunkte sind unten beschrieben.
 
 ## Optionale öffentliche Stornierung
 
@@ -371,6 +373,7 @@ einen generischen Text und benötigen einen externen Scheduler. Wochenregeln und
 Datums-Ausnahmen werden im Beispiel persistiert und angewendet. Weiterhin fehlen
 Verwaltungs-UI/API für Pläne, eigene Vorlagen und die vollständige
 Synchronisierung mit externen Anbietern. Die optionalen Routen erlauben
-öffentliche Buchungen, Stornierungen und zeitliche Umbuchungen. Die
+öffentliche Buchungen, Stornierungen, zeitliche Umbuchungen und einen
+begrenzten iCalendar-Feed. Die
 Plattform bietet eine mandantenautorisierte native Kalenderansicht. Die offenen
 Punkte bleiben zusammen mit breiter Browser- und Upgrade-Abnahme Release-Gates.

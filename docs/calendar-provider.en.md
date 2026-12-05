@@ -34,6 +34,7 @@ must not assume a failed request had no effect.
 
 Mock-host tests cover request construction, network policy, conditional Google
 updates, provider conflicts, tenant/calendar-scoped identifiers, and ambiguous
-responses. No live Google or Microsoft account was exercised. Public tokens,
-automatic synchronization, reconciliation, retries, audit, and Microsoft
-updates remain open release work.
+responses. No live Google or Microsoft account was exercised. Automatic
+synchronization, reconciliation, persistent retries and audit, and Microsoft
+updates remain open release work. Public calendar token endpoints are separate
+from this provider adapter and are described in the [booking guide](calendar-booking.en.md).

@@ -6,6 +6,12 @@
   views, and a transactional booking example. / Kalenderbindungen,
   Verfügbarkeits- und Kapazitätsfunktionen, mandantengebundene Ansichten und
   ein transaktionales Buchungsbeispiel ergänzen.
+- Add opt-in token-bound JSON endpoints for public booking, cancellation,
+  rescheduling, and bounded iCalendar feeds. The interactive public calendar
+  UI, direct feed subscriptions, and complete provider worker remain open. /
+  Optionale, tokengebundene JSON-Endpunkte für öffentliche Buchung, Stornierung,
+  Umbuchung und begrenzte iCalendar-Feeds ergänzen. Öffentliche Kalender-UI,
+  direkte Feed-Abonnements und vollständiger Provider-Worker bleiben offen.
 - Extend tenant storage, privacy and retention operations, email delivery
   administration, tenant authorization, SQL checking, and bilingual
   diagnostics. / Mandantenspeicher, Datenschutz und Aufbewahrung,
