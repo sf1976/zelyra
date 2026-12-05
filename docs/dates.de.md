@@ -124,6 +124,21 @@ Beschreibung sowie 8 MiB Gesamtausgabe. Das Builtin lädt oder autorisiert
 keine Datensätze und verwaltet keine Feed-Token. Es implementiert die
 UTC-Ereignisdarstellung aus [RFC 5545](https://www.rfc-editor.org/rfc/rfc5545.html).
 
+`calendar_icalendar_request_result(ereignisse, generiert_am) -> Result<String, String>`
+und `calendar_icalendar_cancel_result(ereignisse, generiert_am) -> Result<String, String>`
+erstellen ausgehende iTIP-Terminmeldungen nach RFC 5546. Jede Meldung akzeptiert
+genau ein vorautorisiertes Ereignis-Tupel `(uid, start, ende, titel,
+beschreibung, organizer_email, teilnehmer, sequenz)`. `teilnehmer` ist ein
+`String[]` mit 1–100 eindeutigen ASCII-Mailboxadressen; `sequenz` liegt zwischen
+0 und 2.147.483.647. Mehrere Ereignistupel werden abgewiesen. Anforderungen
+enthalten `METHOD:REQUEST`, Organisator, Teilnehmer und `STATUS:CONFIRMED`;
+Stornos enthalten `METHOD:CANCEL` und `STATUS:CANCELLED`. Beide übernehmen UID
+und Sequenz vom Aufrufer und nutzen dieselben Limits, UTC-Formatierung, Escaping-
+und Faltungsregeln wie der Feed-Renderer. Sie laden keine Termine und autorisieren
+Organisator-/Teilnehmeradressen nicht. Beim Einreihen mit `mail_queue` entspricht
+der MIME-Parameter `method` der Kalendermethode. Teilnehmeradressen sind
+personenbezogene Daten und gehören nur in Nachrichten an diese Teilnehmer.
+
 ## Timestamp und Duration
 
 `Timestamp` ist ein UTC-Instant in ganzzahligen Unix-Millisekunden.

@@ -1,5 +1,14 @@
 ## Unreleased
 
+## 1.9.8 — Functional Calendar Scheduling
+
+- Add typed RFC 5546 booking requests and cancellations with persisted
+  sequence numbers and transactional outbox delivery. / Typsichere
+  RFC-5546-Buchungsanforderungen und Stornos mit gespeicherten Sequenznummern
+  und transaktionaler Outbox ergänzen.
+- Complete bilingual CLI help for storage transfers and the privacy ledger. /
+  Zweisprachige CLI-Hilfe für Speichertransfers und Privacy-Ledger ergänzen.
+
 ## 1.9.7 — Shared Business Capabilities
 
 - Add calendar bindings, availability and capacity primitives, tenant-scoped

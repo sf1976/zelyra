@@ -47,6 +47,34 @@ class ReleaseReadinessTests(unittest.TestCase):
                             self.assertTrue(unfinished_gates(root, version))
                 path.write_text(f"{heading}\n\n{items}", encoding="utf-8")
 
+    def test_198_requires_the_frozen_scope_in_both_languages(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            version = "1.9.8"
+            plans = RELEASE_PLAN_CHECKLISTS[version]
+            gates = sorted(REQUIRED_RELEASE_GATE_IDS[version])
+            items = "".join(f"- [x] `{gate}` Verified evidence\n" for gate in gates)
+            self.assertTrue(unfinished_gates(root, version))
+            for relative_path, heading in plans:
+                path = root / relative_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"{heading}\n\n{items}", encoding="utf-8")
+            self.assertEqual(unfinished_gates(root, version), [])
+            for relative_path, heading in plans:
+                path = root / relative_path
+                for gate in gates:
+                    with self.subTest(path=relative_path, gate=gate):
+                        for changed in (
+                            items.replace(f"[x] `{gate}`", f"[ ] `{gate}`"),
+                            items.replace(f"[x] `{gate}`", f"[w] `{gate}`"),
+                            items.replace(f"- [x] `{gate}` Verified evidence\n", ""),
+                            items + f"- [x] `{gate}` Duplicate\n",
+                            items + "- [x] `unknown-gate` Unrecognized\n",
+                        ):
+                            path.write_text(f"{heading}\n\n{changed}", encoding="utf-8")
+                            self.assertTrue(unfinished_gates(root, version))
+                path.write_text(f"{heading}\n\n{items}", encoding="utf-8")
+
     def test_093_requires_complete_bilingual_release_plan_gates(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -356,6 +384,9 @@ class ReleaseReadinessTests(unittest.TestCase):
                     [],
                     f"{version} release gates are ready for publication",
                 )
+                continue
+            if version == "1.9.8" and not failures:
+                # This release becomes publication-ready only after its own gates are accepted.
                 continue
             self.assertTrue(failures, f"{version} must stay blocked while its gates are open")
             for relative_path, _heading in plans:

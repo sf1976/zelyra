@@ -2443,6 +2443,34 @@ impl Checker<'_> {
             );
             self.expect_type(&Type::Timestamp, &generated_at, args[1].span);
             Type::Result(Box::new(Type::String), Box::new(Type::String))
+        } else if name == "calendar_icalendar_request_result"
+            || name == "calendar_icalendar_cancel_result"
+        {
+            if !type_args.is_empty() || args.len() != 2 {
+                self.error(
+                    span,
+                    format!("{name} expects (String, Timestamp, Timestamp, String, String, String, String[], Int)[], generated-at Timestamp, and no type arguments"),
+                );
+                return Type::Unknown;
+            }
+            let events = self.check_expr(&args[0], scopes);
+            let generated_at = self.check_expr(&args[1], scopes);
+            self.expect_type(
+                &Type::Array(Box::new(Type::Tuple(vec![
+                    Type::String,
+                    Type::Timestamp,
+                    Type::Timestamp,
+                    Type::String,
+                    Type::String,
+                    Type::String,
+                    Type::Array(Box::new(Type::String)),
+                    Type::Int,
+                ]))),
+                &events,
+                args[0].span,
+            );
+            self.expect_type(&Type::Timestamp, &generated_at, args[1].span);
+            Type::Result(Box::new(Type::String), Box::new(Type::String))
         } else if name == "calendar_weekly_windows_result" {
             if !type_args.is_empty() || args.len() != 6 {
                 self.error(

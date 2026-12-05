@@ -143,9 +143,15 @@ pub fn prepare_mail_queue_query_for_account(
     let attachment_storage = if let Some(start) = attachment_start {
         let filename = string_argument(start)?;
         let (content_type, bytes) = match values.get(start + 1) {
-            Some(Value::Bytes(bytes)) => ("application/pdf", bytes.clone()),
+            Some(Value::Bytes(bytes)) => ("application/pdf".into(), bytes.clone()),
             Some(Value::String(calendar)) => {
-                ("text/calendar; charset=utf-8", calendar.as_bytes().to_vec())
+                let content_type =
+                    calendar_attachment_content_type(calendar).map_err(|_| RuntimeError {
+                        message: "mail_queue received an unsupported iCalendar METHOD property"
+                            .into(),
+                        span: argument_spans.get(start + 1).copied().unwrap_or(call_span),
+                    })?;
+                (content_type, calendar.as_bytes().to_vec())
             }
             Some(value) => {
                 return Err(RuntimeError {
@@ -246,6 +252,32 @@ pub fn prepare_mail_queue_query_for_account(
             ("payload".into(), zelyra_database::QueryValue::String(payload)),
         ],
     })
+}
+
+fn calendar_attachment_content_type(calendar: &str) -> Result<String, ()> {
+    let mut method = None;
+    for line in calendar.lines() {
+        let line = line.trim_end_matches('\r');
+        if line
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("METHOD:"))
+        {
+            if method.is_some() {
+                return Err(());
+            }
+            method = Some(&line[7..]);
+        }
+    }
+    match method {
+        None => Ok("text/calendar; charset=utf-8".into()),
+        Some(method) => match method.to_ascii_uppercase().as_str() {
+            "PUBLISH" | "REQUEST" | "CANCEL" => Ok(format!(
+                "text/calendar; method={}; charset=utf-8",
+                method.to_ascii_uppercase()
+            )),
+            _ => Err(()),
+        },
+    }
 }
 
 pub(crate) fn deliver_outbox_message(
@@ -688,6 +720,36 @@ mod tests {
     use std::sync::Mutex;
 
     type CapturedRequest = (String, Vec<(String, String)>, Vec<u8>);
+
+    #[test]
+    fn calendar_attachment_media_type_matches_itip_method() {
+        assert_eq!(
+            calendar_attachment_content_type(
+                "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nEND:VCALENDAR\r\n"
+            ),
+            Ok("text/calendar; method=REQUEST; charset=utf-8".into())
+        );
+        assert_eq!(
+            calendar_attachment_content_type(
+                "BEGIN:VCALENDAR\r\nMETHOD:CANCEL\r\nEND:VCALENDAR\r\n"
+            ),
+            Ok("text/calendar; method=CANCEL; charset=utf-8".into())
+        );
+        assert_eq!(
+            calendar_attachment_content_type("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"),
+            Ok("text/calendar; charset=utf-8".into())
+        );
+        assert_eq!(
+            calendar_attachment_content_type(
+                "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nMETHOD:CANCEL\r\nEND:VCALENDAR\r\n"
+            ),
+            Err(())
+        );
+        assert_eq!(
+            calendar_attachment_content_type("BEGIN:VCALENDAR\r\nMETHOD:RUN\r\nEND:VCALENDAR\r\n"),
+            Err(())
+        );
+    }
 
     #[test]
     fn mandrill_webhook_signature_verifies_decoded_sorted_form_fields() {

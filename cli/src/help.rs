@@ -1,6 +1,19 @@
 use std::env;
 
 pub(super) fn print_if_requested(command: &str, arguments: &[String]) -> bool {
+    if command == "help" {
+        let Some(topic) = arguments.first() else {
+            return false;
+        };
+        let german = env::var("ZELYRA_LANGUAGE")
+            .map(|language| language.eq_ignore_ascii_case("de"))
+            .unwrap_or(true);
+        if let Some(help) = help_text(topic, &arguments[1..], german) {
+            println!("{help}");
+            return true;
+        }
+        return false;
+    }
     let Some(last) = arguments.last() else {
         return false;
     };
@@ -37,7 +50,10 @@ fn help_text(command: &str, arguments: &[String], german: bool) -> Option<&'stat
         ("db", "history", _) => "db-history",
         ("db", "console", _) => "db-console",
         ("db", "query", _) => "db-query",
+        ("files", "transfers", _) => "files-transfers",
         ("files", "cleanup", _) => "files-cleanup",
+        ("privacy", "setup-ledger", _) => "privacy-setup-ledger",
+        ("privacy", _, _) => "privacy",
         ("auth", "hash-password", _) => "auth-hash-password",
         ("auth", "role", _) => "auth-role",
         ("auth", "role-permission", _) => "auth-role-permission",
@@ -189,6 +205,7 @@ fn common_german_help(key: &str) -> &'static str {
         "build-bundle" => "zelyra build <datei.zyl> --bundle --output <verzeichnis> --signing-key <schlüssel.pkcs8>\n\nErstellt ein Quellcode-Deployment mit Nachweis, SPDX-SBOM und Ed25519-Attestierung.",
         "wasm" => "zelyra wasm run <modul.wasm> <export> [<i32>...]\n\nFührt eine ausdrücklich ausgewählte i32-WebAssembly-Erweiterung ohne Hostimporte aus.",
         "verify" => "Befehl: zelyra verify <datei.zyl> [--json] [--smt-solver <pfad> [--smt-solver-arg <argument>...]] [--smt-solver-version <version>] [--smt-timeout-ms <1..60000>]\n\nFührt die verfügbaren statischen Verifikationsbedingungen aus und meldet ihren Status. Eine optionale SMT-LIB-2.6-Prüfung untersucht die Erfüllbarkeit unterstützter `requires`-Vorbedingungen. Der Solver wird nur mit `--smt-solver` gestartet; SAT/UNSAT sind ASSUMED und werden nicht unabhängig als Beweis geprüft. UNKNOWN, Timeout, Solverfehler und nicht unterstützte Ausdrücke bleiben UNVERIFIED. Unterstützt werden Boolesche Parameter sowie Int/UInt-Parameter mit Booleschen Verknüpfungen und Vergleichen.\n\nBeispiel: zelyra verify main.zyl --smt-solver z3 --smt-solver-arg -in --smt-solver-version 4.13 --smt-timeout-ms 1000 --json",
+        "privacy-setup-ledger" => "Befehl: zelyra privacy setup-ledger <datei.zyl>\n\nRichtet die dauerhaften Privacy-Tabellen für Dateizuordnung, Lösch-Tombstones und Schlüssel in der konfigurierten Projektdatenbank ein. Die Zelyra-Datei wird zuerst validiert; anschließend wird die erste deklarierte Projektdatenbank verwendet. Zugangsdaten kommen aus der Projekt-`.env` oder der Prozessumgebung.\n\nOptionen: keine. Der Befehl ändert das Datenbankschema und bietet keine Vorschau.\n\nBeispiel: zelyra privacy setup-ledger main.zyl",
         "privacy" => "Befehle: zelyra privacy map|export-plan|erase-plan <datei.zyl> [--format human|json|md]\n         zelyra privacy setup-ledger <datei.zyl>\n\nErzeugt aus `@pii`-, `@secret`- und `@redact`-Markierungen deterministische DSGVO-Bestands-, Auskunfts- und Lösch-/Anonymisierungspläne oder richtet die Privacy-/Lösch-Ledger-Tabellen in der Datenbank ein.",
         "test" => "Befehl: zelyra test [pfad] [--filter <teilstring>] [--format human|json]\n\nFührt deklarative `test \"...\" [uses ...] { ... }`-Blöcke isoliert aus. Tests mit `uses Database` laufen bei konfigurierter MariaDB-/MySQL- oder PostgreSQL-URL automatisch in einer Rollback-Transaktion.\n\nBeispiele:\n  zelyra test\n  zelyra test tests/invoices.zyl --filter rabatt\n  zelyra test main.zyl --format json",
         "doc" => "Befehl: zelyra doc <datei.zyl> [--openapi|--typescript]\n\nErzeugt Dokumentation beziehungsweise unterstützte API-Ausgaben aus einem Zelyra-Projekt.\n\nBeispiele:\n  zelyra doc main.zyl --openapi\n  zelyra doc main.zyl --typescript",
@@ -312,6 +329,7 @@ fn english_common_help(key: &str) -> &'static str {
         "build-bundle" => "zelyra build <file.zyl> --bundle --output <directory> --signing-key <key.pkcs8>\n\nBuilds a source deployment bundle with a proof, SPDX SBOM and Ed25519 attestation.",
         "wasm" => "zelyra wasm run <module.wasm> <export> [<i32>...]\n\nRuns an explicitly selected i32 WebAssembly extension without host imports.",
         "verify" => "Command: zelyra verify <file.zyl> [--json] [--smt-solver <path> [--smt-solver-arg <argument>...]] [--smt-solver-version <version>] [--smt-timeout-ms <1..60000>]\n\nRun available static verification conditions and report their status. An optional SMT-LIB 2.6 check evaluates satisfiability of supported `requires` preconditions. A solver starts only when `--smt-solver` is supplied; SAT/UNSAT are ASSUMED and are not independently proof-checked. UNKNOWN, timeout, solver errors, and unsupported expressions remain UNVERIFIED. Supported inputs are Boolean parameters and Int/UInt parameters with Boolean combinations and comparisons.\n\nExample: zelyra verify main.zyl --smt-solver z3 --smt-solver-arg -in --smt-solver-version 4.13 --smt-timeout-ms 1000 --json",
+        "privacy-setup-ledger" => "Command: zelyra privacy setup-ledger <file.zyl>\n\nCreate the durable privacy tables for file subjects, erasure tombstones, and encryption keys in the configured project database. Zelyra validates the entry file first, then uses the first declared project database. Credentials are read from the project `.env` file or process environment.\n\nOptions: none. This command changes the database schema and does not provide a preview.\n\nExample: zelyra privacy setup-ledger main.zyl",
         "privacy" => "Commands: zelyra privacy map|export-plan|erase-plan <file.zyl> [--format human|json|md]\n          zelyra privacy setup-ledger <file.zyl>\n\nGenerate deterministic GDPR data inventories, Art. 15/20 export plans, and Art. 17 erasure plans from `@pii`, `@secret`, and `@redact` annotations, or initialize the database privacy retention ledger tables.",
         "test" => "Command: zelyra test [path] [--filter <substring>] [--format human|json]\n\nRun declarative `test \"...\" [uses ...] { ... }` blocks in isolation. Tests declaring `uses Database` automatically execute inside a rollback-only transaction when a MariaDB/MySQL or PostgreSQL URL is configured.\n\nExamples:\n  zelyra test\n  zelyra test tests/invoices.zyl --filter discount\n  zelyra test main.zyl --format json",
         "doc" => "Command: zelyra doc <file.zyl> [--openapi|--typescript|--states|--workflows]\n\nGenerate documentation or supported API/process output from a Zelyra project.\n\nExamples:\n  zelyra doc main.zyl --openapi\n  zelyra doc main.zyl --typescript\n  zelyra doc main.zyl --states\n  zelyra doc main.zyl --workflows",

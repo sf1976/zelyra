@@ -343,8 +343,10 @@ are written as `?`.
 For mail without an HTML body, `mail_queue` takes five arguments: recipient,
 subject, text, filename, and content. `Bytes` must be a PDF produced by
 `render_pdf`; a `String` is allowed only with a literal `.ics` filename and is
-validated as `text/calendar`. With an HTML alternative it takes six arguments;
-the HTML body is fourth. Each message can contain at most one PDF or iCalendar
+validated as `text/calendar`. If its calendar object has one supported
+`METHOD` (`PUBLISH`, `REQUEST`, or `CANCEL`), the MIME `method` parameter is
+set to the same value. With an HTML alternative it takes six arguments; the
+HTML body is fourth. Each message can contain at most one PDF or iCalendar
 attachment up to 2 MiB. Filenames cannot include paths. The outbox payload
 limit is 3 MiB. Queueing remains part of the selected MariaDB/PostgreSQL
 transaction and delivery uses the existing explicitly started worker:
@@ -374,6 +376,13 @@ match calendar_icalendar_result(events, generated_at) {
     Err(message) => { print(message) }
 }
 ```
+
+For interactive scheduling, use `calendar_icalendar_request_result` for new
+requests and updates and `calendar_icalendar_cancel_result` for cancellations.
+Both return a calendar `String` that can be passed as the `.ics` content to
+`mail_queue`; its MIME `method` parameter matches the embedded `METHOD` value.
+The read-only feed renderer `calendar_icalendar_result` remains available for
+calendar subscriptions.
 
 The complete checkable example is
 [`examples/pdf_mail_outbox/main.zyl`](../examples/pdf_mail_outbox/main.zyl). This API

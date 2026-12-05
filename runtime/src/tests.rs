@@ -2064,6 +2064,168 @@ fn main() {}
 }
 
 #[test]
+fn calendar_icalendar_request_and_cancel_emit_checked_itip_messages() {
+    let source = r#"
+fn request(uid: String, start: Timestamp, end: Timestamp, organizer: String, attendee: String, sequence: Int, generated_at: Timestamp) -> Result<String, String> {
+    attendees: String[] = [attendee]
+    events: Tuple<String, Timestamp, Timestamp, String, String, String, String[], Int>[] = [(uid, start, end, "Room booking", "Booking details", organizer, attendees, sequence)]
+    return calendar_icalendar_request_result(events, generated_at)
+}
+fn cancel(uid: String, start: Timestamp, end: Timestamp, organizer: String, attendee: String, sequence: Int, generated_at: Timestamp) -> Result<String, String> {
+    attendees: String[] = [attendee]
+    events: Tuple<String, Timestamp, Timestamp, String, String, String, String[], Int>[] = [(uid, start, end, "Room booking", "Booking details", organizer, attendees, sequence)]
+    return calendar_icalendar_cancel_result(events, generated_at)
+}
+fn main() {}
+"#;
+    let program = parse(&lex(source).unwrap()).unwrap();
+    check(&program).expect("iTIP scheduling functions have checked tuple signatures");
+    let uid = Value::String("booking-opaque@example.test".into());
+    let start = Value::Timestamp(1_767_261_600_000);
+    let end = Value::Timestamp(1_767_265_200_000);
+    let organizer = Value::String("calendar@example.test".into());
+    let attendee = Value::String("customer@example.test".into());
+    let generated_at = Value::Timestamp(1_767_261_600_000);
+    let request = execute_function(
+        &program,
+        "request",
+        vec![
+            uid.clone(),
+            start.clone(),
+            end.clone(),
+            organizer.clone(),
+            attendee.clone(),
+            Value::Int(3),
+            generated_at.clone(),
+        ],
+        None,
+    )
+    .unwrap();
+    let Value::Result(Ok(request)) = request else {
+        panic!("expected a generated scheduling request, got {request:?}");
+    };
+    let Value::String(request) = *request else {
+        panic!("scheduling request result must contain a String");
+    };
+    assert!(request
+        .split("\r\n")
+        .filter(|line| !line.is_empty())
+        .all(|line| line.len() <= 75));
+    let unfolded_request = request.replace("\r\n ", "");
+    assert!(unfolded_request.contains("METHOD:REQUEST\r\n"));
+    assert!(unfolded_request.contains("UID:booking-opaque@example.test\r\n"));
+    assert!(unfolded_request.contains("SEQUENCE:3\r\n"));
+    assert!(unfolded_request.contains("ORGANIZER:mailto:calendar@example.test\r\n"));
+    assert!(unfolded_request.contains("ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:customer@example.test\r\n"));
+    assert!(unfolded_request.contains("STATUS:CONFIRMED\r\n"));
+
+    let cancellation = execute_function(
+        &program,
+        "cancel",
+        vec![
+            uid.clone(),
+            start.clone(),
+            end.clone(),
+            organizer.clone(),
+            attendee.clone(),
+            Value::Int(4),
+            generated_at.clone(),
+        ],
+        None,
+    )
+    .unwrap();
+    let Value::Result(Ok(cancellation)) = cancellation else {
+        panic!("expected a generated cancellation, got {cancellation:?}");
+    };
+    let Value::String(cancellation) = *cancellation else {
+        panic!("cancellation result must contain a String");
+    };
+    let unfolded_cancellation = cancellation.replace("\r\n ", "");
+    assert!(unfolded_cancellation.contains("METHOD:CANCEL\r\n"));
+    assert!(unfolded_cancellation.contains("UID:booking-opaque@example.test\r\n"));
+    assert!(unfolded_cancellation.contains("SEQUENCE:4\r\n"));
+    assert!(unfolded_cancellation.contains("ORGANIZER:mailto:calendar@example.test\r\n"));
+    assert!(unfolded_cancellation.contains("ATTENDEE:mailto:customer@example.test\r\n"));
+    assert!(unfolded_cancellation.contains("STATUS:CANCELLED\r\n"));
+
+    for (invalid_organizer, invalid_attendee, invalid_sequence, invalid_interval) in [
+        (
+            "calendar@example.test",
+            "customer@example.test\r\nATTENDEE:mailto:attacker@example.test",
+            1,
+            false,
+        ),
+        ("calendar@example.test", "customer@example.test", -1, false),
+        (
+            "calendar@example.test",
+            "customer@example.test",
+            2_147_483_648,
+            false,
+        ),
+        ("calendar@example.test", "customer@example.test", 1, true),
+    ] {
+        let invalid = execute_function(
+            &program,
+            "request",
+            vec![
+                uid.clone(),
+                if invalid_interval {
+                    end.clone()
+                } else {
+                    start.clone()
+                },
+                end.clone(),
+                Value::String(invalid_organizer.into()),
+                Value::String(invalid_attendee.into()),
+                Value::Int(invalid_sequence),
+                generated_at.clone(),
+            ],
+            None,
+        )
+        .unwrap();
+        assert!(matches!(invalid, Value::Result(Err(_))));
+    }
+
+    let malformed_event = |attendees: Vec<Value>| {
+        Value::Tuple(vec![
+            uid.clone(),
+            start.clone(),
+            end.clone(),
+            Value::String("Room booking".into()),
+            Value::String("Booking details".into()),
+            organizer.clone(),
+            Value::Array(attendees),
+            Value::Int(1),
+        ])
+    };
+    for attendees in [Vec::new(), vec![attendee.clone(), attendee.clone()]] {
+        let invalid = pure_builtins::execute_pure_builtin(
+            "calendar_icalendar_request_result",
+            vec![
+                Value::Array(vec![malformed_event(attendees)]),
+                generated_at.clone(),
+            ],
+            Span::default(),
+        )
+        .unwrap();
+        assert!(matches!(invalid, Value::Result(Err(_))));
+    }
+    let too_many_events = pure_builtins::execute_pure_builtin(
+        "calendar_icalendar_request_result",
+        vec![
+            Value::Array(vec![
+                malformed_event(vec![attendee.clone()]),
+                malformed_event(vec![attendee.clone()]),
+            ]),
+            generated_at.clone(),
+        ],
+        Span::default(),
+    )
+    .unwrap();
+    assert!(matches!(too_many_events, Value::Result(Err(_))));
+}
+
+#[test]
 fn calendar_declaration_checks_tenant_resource_time_and_state_bindings() {
     let source = r#"
 type TenantId = Id
@@ -6153,7 +6315,7 @@ fn main() {}
     ));
     drop(batches);
 
-    let calendar_feed = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Zelyra//Native Calendar//EN\r\nEND:VCALENDAR\r\n";
+    let calendar_feed = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Zelyra//Native Calendar//EN\r\nMETHOD:REQUEST\r\nEND:VCALENDAR\r\n";
     execute_function_with_host_services_and_capabilities_and_policies(
         &program,
         "enqueue_calendar",
@@ -6173,7 +6335,7 @@ fn main() {}
     assert_eq!(payload["attachments"][0]["filename"], "meeting.ics");
     assert_eq!(
         payload["attachments"][0]["content_type"],
-        "text/calendar; charset=utf-8"
+        "text/calendar; method=REQUEST; charset=utf-8"
     );
     drop(batches);
 

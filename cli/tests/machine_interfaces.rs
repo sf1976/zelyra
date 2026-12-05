@@ -1764,6 +1764,8 @@ fn every_documented_cli_command_has_specific_nested_help() {
         "zelyra outbox",
         "zelyra package lock",
         "zelyra db <create|setup|bootstrap|inspect|map|plan|apply|history>",
+        "zelyra files transfers <setup|list|recover>",
+        "zelyra privacy setup-ledger <file.zyl>",
     ] {
         assert!(
             overview.contains(command),
@@ -1805,6 +1807,12 @@ fn every_documented_cli_command_has_specific_nested_help() {
         &["audit", "verify", "--help"],
         &["audit", "prune", "--help"],
         &["form", "validate", "--help"],
+        &["files", "--help"],
+        &["files", "transfers", "--help"],
+        &["privacy", "--help"],
+        &["privacy", "setup-ledger", "--help"],
+        &["help", "privacy"],
+        &["help", "privacy", "setup-ledger"],
         &["db", "create", "--help"],
         &["db", "setup", "--help"],
         &["db", "bootstrap", "--help"],
@@ -1838,6 +1846,67 @@ fn every_documented_cli_command_has_specific_nested_help() {
             assert!(
                 !help.contains("Detaillierte Hilfe ist für diesen Befehl noch nicht verfügbar"),
                 "missing specific German help for {arguments:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn storage_transfer_and_privacy_ledger_help_is_reachable_in_both_languages() {
+    for (language, transfer_detail, ledger_detail) in [
+        (
+            "de",
+            "begrenzte Transfer-Metadaten",
+            "Optionen: keine. Der Befehl ändert das Datenbankschema",
+        ),
+        (
+            "en",
+            "bounded transfer metadata",
+            "Options: none. This command changes the database schema",
+        ),
+    ] {
+        let overview = Command::new(binary())
+            .arg("--help")
+            .env("ZELYRA_LANGUAGE", language)
+            .output()
+            .unwrap();
+        assert!(overview.status.success());
+        let overview = String::from_utf8_lossy(&overview.stderr);
+        assert!(overview.contains("zelyra files transfers <setup|list|recover>"));
+        assert!(overview.contains("zelyra privacy setup-ledger <file.zyl>"));
+
+        for arguments in [
+            &["files", "transfers", "--help"][..],
+            &["help", "files", "transfers"][..],
+        ] {
+            let output = Command::new(binary())
+                .args(arguments)
+                .env("ZELYRA_LANGUAGE", language)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let help = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                help.contains("zelyra files transfers"),
+                "{language}: {help}"
+            );
+            assert!(help.contains(transfer_detail), "{language}: {help}");
+        }
+
+        for arguments in [
+            &["privacy", "setup-ledger", "--help"][..],
+            &["help", "privacy", "setup-ledger"][..],
+        ] {
+            let output = Command::new(binary())
+                .args(arguments)
+                .env("ZELYRA_LANGUAGE", language)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let help = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                help.contains("zelyra privacy setup-ledger <") && help.contains(ledger_detail),
+                "{language}: {help}"
             );
         }
     }
