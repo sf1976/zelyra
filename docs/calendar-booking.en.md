@@ -207,7 +207,13 @@ cancellation or audit rolls back the transaction. The caller must enforce
 operator authorization and provide a verified tenant; the audit does not
 identify the operator. These functions do not expose a public management
 endpoint or rescheduling token. Raw tokens are secrets and must not be put in
-command arguments, URLs, or logs.
+command arguments, URLs, or logs. Operator commands `issue_cancel_token`
+with `[tenant_id, booking_id]`, `list_cancel_tokens` with `[tenant_id]`, and
+`revoke_cancel_token` with `[tenant_id, token_id]` support issuance and
+revocation on the example database. Issuance prints `[token_id, bearer_token]`;
+treat stdout as secret. Listing returns at most 200 recent entries without
+hashes or bearer values, and revocation by ID never requires the bearer value.
+These local commands do not authenticate the operator.
 
 Applications may call `queue_booking_reminders_with_message` with a subject
 and body; each must be nonempty and is limited to 200 and 10,000 characters

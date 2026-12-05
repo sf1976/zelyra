@@ -2072,6 +2072,54 @@ fn cancel_tokens_are_tenant_bound_single_use_and_transactional() {
         )
     };
     let booking = booking_id(&fixture.reserve(11, "cancel-token-booking")).unwrap();
+    let directory = temporary_directory("cancel-token-cli");
+    fs::create_dir_all(&directory).unwrap();
+    let entry = directory.join("main.zyl");
+    let source = include_str!("../../examples/native_calendar_booking.zyl");
+    fs::write(
+        &entry,
+        if fixture.postgres {
+            source.replace("engine: mariadb", "engine: postgres")
+        } else {
+            source.to_owned()
+        },
+    )
+    .unwrap();
+    fs::write(
+        directory.join("zelyra.toml"),
+        "[capabilities]\ndatabase = true\nemail = true\nclock = true\nrandom = true\n",
+    )
+    .unwrap();
+    let command = |name: &str, args: &str| {
+        Command::new(binary())
+            .args(["task", "run", entry.to_str().unwrap(), name, "--args", args])
+            .env("ZELYRA_DATABASE_MAIN_URL", &fixture.url)
+            .output()
+            .unwrap()
+    };
+    let issue_result = command("issue_cancel_token", &format!("[7,{booking}]"));
+    assert!(
+        issue_result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&issue_result.stderr)
+    );
+    let (id, secret) = String::from_utf8_lossy(&issue_result.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<(i64, String)>(line).ok())
+        .find(|(id, secret)| *id > 0 && secret.len() == 72)
+        .unwrap();
+    let listed = command("list_cancel_tokens", "[7]");
+    assert!(listed.status.success());
+    let text = String::from_utf8_lossy(&listed.stdout);
+    assert!(text.contains(&id.to_string()));
+    assert!(!text.contains(&secret));
+    for (tenant, expected) in [(9, "false"), (7, "true"), (7, "false")] {
+        let output = command("revoke_cancel_token", &format!("[{tenant},{id}]"));
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains(expected));
+    }
+    assert_denied(invoke("cancel_with_token", 7, Value::String(secret), Some(7)).unwrap());
+    fs::remove_dir_all(directory).unwrap();
     let issue = || match invoke("issue_cancel_token", 7, Value::Int(booking), Some(7)).unwrap() {
         Value::Result(Ok(value)) => match *value {
             Value::String(token) => token,

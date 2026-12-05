@@ -207,7 +207,13 @@ atomar; ein Fehler rollt die Transaktion zurück. Der Aufrufer muss
 Betreiberrechte und einen geprüften Mandanten durchsetzen; das Audit nennt
 keinen Betreiber. Ein öffentlicher Verwaltungsendpunkt oder Umbuchungstoken ist
 damit nicht enthalten. Rohe Tokens sind geheim und gehören weder in
-Kommandoargumente noch in URLs oder Logs.
+Kommandoargumente noch in URLs oder Logs. Betreiberbefehle `issue_cancel_token`
+mit `[tenant_id, booking_id]`, `list_cancel_tokens` mit `[tenant_id]` und
+`revoke_cancel_token` mit `[tenant_id, token_id]` unterstützen Ausgabe und
+Widerruf auf der Beispieldatenbank. Die Ausgabe enthält `[token_id, bearer_token]`;
+stdout ist geheim zu behandeln. Die Liste enthält höchstens 200 aktuelle
+Einträge ohne Hashes oder Bearer-Werte; der Widerruf anhand der ID benötigt
+keinen Bearer-Wert. Diese lokalen Befehle authentifizieren den Betreiber nicht.
 
 Das Beispiel enthält `add_weekly_availability` und
 `disable_weekly_availability` zum Anlegen und Deaktivieren von Wochenregeln.

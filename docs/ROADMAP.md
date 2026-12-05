@@ -2853,7 +2853,9 @@ An opt-in public booking endpoint resolves the tenant from the token hash and
 checks token consumption, booking and audit in one transaction on MariaDB and
 PostgreSQL. Separate trusted-tenant cancellation-token building blocks bind one
 booking and atomically consume the token with cancellation, audit and outbox.
-Public management and feed links remain open.
+Operators can issue, list and revoke cancellation tokens locally by ID; local
+commands do not authenticate the operator. Public management and feed links
+remain open.
 The [provider adapter](calendar-provider.en.md) offers embedding callers
 bounded Google/Microsoft event creation and conditional Google updates with
 mock-host coverage. It is not yet a complete synchronized, audited worker.

@@ -122,6 +122,7 @@ table booking_cancel_token_audit scoped by tenant_id: TenantId {
 }
 
 struct BookingCancelToken { booking_id: Id expires_at: Timestamp consumed: Bool revoked: Bool }
+struct BookingCancelTokenSummary { id: Id booking_id: Id expires_at: Timestamp consumed: Bool revoked: Bool }
 
 struct PriorBooking { id: Id request_hash: String }
 struct BookingStatus { status: String }
@@ -695,6 +696,49 @@ fn revoke_cancel_token(tenant_id: TenantId, token: String) -> Result<Bool, Strin
     }
 }
 
+fn list_cancel_tokens(tenant_id: TenantId) -> BookingCancelTokenSummary[]
+    uses Database(read: [booking_cancel_tokens])
+{
+    return sql_decode<BookingCancelTokenSummary[]>(sql<Int[]> {
+        SELECT id, booking_id, expires_at, consumed, revoked FROM booking_cancel_tokens
+        WHERE tenant_id = :tenant_id ORDER BY id DESC LIMIT 200
+    })
+}
+
+fn issued_cancel_token_id(tenant_id: TenantId, token_hash: String) -> Id
+    uses Database(read: [booking_cancel_tokens])
+{
+    return sql_decode<Id>(sql<Int> {
+        SELECT id FROM booking_cancel_tokens WHERE tenant_id = :tenant_id AND token_hash = :token_hash
+    })
+}
+
+fn revoke_cancel_token_by_id(tenant_id: TenantId, token_id: Id) -> Result<Bool, String>
+    uses Database(read: [booking_cancel_tokens]), Database(write: [booking_cancel_tokens, booking_cancel_token_audit])
+{
+    transaction {
+        rows = sql_decode<BookingCancelTokenSummary[]>(sql<Int[]> {
+            SELECT id, booking_id, expires_at, consumed, revoked FROM booking_cancel_tokens
+            WHERE tenant_id = :tenant_id AND id = :token_id FOR UPDATE
+        })
+        if len(rows) == 0 { return Ok(false) }
+        if rows[0].consumed || rows[0].revoked { return Ok(false) }
+        token_hash = sql_decode<String>(sql<Int> {
+            SELECT token_hash FROM booking_cancel_tokens WHERE tenant_id = :tenant_id AND id = :token_id
+        })
+        booking_id = rows[0].booking_id
+        sql {
+            UPDATE booking_cancel_tokens SET revoked = true
+            WHERE tenant_id = :tenant_id AND id = :token_id AND consumed = false AND revoked = false
+        }
+        sql {
+            INSERT INTO booking_cancel_token_audit (tenant_id, booking_id, token_hash, action)
+            VALUES (:tenant_id, :booking_id, :token_hash, 'revoked')
+        }
+        return Ok(true)
+    }
+}
+
 // Queue one reminder per confirmed booking. The row lock and marker share the
 // outbox transaction, so concurrent task runs cannot send duplicate reminders.
 fn queue_booking_reminders(tenant_id: TenantId, from: Timestamp,
@@ -862,6 +906,9 @@ command prepare_demo { handler: prepare_demo_cli }
 command issue_token { handler: issue_booking_token_cli }
 command list_tokens { handler: list_booking_tokens_cli }
 command revoke_token { handler: revoke_booking_token_cli }
+command issue_cancel_token { handler: issue_cancel_token_cli }
+command list_cancel_tokens { handler: list_cancel_tokens_cli }
+command revoke_cancel_token { handler: revoke_cancel_token_cli }
 command reserve { handler: reserve_booking_cli }
 command cancel { handler: cancel_booking_cli }
 command remind { handler: queue_booking_reminders_cli }
@@ -924,6 +971,39 @@ fn revoke_booking_token_cli(tenant_number: Int, token_number: Int)
     tenant_id = json_decode<TenantId>(json_encode(tenant_number))
     token_id = json_decode<Id>(json_encode(token_number))
     result = revoke_booking_token_by_id(tenant_id, token_id)
+    assert_ok(result)
+    print(json_encode(result))
+}
+
+// Stdout contains a bearer secret; transmit it privately and do not log it.
+fn issue_cancel_token_cli(tenant_number: Int, booking_number: Int)
+    uses Random, Clock, Database(read: [booking_events, booking_cancel_tokens]),
+         Database(write: [booking_cancel_tokens, booking_cancel_token_audit])
+{
+    tenant_id = json_decode<TenantId>(json_encode(tenant_number))
+    booking_id = json_decode<Id>(json_encode(booking_number))
+    result = issue_cancel_token(tenant_id, booking_id)
+    match result {
+        Err(message) => { assert(false, message) }
+        Ok(token) => {
+            token_hash = hash_sha256(token)
+            token_id = issued_cancel_token_id(tenant_id, token_hash)
+            print(json_encode((token_id, token)))
+        }
+    }
+}
+
+fn list_cancel_tokens_cli(tenant_number: Int) uses Database(read: [booking_cancel_tokens]) {
+    tenant_id = json_decode<TenantId>(json_encode(tenant_number))
+    print(json_encode(list_cancel_tokens(tenant_id)))
+}
+
+fn revoke_cancel_token_cli(tenant_number: Int, token_number: Int)
+    uses Database(read: [booking_cancel_tokens]), Database(write: [booking_cancel_tokens, booking_cancel_token_audit])
+{
+    tenant_id = json_decode<TenantId>(json_encode(tenant_number))
+    token_id = json_decode<Id>(json_encode(token_number))
+    result = revoke_cancel_token_by_id(tenant_id, token_id)
     assert_ok(result)
     print(json_encode(result))
 }
