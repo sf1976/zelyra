@@ -210,11 +210,16 @@ PostgreSQL. Public rescheduling and feed tokens remain unavailable.
 
 The example also exposes trusted-tenant `issue_reschedule_token`,
 `reschedule_with_token`, and `revoke_reschedule_token` functions. Each token is
-bound to one booking, stored as a SHA-256 hash, expires after 15 minutes and is
+bound to one booking and its resource at issuance, stored as a SHA-256 hash, expires after 15 minutes and is
 consumed at most once in the same transaction as the checked reschedule, outbox
 and audit. An unavailable target or audit failure rolls back token consumption.
-The caller must enforce operator permissions and provide the verified tenant;
-the audit does not identify an operator. The operator commands `issue_reschedule_token [tenant_id, booking_id]`,
+A token permits changing the time only if the booking is on that resource
+at redemption; a resource change requires an authorized operator and a new token.
+Existing databases from earlier unreleased example revisions need a reviewed
+migration for the new required `booking_reschedule_tokens.room_id` column;
+previous unbound tokens must not be silently upgraded. The caller must enforce
+operator permissions and provide the verified tenant; the audit does not
+identify an operator. The operator commands `issue_reschedule_token [tenant_id, booking_id]`,
 `list_reschedule_tokens [tenant_id]` and `revoke_reschedule_token [tenant_id,
 token_id]` use the same `task run ... --args` syntax as cancellation. Issuance
 prints `[token_id, bearer_token]`; protect stdout and transmit the bearer only

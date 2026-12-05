@@ -127,6 +127,7 @@ table booking_reschedule_tokens scoped by tenant_id: TenantId {
     id: Id primary auto
     tenant_id: TenantId required
     booking: booking_events required
+    room_id: Id required
     token_hash: String(64) required unique
     expires_at: Timestamp required
     consumed: Bool required default false
@@ -143,7 +144,8 @@ table booking_reschedule_token_audit scoped by tenant_id: TenantId {
 }
 
 struct BookingCancelToken { booking_id: Id expires_at: Timestamp consumed: Bool revoked: Bool }
-struct BookingRescheduleToken { booking_id: Id expires_at: Timestamp consumed: Bool revoked: Bool }
+struct BookingRescheduleToken { booking_id: Id room_id: Id expires_at: Timestamp consumed: Bool revoked: Bool }
+struct BookingResourceStatus { room_id: Id status: String }
 struct BookingRescheduleTokenSummary { id: Id booking_id: Id expires_at: Timestamp consumed: Bool revoked: Bool }
 struct BookingCancelTokenSummary { id: Id booking_id: Id expires_at: Timestamp consumed: Bool revoked: Bool }
 
@@ -952,13 +954,14 @@ fn issue_reschedule_token(tenant_id: TenantId, booking_id: Id) -> Result<String,
         Ok(deadline) => { expires_at = deadline }
     }
     transaction {
-        rows = sql_decode<BookingStatus[]>(sql<Int[]> {
-            SELECT status FROM booking_events WHERE tenant_id = :tenant_id AND id = :booking_id FOR UPDATE
+        rows = sql_decode<BookingResourceStatus[]>(sql<Int[]> {
+            SELECT room_id, status FROM booking_events WHERE tenant_id = :tenant_id AND id = :booking_id FOR UPDATE
         })
         if len(rows) != 1 || rows[0].status != "Confirmed" { return Err("The booking is unavailable") }
+        room_id = rows[0].room_id
         sql {
-            INSERT INTO booking_reschedule_tokens (tenant_id, booking_id, token_hash, expires_at, consumed, revoked)
-            VALUES (:tenant_id, :booking_id, :token_hash, :expires_at, false, false)
+            INSERT INTO booking_reschedule_tokens (tenant_id, booking_id, room_id, token_hash, expires_at, consumed, revoked)
+            VALUES (:tenant_id, :booking_id, :room_id, :token_hash, :expires_at, false, false)
         }
         sql {
             INSERT INTO booking_reschedule_token_audit (tenant_id, booking_id, token_hash, action)
@@ -980,7 +983,7 @@ fn reschedule_with_token(tenant_id: TenantId, token: String, target_room_id: Id,
     token_hash = hash_sha256(token)
     transaction {
         rows = sql_decode<BookingRescheduleToken[]>(sql<Int[]> {
-            SELECT booking_id, expires_at, consumed, revoked FROM booking_reschedule_tokens
+            SELECT booking_id, room_id, expires_at, consumed, revoked FROM booking_reschedule_tokens
             WHERE tenant_id = :tenant_id AND token_hash = :token_hash FOR UPDATE
         })
         if len(rows) != 1 { return Err("Invalid rescheduling token") }
@@ -988,6 +991,13 @@ fn reschedule_with_token(tenant_id: TenantId, token: String, target_room_id: Id,
             return Err("Invalid rescheduling token")
         }
         booking_id = rows[0].booking_id
+        if target_room_id != rows[0].room_id { return Err("The target resource is unavailable") }
+        current = sql_decode<BookingResourceStatus[]>(sql<Int[]> {
+            SELECT room_id, status FROM booking_events WHERE tenant_id = :tenant_id AND id = :booking_id
+        })
+        if len(current) != 1 || current[0].room_id != rows[0].room_id || current[0].status != "Confirmed" {
+            return Err("The booking has changed")
+        }
         result = reschedule_booking(tenant_id, booking_id, target_room_id, starts_at, ends_at)
         match result {
             Err(message) => { return Err(message) }
@@ -1015,7 +1025,7 @@ fn revoke_reschedule_token(tenant_id: TenantId, token: String) -> Result<Bool, S
     token_hash = hash_sha256(token)
     transaction {
         rows = sql_decode<BookingRescheduleToken[]>(sql<Int[]> {
-            SELECT booking_id, expires_at, consumed, revoked FROM booking_reschedule_tokens
+            SELECT booking_id, room_id, expires_at, consumed, revoked FROM booking_reschedule_tokens
             WHERE tenant_id = :tenant_id AND token_hash = :token_hash FOR UPDATE
         })
         if len(rows) != 1 { return Ok(false) }

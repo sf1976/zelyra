@@ -2989,3 +2989,7 @@ Umbuchungstokens für geprüfte Mandanten binden eine Buchung und verbrauchen da
 Token gemeinsam mit geprüfter Umbuchung, Audit und Outbox. Lokale Befehle
 geben Tokens aus, listen sie auf und widerrufen sie; öffentliche Umbuchung
 bleibt offen.
+
+Umbuchungstokens binden nun die Ressource bei der Ausgabe und lehnen geänderte
+Ressourcen ab; ältere unveröffentlichte Beispielschemata brauchen eine geprüfte
+Migration.

@@ -210,10 +210,16 @@ PostgreSQL. Öffentliche Umbuchungs- und Feed-Tokens fehlen weiterhin.
 
 Das Beispiel bietet zusätzlich die Funktionen `issue_reschedule_token`,
 `reschedule_with_token` und `revoke_reschedule_token` für geprüfte Mandanten.
-Jedes Token bindet eine Buchung, wird als SHA-256-Hash gespeichert, läuft nach
+Jedes Token bindet eine Buchung und deren Ressource bei der Ausgabe, wird als
+SHA-256-Hash gespeichert, läuft nach
 15 Minuten ab und wird höchstens einmal gemeinsam mit der geprüften Umbuchung,
 Outbox und Audit verbraucht. Ein nicht verfügbares Ziel oder Auditfehler rollt
-den Tokenverbrauch zurück. Der Aufrufer muss Betreiberrechte und geprüften
+den Tokenverbrauch zurück. Ein Token ändert nur die Zeit, wenn die Buchung bei der Einlösung
+auf dieser Ressource liegt; ein Ressourcenwechsel erfordert einen berechtigten
+Betreiber und ein neues Token. Datenbanken älterer unveröffentlichter
+Beispielrevisionen benötigen eine geprüfte Migration der neuen Pflichtspalte
+`booking_reschedule_tokens.room_id`; alte ungebundene Tokens dürfen nicht still
+übernommen werden. Der Aufrufer muss Betreiberrechte und geprüften
 Mandanten erzwingen; das Audit nennt keinen Betreiber. Die Betreiberbefehle `issue_reschedule_token [tenant_id, booking_id]`,
 `list_reschedule_tokens [tenant_id]` und `revoke_reschedule_token [tenant_id,
 token_id]` verwenden dieselbe `task run ... --args`-Syntax wie bei der

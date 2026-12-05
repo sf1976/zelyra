@@ -2867,3 +2867,6 @@ rescheduling and feed links remain open.
 Trusted-tenant rescheduling tokens bind one booking and commit token consumption
 with the checked reschedule, audit and outbox. Local operator commands can issue,
 list and revoke tokens; public rescheduling remains open.
+
+Rescheduling tokens now bind the resource at issuance and reject a changed
+resource; older unreleased example schemas require a reviewed migration.

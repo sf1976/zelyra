@@ -2398,10 +2398,23 @@ fn reschedule_tokens_are_tenant_bound_single_use_and_transactional() {
     let expired = issue();
     fixture.apply("UPDATE booking_reschedule_tokens SET expires_at = '2000-01-01 00:00:00' WHERE revoked = false");
     assert_denied(redeem(&expired, 12, 7, Some(7)).unwrap());
+    let stale = issue();
+    fixture.query(
+        "UPDATE booking_events SET room_id = 12 WHERE tenant_id = 7 AND id = :id",
+        vec![("id".into(), QueryValue::Int(booking))],
+    );
+    assert_denied(redeem(&stale, 11, 7, Some(7)).unwrap());
+    fixture.query(
+        "UPDATE booking_events SET room_id = 11 WHERE tenant_id = 7 AND id = :id",
+        vec![("id".into(), QueryValue::Int(booking))],
+    );
     let token = issue();
     assert!(redeem(&token, 12, 7, Some(9)).is_err());
     assert_denied(redeem(&token, 12, 9, Some(9)).unwrap());
-    assert!(redeem(&token, 99, 7, Some(7)).is_err());
+    assert!(matches!(
+        redeem(&token, 99, 7, Some(7)),
+        Ok(Value::Result(Err(_)))
+    ));
     let hashes = fixture.query("SELECT token_hash FROM booking_reschedule_tokens", vec![]);
     assert!(hashes.rows.iter().all(|row| row[0] != token));
     let before_mail = fixture.outbox_count();
@@ -2421,7 +2434,7 @@ fn reschedule_tokens_are_tenant_bound_single_use_and_transactional() {
                         vec![
                             Value::Int(7),
                             Value::String(token),
-                            Value::Int(12),
+                            Value::Int(11),
                             Value::Timestamp(START + HOUR),
                             Value::Timestamp(START + 2 * HOUR),
                         ],
@@ -2455,7 +2468,7 @@ fn reschedule_tokens_are_tenant_bound_single_use_and_transactional() {
                 vec![("id".into(), QueryValue::Int(booking))]
             )
             .rows[0][0],
-        "12"
+        "11"
     );
     assert_eq!(fixture.query("SELECT COUNT(*) FROM booking_reschedule_token_audit WHERE action = 'consumed' AND tenant_id = 7", vec![]).rows[0][0], "1");
     let second = booking_id(&fixture.reserve(13, "reschedule-audit-failure")).unwrap();
@@ -2478,7 +2491,7 @@ fn reschedule_tokens_are_tenant_bound_single_use_and_transactional() {
     };
     fixture.apply("DELETE FROM booking_reschedule_token_audit WHERE action = 'consumed'; ALTER TABLE booking_reschedule_token_audit ADD CONSTRAINT reject_reschedule_consumption CHECK (action <> 'consumed');");
     let before_failure = fixture.outbox_count();
-    let failure = redeem(&second_token, 14, 7, Some(7));
+    let failure = redeem(&second_token, 13, 7, Some(7));
     assert!(!matches!(failure, Ok(Value::Result(Ok(_)))));
     assert_eq!(fixture.outbox_count(), before_failure);
     assert_eq!(
