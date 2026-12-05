@@ -206,7 +206,7 @@ muss Handler und Berechtigungsgrenzen prüfen: Schema- und Signaturprüfung
 beweisen kein beliebiges Anwendungsverhalten. Die lokale CLI authentifiziert
 den Betreiber nicht und das Audit nennt ihn nicht. Live-Tests prüfen
 Mandantenfälschung, parallele Einlösung und Auditfehler auf MariaDB und
-PostgreSQL. Öffentliche Umbuchungs- und Feed-Tokens fehlen weiterhin.
+PostgreSQL. Öffentliche Feed-Tokens fehlen weiterhin.
 
 Das Beispiel bietet zusätzlich die Funktionen `issue_reschedule_token`,
 `reschedule_with_token` und `revoke_reschedule_token` für geprüfte Mandanten.
@@ -226,8 +226,31 @@ token_id]` verwenden dieselbe `task run ... --args`-Syntax wie bei der
 Stornierung. Die Ausgabe enthält `[token_id, bearer_token]`; stdout ist zu
 schützen und der Bearer nur vertraulich zu übertragen. Die Liste zeigt maximal
 200 aktuelle Einträge ohne Bearer-Werte oder Hashes; der Widerruf nutzt die ID.
-Lokale Befehle authentifizieren den Betreiber nicht. Ein öffentlicher
-Umbuchungsendpunkt fehlt weiterhin.
+Lokale Befehle authentifizieren den Betreiber nicht. Der optionale öffentliche Endpunkt wird unten beschrieben.
+
+## Optionale öffentliche Umbuchung
+
+`[calendar] public_rescheduling = true` aktiviert unabhängig von den anderen
+Routen `POST /__zelyra/calendar/reschedule`. Der `application/json`-Body enthält
+`{"token":"<bearer>","starts_at":1704070800000,"ends_at":1704074400000}`;
+Zeitstempel sind Unix-Millisekunden. Mandanten-, Buchungs- und Ressourcen-IDs
+dürfen nicht übergeben werden. Der Server leitet sie aus dem Token ab und
+erlaubt nur eine Zeitänderung auf der gebundenen Ressource. Verfügbarkeit und
+Kapazität werden geprüft; eine bei Einlösung abweichende Ressource wird abgelehnt.
+Erfolg liefert `200` und `{"rescheduled":true}`, ein ungültiges Token `404`,
+eine abgelehnte Änderung `409`, interne Fehler `503`. Antworten verwenden
+`no-store` und `no-referrer`; das Limit von 30 Anfragen pro Minute und
+verbindender IP gilt je Prozess. Ein betreiberverwalteter Proxy muss TLS und
+gemeinsame Limits bereitstellen; Request-Bodies dürfen nicht geloggt werden.
+Tokens gelten 15 Minuten, sind einmalig und dürfen nur vertraulich übertragen
+werden, niemals in URL, Argument oder Log.
+
+Tokenverbrauch, Umbuchung, Outbox und Audit committen gemeinsam; Fehler rollen
+sie zurück. Der Projekteigentümer muss Handler und Berechtigungen prüfen:
+Schema- und Signaturprüfung beweisen kein Verhalten. Lokale Betreiberbefehle
+authentifizieren niemanden; das Audit nennt keinen Betreiber. Dispatch-Tests auf
+MariaDB/PostgreSQL prüfen gefälschte Ressourcen-IDs, parallele Einlösung und
+Audit-Rollback; Server-Tests prüfen Ausgabe und Einlösung.
 
 ## Grenzen
 
@@ -297,8 +320,8 @@ Ressourcen prüfen Kapazität und Verfügbarkeit atomar und senden eine generisc
 Aktualisierungs-Mail. Erinnerungen sind je Buchung idempotent, verwenden aber
 einen generischen Text und benötigen einen externen Scheduler. Wochenregeln und
 Datums-Ausnahmen werden im Beispiel persistiert und angewendet. Weiterhin fehlen
-Verwaltungs-UI/API für Pläne, eigene Vorlagen, öffentliche Umbuchungstokens
-und die vollständige Synchronisierung mit externen Anbietern. Die optionalen
-Routen erlauben öffentliche Buchungen und Stornierungen. Die
+Verwaltungs-UI/API für Pläne, eigene Vorlagen und die vollständige
+Synchronisierung mit externen Anbietern. Die optionalen Routen erlauben
+öffentliche Buchungen, Stornierungen und zeitliche Umbuchungen. Die
 Plattform bietet eine mandantenautorisierte native Kalenderansicht. Die offenen
 Punkte bleiben zusammen mit breiter Browser- und Upgrade-Abnahme Release-Gates.

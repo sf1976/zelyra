@@ -1914,7 +1914,7 @@ fn public_booking_runs_through_cli_server_and_project_env() {
     assert!(!disabled_check.status.success());
     assert!(String::from_utf8_lossy(&disabled_check.stderr)
         .contains("public calendar booking requires the API and web features"));
-    fs::write(&config, "[calendar]\npublic_booking = true\npublic_cancellation = true\n[capabilities]\ndatabase = true\nemail = true\nclock = true\nrandom = true\n").unwrap();
+    fs::write(&config, "[calendar]\npublic_booking = true\npublic_cancellation = true\npublic_rescheduling = true\n[capabilities]\ndatabase = true\nemail = true\nclock = true\nrandom = true\n").unwrap();
     let issued = Command::new(binary())
         .args([
             "task",
@@ -2004,6 +2004,51 @@ fn public_booking_runs_through_cli_server_and_project_env() {
         ["booking_id"]
         .as_i64()
         .unwrap();
+    let issued_reschedule = Command::new(binary())
+        .args([
+            "task",
+            "run",
+            entry.to_str().unwrap(),
+            "issue_reschedule_token",
+            "--args",
+            &format!("[7,{booking_id}]"),
+        ])
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .env_remove("DATABASE_URL")
+        .env_remove("ZELYRA_FEATURE_API")
+        .output()
+        .unwrap();
+    assert!(
+        issued_reschedule.status.success(),
+        "{}",
+        String::from_utf8_lossy(&issued_reschedule.stderr)
+    );
+    let (_, reschedule_token) = String::from_utf8_lossy(&issued_reschedule.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<(i64, String)>(line).ok())
+        .find(|(_, value)| value.len() == 72)
+        .unwrap();
+    let mut reschedule_stream =
+        TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+    reschedule_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let body =
+        serde_json::json!({"token":reschedule_token,"starts_at":START+HOUR,"ends_at":START+2*HOUR})
+            .to_string();
+    write!(reschedule_stream, "POST /__zelyra/calendar/reschedule HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+    let mut reschedule_response = String::new();
+    reschedule_stream
+        .read_to_string(&mut reschedule_response)
+        .unwrap();
+    assert!(
+        reschedule_response.starts_with("HTTP/1.1 200 "),
+        "{reschedule_response}"
+    );
+    assert!(!reschedule_response.contains(&reschedule_token));
+    assert!(reschedule_response
+        .to_ascii_lowercase()
+        .contains("cache-control: no-store"));
     let issued_cancel = Command::new(binary())
         .args([
             "task",

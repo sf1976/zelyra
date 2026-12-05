@@ -8729,6 +8729,47 @@ fn validate_project_features(path: &str, program: &zelyra_ast::Program) -> Resul
         );
         return Err(());
     }
+    let public_calendar_rescheduling = match calendar_public_booking::rescheduling_enabled(path) {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            diagnostic(path, "E-CALENDAR-005", &error, 1, 1);
+            return Err(());
+        }
+    };
+    if public_calendar_rescheduling
+        && (!feature_enabled(&features, "api") || !feature_enabled(&features, "web"))
+    {
+        diagnostic(
+            path,
+            "E-FEATURE-001",
+            "public calendar rescheduling requires the API and web features",
+            1,
+            1,
+        );
+        return Err(());
+    }
+    if public_calendar_rescheduling && !calendar_public_booking::compatible_rescheduling(program) {
+        diagnostic(
+            path,
+            "E-CALENDAR-005",
+            "public rescheduling requires the native rescheduling token table and handler contract",
+            1,
+            1,
+        );
+        return Err(());
+    }
+    if public_calendar_rescheduling
+        && project_uses_reserved_route(program, calendar_public_booking::RESCHEDULE_PATH)
+    {
+        diagnostic(
+            path,
+            "E-WEB-005",
+            "route conflicts with the enabled public calendar rescheduling endpoint",
+            1,
+            1,
+        );
+        return Err(());
+    }
     if public_calendar_booking
         && (!feature_enabled(&features, "api") || !feature_enabled(&features, "web"))
     {
@@ -13073,6 +13114,16 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
     if public_calendar_cancellation && validate_project_features(&path, &program).is_err() {
         return ExitCode::from(1);
     }
+    let public_calendar_rescheduling = match calendar_public_booking::rescheduling_enabled(&path) {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            diagnostic(&path, "E-CALENDAR-005", &error, 1, 1);
+            return ExitCode::from(1);
+        }
+    };
+    if public_calendar_rescheduling && validate_project_features(&path, &program).is_err() {
+        return ExitCode::from(1);
+    }
     if public_calendar_booking {
         match project_features(&path) {
             Ok(features)
@@ -13093,7 +13144,7 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
             }
         }
     }
-    if (public_calendar_booking || public_calendar_cancellation)
+    if (public_calendar_booking || public_calendar_cancellation || public_calendar_rescheduling)
         && validate_program(&path, &source, program.clone()).is_err()
     {
         return ExitCode::from(1);
@@ -13119,6 +13170,7 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
         && program.apis.is_empty()
         && !public_calendar_booking
         && !public_calendar_cancellation
+        && !public_calendar_rescheduling
     {
         eprintln!("error[E-WEB-001]: {path} does not define a page, form, CRUD resource, or API");
         return ExitCode::from(1);
@@ -13640,6 +13692,20 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
     }
     if public_calendar_cancellation {
         match calendar_public_booking::cancellation_route(
+            &program,
+            database_url.clone(),
+            capability_grants.as_ref(),
+            runtime_policy.as_ref(),
+        ) {
+            Ok(route) => api_routes.push(route),
+            Err(error) => {
+                diagnostic(&path, "E-CALENDAR-005", &error, 1, 1);
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if public_calendar_rescheduling {
+        match calendar_public_booking::rescheduling_route(
             &program,
             database_url.clone(),
             capability_grants.as_ref(),

@@ -18,6 +18,7 @@ use zelyra_web::{ApiRoute, Response};
 
 pub(super) const PATH: &str = "/__zelyra/calendar/book";
 pub(super) const CANCEL_PATH: &str = "/__zelyra/calendar/cancel";
+pub(super) const RESCHEDULE_PATH: &str = "/__zelyra/calendar/reschedule";
 const MAX_BODY_BYTES: usize = 4096;
 
 #[derive(Deserialize)]
@@ -37,6 +38,10 @@ pub(super) fn project_enabled(path: &str) -> Result<bool, String> {
 
 pub(super) fn cancellation_enabled(path: &str) -> Result<bool, String> {
     config_enabled(path, "public_cancellation")
+}
+
+pub(super) fn rescheduling_enabled(path: &str) -> Result<bool, String> {
+    config_enabled(path, "public_rescheduling")
 }
 
 fn config_enabled(path: &str, name: &str) -> Result<bool, String> {
@@ -269,6 +274,79 @@ pub(super) fn compatible_cancellation(program: &Program) -> bool {
         })
 }
 
+pub(super) fn compatible_rescheduling(program: &Program) -> bool {
+    if !compatible_program(program) {
+        return false;
+    }
+    let scoped = |name: &str| {
+        program
+            .tables
+            .iter()
+            .find(|table| table.name == name)
+            .filter(|table| {
+                table.tenant_scope.as_ref().is_some_and(|scope| {
+                    scope.column == "tenant_id"
+                        && scope.tenant_type == Type::Named("TenantId".into())
+                })
+            })
+    };
+    let Some(tokens) = scoped("booking_reschedule_tokens") else {
+        return false;
+    };
+    let Some(audit) = scoped("booking_reschedule_token_audit") else {
+        return false;
+    };
+    let has = |table: &zelyra_ast::TableDef, name: &str, ty: Type| {
+        table.columns.iter().any(|c| {
+            c.name == name
+                && c.required
+                && c.ty == ty
+                && c.storage_name.as_deref().is_none_or(|n| n == name)
+        })
+    };
+    if !has(tokens, "tenant_id", Type::Named("TenantId".into()))
+        || !has(tokens, "room_id", Type::Named("Id".into()))
+        || !has(tokens, "expires_at", Type::Timestamp)
+        || !has(tokens, "consumed", Type::Bool)
+        || !has(tokens, "revoked", Type::Bool)
+        || !tokens.columns.iter().any(|c| {
+            c.name == "token_hash"
+                && c.required
+                && c.unique
+                && c.length == Some(64)
+                && c.ty == Type::String
+                && c.storage_name.as_deref().is_none_or(|n| n == "token_hash")
+        })
+        || !tokens.columns.iter().any(|c| {
+            c.name == "booking"
+                && c.required
+                && c.ty == Type::Named("booking_events".into())
+                && c.storage_name.as_deref().is_none_or(|n| n == "booking_id")
+        })
+        || !has(audit, "tenant_id", Type::Named("TenantId".into()))
+        || !has(audit, "booking_id", Type::Named("Id".into()))
+        || !has(audit, "token_hash", Type::String)
+        || !has(audit, "action", Type::String)
+    {
+        return false;
+    }
+    program
+        .functions
+        .iter()
+        .find(|f| f.name == "reschedule_with_token")
+        .is_some_and(|f| {
+            f.type_params.is_empty()
+                && f.params.iter().map(|p| &p.ty).eq([
+                    &Type::Named("TenantId".into()),
+                    &Type::String,
+                    &Type::Named("Id".into()),
+                    &Type::Timestamp,
+                    &Type::Timestamp,
+                ])
+                && f.return_type == Some(Type::Result(Box::new(Type::Bool), Box::new(Type::String)))
+        })
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CancellationRequest {
@@ -318,6 +396,63 @@ pub(super) fn cancellation_route(
             Ok(())
         });
         match result { Ok(()) => { let mut r = Response::json(200, "{\"cancelled\":true}"); r.headers.push(("Referrer-Policy".into(), "no-referrer".into())); r.headers.push(("X-Content-Type-Options".into(), "nosniff".into())); no_store(r) }, Err(e) if e.message == "invalid-token" => response(404, "CancellationUnavailable"), Err(e) if e.message == "cancel-denied" => response(409, "CancellationUnavailable"), Err(_) => response(503, "CancellationUnavailable") }
+    }).with_metadata(Some("v1".into()), false, Some(zelyra_ast::ApiRateLimit { requests: 30, window_seconds: 60 })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReschedulingRequest {
+    token: String,
+    starts_at: i64,
+    ends_at: i64,
+}
+
+pub(super) fn rescheduling_route(
+    program: &Program,
+    database_url: Option<String>,
+    grants: Option<&HashSet<String>>,
+    policy: Option<&RuntimePolicy>,
+) -> Result<ApiRoute, String> {
+    if !compatible_rescheduling(program) {
+        return Err(
+            "public rescheduling requires the native rescheduling token table and handler contract"
+                .into(),
+        );
+    }
+    let database_url = database_url.ok_or("public rescheduling requires a configured database")?;
+    if grants.is_some_and(|g| {
+        !g.contains("Database") && (!g.contains("Database(read)") || !g.contains("Database(write)"))
+    }) {
+        return Err("public rescheduling requires database read and write capabilities".into());
+    }
+    let program = Arc::new(program.clone());
+    let grants = grants.cloned();
+    let policy = policy.cloned();
+    Ok(ApiRoute::new("POST", RESCHEDULE_PATH, move |request, _| {
+        if request.body.len() > MAX_BODY_BYTES { return response(413, "RequestTooLarge"); }
+        if !request.headers.get("content-type").is_some_and(|v| v.split(';').next().is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))) { return response(415, "UnsupportedMediaType"); }
+        let Ok(input) = serde_json::from_str::<ReschedulingRequest>(&request.body) else { return response(400, "InvalidRequest"); };
+        if input.token.len() != 72 || !input.token.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') { return response(400, "InvalidRequest"); }
+        let valid_interval = zelyra_ast::temporal::timestamp_bounds_millis().is_some_and(|(min, max)| input.starts_at >= min && input.ends_at <= max && input.ends_at > input.starts_at);
+        if !valid_interval { return response(400, "InvalidRequest"); }
+        let digest = format!("{:x}", Sha256::digest(input.token.as_bytes()));
+        let now = if is_postgres_url(&database_url) { "clock_timestamp()" } else { "UTC_TIMESTAMP(6)" };
+        let error = |message: &str| DatabaseError { message: message.into() };
+        let result = with_advisory_decision_transaction(&database_url, &format!("calendar-reschedule:{digest}"), |transaction| {
+            let rows = transaction.execute(&Query { sql: format!("SELECT tenant_id, room_id FROM booking_reschedule_tokens WHERE token_hash = :hash AND consumed = false AND revoked = false AND expires_at > {now} LIMIT 2 FOR UPDATE"), params: vec![("hash".into(), QueryValue::String(digest.clone()))] })?;
+            let [row] = rows.rows.as_slice() else { return Err(error("invalid-token")); };
+            let tenant_id = row.first().and_then(|v| v.parse::<i64>().ok()).filter(|v| *v > 0).ok_or_else(|| error("invalid-token"))?;
+            let room_id = row.get(1).and_then(|v| v.parse::<i64>().ok()).filter(|v| *v > 0).ok_or_else(|| error("invalid-token"))?;
+            let outcome = {
+                let mut query = |query: &Query| transaction.execute(query).map_err(|e| e.to_string());
+                execute_api_function_captured_with_transactional_query(&program, "reschedule_with_token", vec![Value::Int(tenant_id), Value::String(input.token), Value::Int(room_id), Value::Timestamp(input.starts_at), Value::Timestamp(input.ends_at)], VerifiedApiTransactionContext { database_url: &database_url, grants: grants.as_ref(), policy: policy.as_ref(), tenant_id }, &mut query)
+            };
+            match outcome.value { Some(Value::Result(Ok(value))) if matches!(*value, Value::Bool(true)) => {}, Some(Value::Result(Err(_))) => return Err(error("reschedule-denied")), _ => return Err(error("handler-failed")) }
+            let checked = transaction.execute(&Query { sql: format!("SELECT COUNT(*) FROM booking_reschedule_tokens t JOIN booking_reschedule_token_audit a ON a.tenant_id = t.tenant_id AND a.token_hash = t.token_hash AND a.booking_id = t.booking_id JOIN booking_events e ON e.tenant_id = t.tenant_id AND e.id = t.booking_id WHERE t.tenant_id = :tenant AND t.token_hash = :hash AND t.consumed = true AND t.revoked = false AND t.expires_at > {now} AND a.action = 'consumed' AND e.status = 'Confirmed' AND e.room_id = t.room_id AND e.starts_at = :starts AND e.ends_at = :ends"), params: vec![("tenant".into(), QueryValue::Int(tenant_id)), ("hash".into(), QueryValue::String(digest.clone())), ("starts".into(), QueryValue::Timestamp(input.starts_at)), ("ends".into(), QueryValue::Timestamp(input.ends_at))] })?;
+            if checked.rows.first().and_then(|r| r.first()).map(String::as_str) != Some("1") { return Err(error("postcondition-failed")); }
+            Ok(())
+        });
+        match result { Ok(()) => { let mut r = Response::json(200, "{\"rescheduled\":true}"); r.headers.push(("Referrer-Policy".into(), "no-referrer".into())); r.headers.push(("X-Content-Type-Options".into(), "nosniff".into())); no_store(r) }, Err(e) if e.message == "invalid-token" => response(404, "RescheduleUnavailable"), Err(e) if e.message == "reschedule-denied" => response(409, "RescheduleUnavailable"), Err(_) => response(503, "RescheduleUnavailable") }
     }).with_metadata(Some("v1".into()), false, Some(zelyra_ast::ApiRateLimit { requests: 30, window_seconds: 60 })))
 }
 
@@ -462,6 +597,15 @@ mod tests {
         let parse = |text: &str| zelyra_parser::parse(&zelyra_lexer::lex(text).unwrap()).unwrap();
         assert!(compatible_program(&parse(source)));
         assert!(compatible_cancellation(&parse(source)));
+        assert!(compatible_rescheduling(&parse(source)));
+        assert!(!compatible_rescheduling(&parse(&source.replace(
+            "fn reschedule_with_token(",
+            "fn renamed_reschedule_handler("
+        ))));
+        assert!(!compatible_rescheduling(&parse(&source.replace(
+            "table booking_reschedule_tokens scoped by tenant_id: TenantId",
+            "table booking_reschedule_tokens"
+        ))));
         assert!(!compatible_cancellation(&parse(&source.replace(
             "fn cancel_with_token(",
             "fn renamed_cancel_handler("
@@ -507,6 +651,11 @@ mod tests {
         assert!(project_enabled(source.to_str().unwrap()).unwrap());
         std::fs::write(&config, "[calendar]\npublic_booking = false\n").unwrap();
         assert!(!project_enabled(source.to_str().unwrap()).unwrap());
+        std::fs::write(&config, "[calendar]\npublic_rescheduling = true\n").unwrap();
+        assert!(rescheduling_enabled(source.to_str().unwrap()).unwrap());
+        assert!(!project_enabled(source.to_str().unwrap()).unwrap());
+        std::fs::write(&config, "[calendar]\npublic_rescheduling = 'true'\n").unwrap();
+        assert!(rescheduling_enabled(source.to_str().unwrap()).is_err());
         std::fs::write(&config, "[calendar]\npublic_cancellation = true\n").unwrap();
         assert!(cancellation_enabled(source.to_str().unwrap()).unwrap());
         assert!(!project_enabled(source.to_str().unwrap()).unwrap());
@@ -797,6 +946,110 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(state.rows[0][0].as_str(), "0" | "false" | "f"));
+        apply("INSERT INTO booking_rooms (id, tenant_id, capacity, enabled) VALUES (12, 7, 1, true); INSERT INTO booking_windows (tenant_id, room_id, starts_at, ends_at, enabled) VALUES (7, 12, '2024-01-01 00:00:00', '2024-01-01 04:00:00', true);");
+        let booking = zelyra_runtime::execute_api_function_with_capabilities_and_policies(
+            &program,
+            "reserve_booking",
+            vec![
+                Value::Int(7),
+                Value::Int(12),
+                Value::Timestamp(1_704_067_200_000),
+                Value::Timestamp(1_704_070_800_000),
+                Value::String("reschedule-route".into()),
+                Value::String("reschedule@example.test".into()),
+                Value::Int(1),
+            ],
+            Some(&url),
+            None,
+            None,
+            Some(7),
+        )
+        .unwrap();
+        let booking = match booking {
+            Value::Result(Ok(id)) => match *id {
+                Value::Int(id) => id,
+                _ => panic!("invalid booking"),
+            },
+            other => panic!("reservation failed {other:?}"),
+        };
+        let issue_reschedule =
+            || match zelyra_runtime::execute_api_function_with_capabilities_and_policies(
+                &program,
+                "issue_reschedule_token",
+                vec![Value::Int(7), Value::Int(booking)],
+                Some(&url),
+                None,
+                None,
+                Some(7),
+            )
+            .unwrap()
+            {
+                Value::Result(Ok(value)) => match *value {
+                    Value::String(token) => token,
+                    _ => panic!("invalid token"),
+                },
+                other => panic!("issuance failed {other:?}"),
+            };
+        let reschedule_app = Arc::new(
+            zelyra_web::WebApp::with_database_url(Vec::new(), Vec::new(), Some(url.clone()))
+                .with_apis(vec![rescheduling_route(
+                    &program,
+                    Some(url.clone()),
+                    None,
+                    None,
+                )
+                .unwrap()])
+                .with_database_capability(true),
+        );
+        let make_reschedule = |token: &str| {
+            zelyra_web::Request { method: "POST".into(), target: RESCHEDULE_PATH.into(), path: RESCHEDULE_PATH.into(), headers: HashMap::from([("host".into(), "localhost".into()), ("content-type".into(), "application/json".into())]), body: serde_json::json!({"token":token,"starts_at":1_704_070_800_000_i64,"ends_at":1_704_074_400_000_i64}).to_string(), remote_addr: None }
+        };
+        let reschedule_token = issue_reschedule();
+        let mut forged = make_reschedule(&reschedule_token);
+        forged.body = serde_json::json!({"token":reschedule_token,"starts_at":1_704_070_800_000_i64,"ends_at":1_704_074_400_000_i64,"room_id":99}).to_string();
+        assert_eq!(reschedule_app.dispatch(&forged).status, 400);
+        let barrier = Arc::new(Barrier::new(3));
+        let statuses = thread::scope(|scope| {
+            let handles = (0..2)
+                .map(|_| {
+                    let app = reschedule_app.clone();
+                    let barrier = barrier.clone();
+                    let request = make_reschedule(&reschedule_token);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        app.dispatch(&request).status
+                    })
+                })
+                .collect::<Vec<_>>();
+            barrier.wait();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            statuses.iter().filter(|s| **s == 200).count(),
+            1,
+            "{statuses:?}"
+        );
+        assert_eq!(
+            reschedule_app
+                .dispatch(&make_reschedule(&reschedule_token))
+                .status,
+            404
+        );
+        let failed_token = issue_reschedule();
+        apply("DELETE FROM booking_reschedule_token_audit WHERE action = 'consumed'; ALTER TABLE booking_reschedule_token_audit ADD CONSTRAINT reject_reschedule_consumption CHECK (action <> 'consumed');");
+        let mut request = make_reschedule(&failed_token);
+        request.body = serde_json::json!({"token":failed_token,"starts_at":1_704_074_400_000_i64,"ends_at":1_704_078_000_000_i64}).to_string();
+        assert_eq!(reschedule_app.dispatch(&request).status, 503);
+        let reschedule_state = zelyra_database::execute_query(&url, "SELECT t.consumed, e.starts_at FROM booking_reschedule_tokens t JOIN booking_events e ON e.id = t.booking_id AND e.tenant_id = t.tenant_id WHERE t.token_hash = :hash", vec![("hash".into(), QueryValue::String(format!("{:x}", Sha256::digest(failed_token.as_bytes()))))]).unwrap();
+        assert!(matches!(
+            reschedule_state.rows[0][0].as_str(),
+            "0" | "false" | "f"
+        ));
+        assert!(reschedule_state.rows[0][1].contains("01:00:00"));
+
         let cancel_app = Arc::new(
             zelyra_web::WebApp::with_database_url(Vec::new(), Vec::new(), Some(url.clone()))
                 .with_apis(vec![cancellation_route(

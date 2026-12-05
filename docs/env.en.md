@@ -45,6 +45,13 @@ security-sensitive operator decision: the handler and transport must be reviewed
 and bearer tokens kept secret. See the [booking guide](calendar-booking.en.md#optional-public-cancellation)
 for request format, tenant binding, limits and tests.
 
+`[calendar] public_rescheduling` independently enables
+`POST /__zelyra/calendar/reschedule`. It defaults to `false`, has no environment
+override and affects `zelyra check` and `zelyra serve`. The native example
+contract, `web`, `api`, Database, Email and Clock are required. This is a
+security-sensitive operator choice: review the handler and protect bearer
+tokens and transport. See the [booking guide](calendar-booking.en.md#optional-public-rescheduling).
+
 ## Project-wide CLI `.env` support
 
 `zelyra init` creates a protected, initially empty `.env`, a placeholder-only

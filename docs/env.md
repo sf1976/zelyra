@@ -48,6 +48,14 @@ von Handler und Transport sowie Geheimhaltung der Bearer-Tokens. Details zu
 Anfrage, Mandantenbindung, Grenzen und Tests stehen in der
 [Buchungsanleitung](calendar-booking.de.md#optionale-öffentliche-stornierung).
 
+`[calendar] public_rescheduling` aktiviert unabhängig
+`POST /__zelyra/calendar/reschedule`. Der Schalter hat den Standard `false`,
+keine Umgebungsüberschreibung und betrifft `zelyra check` sowie `zelyra serve`.
+Benötigt werden der Vertrag des nativen Beispiels, `web`, `api`, Database, Email
+und Clock. Die sicherheitsrelevante Betreiberentscheidung verlangt eine Prüfung
+des Handlers und Schutz von Bearer-Tokens und Transport. Siehe die
+[Buchungsanleitung](calendar-booking.de.md#optionale-öffentliche-umbuchung).
+
 ## Projektweite `.env`-Unterstützung der CLI
 
 `zelyra init` legt eine geschützte, zunächst leere `.env`, eine

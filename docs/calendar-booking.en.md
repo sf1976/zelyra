@@ -206,7 +206,7 @@ example handler and permission boundaries: matching the checked schema and
 signature does not prove arbitrary application code. The local operator CLI is
 not authentication, and the audit does not identify an operator. Live tests
 cover tenant forgery, simultaneous redemption and audit failure on MariaDB and
-PostgreSQL. Public rescheduling and feed tokens remain unavailable.
+PostgreSQL. Public feed tokens remain unavailable.
 
 The example also exposes trusted-tenant `issue_reschedule_token`,
 `reschedule_with_token`, and `revoke_reschedule_token` functions. Each token is
@@ -225,7 +225,29 @@ token_id]` use the same `task run ... --args` syntax as cancellation. Issuance
 prints `[token_id, bearer_token]`; protect stdout and transmit the bearer only
 privately. Listing returns at most 200 recent entries without bearer values or
 hashes, and revocation uses the ID. Local commands do not authenticate the
-operator. A public rescheduling endpoint remains open.
+operator. The optional public endpoint is described below.
+
+## Optional public rescheduling
+
+`[calendar] public_rescheduling = true` enables `POST /__zelyra/calendar/reschedule` independently of the other routes. Send
+`application/json` with `{"token":"<bearer>","starts_at":1704070800000,
+"ends_at":1704074400000}`; timestamps are Unix milliseconds. The caller
+cannot supply tenant, booking, or resource IDs. The server derives these from
+the token and only permits changing the time on its bound resource. Availability
+and capacity are checked, and a resource that differs from the issued binding is rejected.
+Success returns `200` and `{"rescheduled":true}`; an unavailable token returns
+`404`, a denied change `409`, and internal failure `503`. Responses use
+`no-store` and `no-referrer`; the per-process connecting-IP rate limit is 30 per
+minute. Use TLS and shared limits at an operator-managed proxy and disable
+request-body logs. Tokens are confidential, valid 15 minutes and single-use;
+transmit them privately, never in URLs, arguments or logs.
+
+Token consumption, rescheduling, outbox and audit commit together; failures
+roll them back. The project owner must review the handler and permission
+boundaries: schema/signature validation is not a behavior proof. Operator CLI
+commands do not authenticate the operator, and the audit does not identify one.
+MariaDB/PostgreSQL dispatch tests cover forged resource IDs, parallel use and
+audit rollback; real-server tests cover operator issuance and redemption.
 
 ## Boundaries
 
@@ -280,7 +302,7 @@ transactionally and queues one generic update email; a same-target retry does
 not duplicate it. Reminder queueing is transactional and idempotent, but uses a
 generic default message and requires an external scheduler.
 The platform has a tenant-authorized native calendar view. The optional route
-provides public booking and cancellation; public rescheduling and complete
-provider synchronization remain open.
+provides public booking, cancellation and time-only rescheduling; complete
+provider synchronization remains open.
 Schedule management UI/API, broader browser acceptance, and upgrade review also
 remain release-gate requirements.

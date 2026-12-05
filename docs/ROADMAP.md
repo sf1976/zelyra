@@ -2832,7 +2832,7 @@ TLS SMTP sink with `.ics` attachments, graphical delivery admin UI
 **1.9.7 calendar corrections:** The booking example binds customer email to
 its idempotency hash. Month counts use the declared occupying states, and
 cross-day event labels include dates. Existing example hashes require upgrade
-consideration; public rescheduling tokens, provider synchronization and browser acceptance remain open.
+consideration; public calendar UI, provider synchronization and browser acceptance remain open.
 
 The calendar example also accepts caller-provided reminder subject and body via
 `queue_booking_reminders_with_message`; this does not add a template editor.
@@ -2854,7 +2854,7 @@ checks token consumption, booking and audit in one transaction on MariaDB and
 PostgreSQL. Separate trusted-tenant cancellation-token building blocks bind one
 booking and atomically consume the token with cancellation, audit and outbox.
 Operators can issue, list and revoke cancellation tokens locally by ID; local
-commands do not authenticate the operator. Public management and feed links
+commands do not authenticate the operator. Public calendar UI and feed links
 remain open.
 The [provider adapter](calendar-provider.en.md) offers embedding callers
 bounded Google/Microsoft event creation and conditional Google updates with
@@ -2862,11 +2862,16 @@ mock-host coverage. It is not yet a complete synchronized, audited worker.
 
 An independently enabled public cancellation endpoint resolves one booking from a
 single-use token and commits cancellation, token use and audit together. Public
-rescheduling and feed links remain open.
+calendar UI and feed links remain open.
 
 Trusted-tenant rescheduling tokens bind one booking and commit token consumption
 with the checked reschedule, audit and outbox. Local operator commands can issue,
-list and revoke tokens; public rescheduling remains open.
+list and revoke tokens; a public rescheduling UI remains open.
 
-Rescheduling tokens now bind the resource at issuance and reject a changed
-resource; older unreleased example schemas require a reviewed migration.
+Rescheduling tokens now bind the resource at issuance and reject a different
+resource at redemption; older unreleased example schemas require a reviewed migration.
+
+An independently enabled public endpoint permits time-only rescheduling on the
+resource bound to the single-use token; tenant, booking and resource IDs are
+resolved server-side. Public feed links and full provider synchronization remain
+open.

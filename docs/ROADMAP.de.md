@@ -2951,7 +2951,7 @@ lokaler TLS-SMTP-Sink mit `.ics`-Anhang, grafische Verwaltungsansicht
 **1.9.7 Kalenderkorrekturen:** Das Buchungsbeispiel bindet die Kundenadresse an
 den Idempotenz-Hash. Monatszahlen verwenden die deklarierten belegenden Zustände;
 Ereignisse über Tagesgrenzen zeigen Datumsangaben. Bestehende Beispiel-Hashes
-erfordern eine Upgrade-Betrachtung; öffentliche Umbuchungstokens, Anbietersynchronisierung und
+erfordern eine Upgrade-Betrachtung; öffentliche Kalender-UI, Anbietersynchronisierung und
 Browserabnahme bleiben offen.
 
 Das Kalenderbeispiel akzeptiert über `queue_booking_reminders_with_message`
@@ -2983,13 +2983,18 @@ Mock-Host-Abnahme. Ein vollständiger synchronisierender, auditierter Worker feh
 
 Ein unabhängig aktivierbarer öffentlicher Stornierungsendpunkt löst eine Buchung
 aus einem einmaligen Token auf und committet Stornierung, Tokenverbrauch und
-Audit gemeinsam. Öffentliche Umbuchungs- und Feed-Links bleiben offen.
+Audit gemeinsam. Eine öffentliche Kalender-UI und Feed-Links bleiben offen.
 
 Umbuchungstokens für geprüfte Mandanten binden eine Buchung und verbrauchen das
 Token gemeinsam mit geprüfter Umbuchung, Audit und Outbox. Lokale Befehle
-geben Tokens aus, listen sie auf und widerrufen sie; öffentliche Umbuchung
-bleibt offen.
+geben Tokens aus, listen sie auf und widerrufen sie; eine öffentliche
+Umbuchungs-UI bleibt offen.
 
 Umbuchungstokens binden nun die Ressource bei der Ausgabe und lehnen geänderte
 Ressourcen ab; ältere unveröffentlichte Beispielschemata brauchen eine geprüfte
 Migration.
+
+Ein unabhängig aktivierbarer öffentlicher Endpunkt erlaubt zeitliche Umbuchung
+auf die im Einmal-Token gebundene Ressource; Mandanten-, Buchungs- und
+Ressourcen-IDs werden serverseitig ermittelt. Öffentliche Feed-Links und die
+vollständige Anbietersynchronisierung bleiben offen.
