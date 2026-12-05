@@ -276,7 +276,7 @@ impl CalendarFixture {
         zelyra_database::execute_query(&self.url, sql, params).unwrap()
     }
     fn cleanup(&self) {
-        self.apply("DROP TABLE IF EXISTS booking_date_exception_windows; DROP TABLE IF EXISTS booking_date_exceptions; DROP TABLE IF EXISTS booking_weekly_rules; DROP TABLE IF EXISTS booking_token_audit; DROP TABLE IF EXISTS booking_tokens; DROP TABLE IF EXISTS booking_events; DROP TABLE IF EXISTS booking_windows; DROP TABLE IF EXISTS booking_rooms;");
+        self.apply("DROP TABLE IF EXISTS booking_date_exception_windows; DROP TABLE IF EXISTS booking_date_exceptions; DROP TABLE IF EXISTS booking_weekly_rules; DROP TABLE IF EXISTS booking_token_audit; DROP TABLE IF EXISTS booking_tokens; DROP TABLE IF EXISTS booking_cancel_token_audit; DROP TABLE IF EXISTS booking_cancel_tokens; DROP TABLE IF EXISTS booking_events; DROP TABLE IF EXISTS booking_windows; DROP TABLE IF EXISTS booking_rooms;");
     }
     fn count(&self, room: i64) -> i64 {
         self.query(
@@ -2054,4 +2054,150 @@ fn public_booking_runs_through_cli_server_and_project_env() {
     assert!(revoked_response.starts_with("HTTP/1.1 404 "));
     drop(server);
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[ignore = "requires disposable MariaDB/PostgreSQL database zelyra_calendar197_test"]
+fn cancel_tokens_are_tenant_bound_single_use_and_transactional() {
+    let fixture = CalendarFixture::open();
+    let invoke = |function: &str, tenant: i64, arg: Value, session: Option<i64>| {
+        execute_api_function_with_capabilities_and_policies(
+            &fixture.program,
+            function,
+            vec![Value::Int(tenant), arg],
+            Some(&fixture.url),
+            None,
+            None,
+            session,
+        )
+    };
+    let booking = booking_id(&fixture.reserve(11, "cancel-token-booking")).unwrap();
+    let issue = || match invoke("issue_cancel_token", 7, Value::Int(booking), Some(7)).unwrap() {
+        Value::Result(Ok(value)) => match *value {
+            Value::String(token) => token,
+            other => panic!("unexpected token: {other:?}"),
+        },
+        other => panic!("issuance failed: {other:?}"),
+    };
+    assert!(invoke("issue_cancel_token", 7, Value::Int(booking), Some(9)).is_err());
+    assert_denied(invoke("issue_cancel_token", 9, Value::Int(booking), Some(9)).unwrap());
+    let revoked = issue();
+    let revoke = |token: &str| {
+        invoke(
+            "revoke_cancel_token",
+            7,
+            Value::String(token.into()),
+            Some(7),
+        )
+        .unwrap()
+    };
+    assert!(
+        matches!(revoke(&revoked), Value::Result(Ok(value)) if matches!(*value, Value::Bool(true)))
+    );
+    assert!(
+        matches!(revoke(&revoked), Value::Result(Ok(value)) if matches!(*value, Value::Bool(false)))
+    );
+    assert_denied(invoke("cancel_with_token", 7, Value::String(revoked), Some(7)).unwrap());
+    let expired = issue();
+    fixture.apply(
+        "UPDATE booking_cancel_tokens SET expires_at = '2000-01-01 00:00:00' WHERE revoked = false",
+    );
+    assert_denied(invoke("cancel_with_token", 7, Value::String(expired), Some(7)).unwrap());
+    let token = issue();
+    assert!(invoke(
+        "cancel_with_token",
+        7,
+        Value::String(token.clone()),
+        Some(9)
+    )
+    .is_err());
+    assert_denied(
+        invoke(
+            "cancel_with_token",
+            9,
+            Value::String(token.clone()),
+            Some(9),
+        )
+        .unwrap(),
+    );
+    let hashes = fixture.query("SELECT token_hash FROM booking_cancel_tokens", vec![]);
+    assert!(hashes.rows.iter().all(|row| row[0] != token));
+    let before_mail = fixture.outbox_count();
+    let barrier = Arc::new(Barrier::new(3));
+    let results = thread::scope(|scope| {
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let barrier = barrier.clone();
+                let token = token.clone();
+                let program = fixture.program.clone();
+                let url = fixture.url.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    execute_api_function_with_capabilities_and_policies(
+                        &program,
+                        "cancel_with_token",
+                        vec![Value::Int(7), Value::String(token)],
+                        Some(&url),
+                        None,
+                        None,
+                        Some(7),
+                    )
+                    .unwrap()
+                })
+            })
+            .collect();
+        barrier.wait();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        results
+            .iter()
+            .filter(|value| matches!(value, Value::Result(Ok(_))))
+            .count(),
+        1
+    );
+    assert_eq!(fixture.outbox_count(), before_mail + 1);
+    assert_eq!(fixture.query("SELECT COUNT(*) FROM booking_cancel_token_audit WHERE action = 'consumed' AND tenant_id = 7", vec![]).rows[0][0], "1");
+    assert_eq!(
+        fixture
+            .query(
+                "SELECT status FROM booking_events WHERE id = :id AND tenant_id = 7",
+                vec![("id".into(), QueryValue::Int(booking))]
+            )
+            .rows[0][0],
+        "Cancelled"
+    );
+    let other_booking = booking_id(&fixture.reserve(12, "cancel-audit-failure")).unwrap();
+    let other_token =
+        match invoke("issue_cancel_token", 7, Value::Int(other_booking), Some(7)).unwrap() {
+            Value::Result(Ok(value)) => match *value {
+                Value::String(token) => token,
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+    fixture.apply("DELETE FROM booking_cancel_token_audit WHERE action = 'consumed'; ALTER TABLE booking_cancel_token_audit ADD CONSTRAINT reject_cancel_consumption CHECK (action <> 'consumed');");
+    let outbox_before_failure = fixture.outbox_count();
+    let failure = invoke("cancel_with_token", 7, Value::String(other_token), Some(7));
+    assert!(!matches!(failure, Ok(Value::Result(Ok(_)))));
+    assert_eq!(fixture.outbox_count(), outbox_before_failure);
+    assert_eq!(
+        fixture
+            .query(
+                "SELECT status FROM booking_events WHERE tenant_id = 7 AND id = :id",
+                vec![("id".into(), QueryValue::Int(other_booking))]
+            )
+            .rows[0][0],
+        "Confirmed"
+    );
+    let consumed = &fixture
+        .query(
+            "SELECT consumed FROM booking_cancel_tokens WHERE tenant_id = 7 AND booking_id = :id",
+            vec![("id".into(), QueryValue::Int(other_booking))],
+        )
+        .rows[0][0];
+    assert!(matches!(consumed.as_str(), "0" | "false" | "f"));
 }

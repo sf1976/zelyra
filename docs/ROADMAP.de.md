@@ -2972,7 +2972,9 @@ Das Beispiel enthält Token-Bausteine für geprüfte Mandanten: Hashspeicherung,
 15 Minuten Gültigkeit, Widerruf und einmalige transaktionale Buchung.
 Ein optionaler öffentlicher Buchungsendpunkt löst den Mandanten aus dem Hash
 auf und prüft Verbrauch, Buchung und Audit in einer Transaktion auf MariaDB
-und PostgreSQL. Öffentliche Verwaltungs- und Feed-Links bleiben offen.
+und PostgreSQL. Separate Stornotoken-Bausteine für geprüfte Mandanten binden
+eine Buchung und verbrauchen das Token atomar mit Stornierung, Audit und Outbox.
+Öffentliche Verwaltungs- und Feed-Links bleiben offen.
 Der [Anbieteradapter](calendar-provider.de.md) bietet Embedding-Aufrufern
 begrenzte Google-/Microsoft-Terminanlage und bedingte Google-Änderungen mit
 Mock-Host-Abnahme. Ein vollständiger synchronisierender, auditierter Worker fehlt.

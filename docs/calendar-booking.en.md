@@ -199,7 +199,15 @@ token is single-use, including on retry. `Clock` and `Random` are
 explicitly required. Issuance and revocation require an administrator check
 and audit supplied by the calling application. These functions require a
 server-verified tenant; the optional route establishes that context from the
-token hash. They do not provide booking-management tokens.
+token hash. The example also provides trusted-tenant `issue_cancel_token`,
+`cancel_with_token`, and `revoke_cancel_token` building blocks. Cancellation
+tokens bind one booking, expire after 15 minutes, store only a SHA-256 hash,
+and are consumed atomically with the cancellation, outbox, and audit. Failed
+cancellation or audit rolls back the transaction. The caller must enforce
+operator authorization and provide a verified tenant; the audit does not
+identify the operator. These functions do not expose a public management
+endpoint or rescheduling token. Raw tokens are secrets and must not be put in
+command arguments, URLs, or logs.
 
 Applications may call `queue_booking_reminders_with_message` with a subject
 and body; each must be nonempty and is limited to 200 and 10,000 characters

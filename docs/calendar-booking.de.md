@@ -199,7 +199,15 @@ zurückgerollt. Ein erfolgreicher Token ist auch beim Retry nur einmal nutzbar.
 ausdrücklich aktiviert sein. Die aufrufende Anwendung muss Ausgabe und Widerruf
 mit Administratorrechten und Audit schützen. Die Funktionen setzen einen
 serverseitig geprüften Mandanten voraus; der optionale Endpunkt gewinnt diesen
-aus dem Token-Hash. Tokens für die Buchungsverwaltung sind nicht enthalten.
+aus dem Token-Hash. Für geprüfte Mandanten enthält das Beispiel zusätzlich
+`issue_cancel_token`, `cancel_with_token` und `revoke_cancel_token`. Ein
+Stornotoken bindet genau eine Buchung, läuft nach 15 Minuten ab und wird nur als
+SHA-256-Hash gespeichert. Verbrauch, Stornierung, Outbox und Audit erfolgen
+atomar; ein Fehler rollt die Transaktion zurück. Der Aufrufer muss
+Betreiberrechte und einen geprüften Mandanten durchsetzen; das Audit nennt
+keinen Betreiber. Ein öffentlicher Verwaltungsendpunkt oder Umbuchungstoken ist
+damit nicht enthalten. Rohe Tokens sind geheim und gehören weder in
+Kommandoargumente noch in URLs oder Logs.
 
 Das Beispiel enthält `add_weekly_availability` und
 `disable_weekly_availability` zum Anlegen und Deaktivieren von Wochenregeln.
