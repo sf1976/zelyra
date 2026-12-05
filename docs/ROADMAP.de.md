@@ -281,23 +281,28 @@ Wiederholungen, Ausnahmen und DST-Verhalten auf beiden Backends.
 Authentifizierte serverseitige Monats-/Wochen-/Tages-/Listen-/Druckansichten und
 ein mandantenauditierter iCalendar-Export sind vorhanden. Optionale öffentliche
 Token-Endpunkte bieten Buchung, Stornierung, Umbuchung und begrenzte Feeds.
-Eine optionale serverseitige Aktionsseite bietet Formulare für öffentliche
-Buchung, Stornierung und Umbuchung. Feed-Tokens sind gehasht, widerrufbar und als kurze Abruf-Tokens oder
+Eine optionale serverseitige Aktionsseite bietet für Buchungen einen
+Zeitzonen-basierten Slot-Picker sowie Formulare für Stornierung und Umbuchung.
+Die tokengebundene Slot-API wertet Wochenpläne, Datums-Ausnahmen, manuelle
+Fenster und gewichtete Belegung aus; die Buchung prüft unter Sperre erneut.
+Feed-Tokens sind gehasht, widerrufbar und als kurze Abruf-Tokens oder
 30-Tage-Abonnement-Tokens verfügbar. Der direkte GET-Feed nutzt opake Event-UIDs,
 `no-store`/`no-referrer` und enthält keine Kundendaten. Chromium prüft die
 öffentlichen HTTP-Routen auf beiden Datenbanken, einschließlich direktem
-Feed-Download und alle drei Aktionsformulare. Die Formulare erwarten UTC-Zeiten;
-eine freie Terminwahl ist nicht enthalten.
+Feed-Download und alle drei Aktionsformulare. Buchungen verwenden lokale
+Slot-Vorschläge; Umbuchungen behalten die UTC-Eingabe.
 
 Eine authentifizierte Verwaltung von Wochenregeln und Datums-Ausnahmen nutzt
 jetzt `calendar.manage`, verifizierten Sitzungsmandanten und Betreiber-ID sowie
 transaktionales Plan-Audit. Chromium-/Serverabnahme deckt die Oberfläche auf
 MariaDB und PostgreSQL ab, einschließlich verweigerter Berechtigungen,
 Mandantenisolation, Konfliktregeln und Audit-Rollback. Das Kalender-Release-Gate
-bleibt wegen freier Terminsuche, authentifizierter Betreiberverwaltung der
-Tokens, eigener Nachrichtenvorlagen, vollständiger Providersynchronisierung mit
-Retry/Abgleich sowie breiterer Abnahme offen. Die Laufzeit enthält begrenzte
-Provider-Schreibadapter, aber keinen Provider-Worker. Die lokalen
+bleibt wegen authentifizierter Verwaltung von Storno-/Umbuchungs-/Feed-Tokens,
+eigener Nachrichtenvorlagen, vollständiger Providersynchronisierung mit
+Retry/Abgleich sowie breiterer Abnahme offen. Ausgabe und Widerruf von
+Buchungstokens verwenden jetzt eine authentifizierte Verwaltung mit
+transaktionalem Betreiber-Audit. Die Laufzeit enthält begrenzte
+Provider-Schreibadapter, aber keinen Provider-Worker. Die übrigen lokalen
 Tokenverwaltungsaufgaben des Beispiels authentifizieren keinen Betreiber. Siehe
 den [Kalenderplan](release-plans/1.9.7-calendar.de.md).
 
@@ -2938,8 +2943,8 @@ Ereignisse über Tagesgrenzen zeigen Datumsangaben. Bestehende Beispiel-Hashes
 erfordern eine Upgrade-Betrachtung; Anbietersynchronisierung bleibt offen.
 Chromium prüft authentifizierte Ansichten ohne JavaScript, öffentliche JSON-
 Routen sowie Buchungs-, Storno- und Umbuchungsformulare auf beiden Datenbanken.
-Die Aktionsseite akzeptiert manuell eingegebene UTC-Zeiten und bietet keine
-Auswahl freier Termine.
+Das Buchungsformular bietet jetzt lokale Terminvorschläge; Umbuchungen
+verwenden weiterhin manuelle UTC-Eingaben.
 
 Das Kalenderbeispiel akzeptiert über `queue_booking_reminders_with_message`
 auch vom Aufrufer gelieferte Betreff- und Erinnerungstexte; ein Vorlageneditor
@@ -2963,8 +2968,12 @@ und PostgreSQL. Separate Stornotoken-Bausteine für geprüfte Mandanten binden
 eine Buchung und verbrauchen das Token atomar mit Stornierung, Audit und Outbox.
 Betreiber können Stornotokens lokal ausgeben, auflisten und per ID widerrufen;
 die lokalen Befehle authentifizieren den Betreiber nicht. Eine serverseitige
-Aktionsseite bietet nun Buchungs-, Storno- und Umbuchungsformulare; die
-authentifizierte Tokenverwaltung fehlt weiterhin. Direkte Feed-Abonnements nutzen eine GET-URL
+Aktionsseite bietet nun eine tokengebundene Terminauswahl für Buchungen sowie
+Storno- und Umbuchungsformulare. Ausgabe und Widerruf von Buchungstokens sind
+jetzt authentifiziert und auditiert; Storno-, Umbuchungs- und Feed-Tokens
+benötigen weiterhin eine solche Verwaltungsoberfläche. Umbuchungen verwenden
+weiter manuelle UTC-Eingaben. Direkte
+Feed-Abonnements nutzen eine GET-URL
 mit einem separat ausgegebenen, widerrufbaren 30-Tage-Token.
 Der [Anbieteradapter](calendar-provider.de.md) bietet Embedding-Aufrufern
 begrenzte Google-/Microsoft-Terminanlage und bedingte Google-Änderungen mit
@@ -2986,9 +2995,9 @@ Migration.
 
 Ein unabhängig aktivierbarer öffentlicher Endpunkt erlaubt zeitliche Umbuchung
 auf die im Einmal-Token gebundene Ressource; Mandanten-, Buchungs- und
-Ressourcen-IDs werden serverseitig ermittelt. Das Umbuchungsformular erwartet
-manuell eingegebene UTC-Werte statt einer freien Terminwahl; vollständige
-Anbietersynchronisierung bleibt offen.
+Ressourcen-IDs werden serverseitig ermittelt. Umbuchungen verwenden weiterhin
+manuell eingegebene UTC-Werte. Buchungen bieten tokengebundene freie Vorschläge
+in der Raumzeitzone; vollständige Anbietersynchronisierung bleibt offen.
 
 Feed-Token-Betreiberbausteine geben ressourcengebundene Tokens mit
 Hashspeicherung, 15 Minuten Ablauf für einzelne Abrufe und auditiertem Widerruf
@@ -3006,4 +3015,5 @@ Metadata für Aufrufe auf oberster Ebene; fremde und schreibende Anfragen bleibe
 geschützt. Chromium prüft Ansichten, Druck und Mandantentrennung ohne JavaScript
 auf beiden Datenbanken und öffentliche Buchungs-, Umbuchungs-, Stornierungs-
 und Feed-Anfragen in einem echten Browser. Zusätzlich übermittelt Chromium alle
-drei öffentlichen Aktionsformulare auf beiden Datenbanken.
+drei öffentlichen Aktionsformulare auf beiden Datenbanken; Buchungen prüfen
+Slot-Auswahl und das Verwerfen alter Vorschläge nach einer Änderung.

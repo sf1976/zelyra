@@ -92,8 +92,15 @@ tenant, resource, and change in `booking_schedule_audit` in the same transaction
 missing audit evidence rolls the change back. Requests are bounded and
 rate-limited. Browser/server acceptance covers permission denial, tenant
 isolation, overlapping-rule rejection, audit, and audit-failure rollback on
-MariaDB and PostgreSQL. The manager does not provide free-slot booking or
-operator token management.
+MariaDB and PostgreSQL. The linked booking-token manager is served at
+`GET /__zelyra/calendar/manage/tokens`; its data API issues and revokes booking
+tokens only for the verified tenant and requires `calendar.manage`. The raw
+booking link is shown once, while list responses contain no bearer values.
+Issuance and revocation commit with both booking-token and verified-operator
+audit rows; missing audit evidence rolls the operation back. Browser/server
+acceptance covers authorization, tenant scope, one-time display, revocation,
+and audit-failure rollback on both databases. Cancellation, rescheduling and
+feed-token operations still use the example's local operator tasks.
 
 All code paths that create reservations must use the same resource-row lock.
 Writers that bypass this application and issue direct SQL are outside this
@@ -176,10 +183,11 @@ those headers still need a same-origin Referer. Chromium acceptance covers
 month, week, day, list, print and tenant isolation with JavaScript disabled on
 both databases. Public booking, rescheduling, cancellation and feed requests
 also run in Chromium on both databases. A server-rendered public action page
-provides booking, cancellation and rescheduling forms; Chromium submits all
-three forms on both databases. Users enter explicit UTC intervals rather than
-browsing selectable free slots. Schedule administration and authenticated
-operator token management remain open.
+provides a resource-local date and duration picker for booking plus cancellation
+and rescheduling forms. Chromium checks the slot picker and submits all three
+forms on both databases. Rescheduling still uses explicit UTC intervals.
+Schedule administration and booking-token issuance/revocation are authenticated.
+Cancellation, rescheduling and feed-token operations remain local to the example.
 
 ## Optional public booking endpoint
 
@@ -218,6 +226,18 @@ limit of 30 requests per minute per connecting IP; configure a suitable proxy
 and distributed rate limit for public deployments. Run behind TLS and disable
 request-body logging in proxies and monitoring. The host and database clocks
 must be synchronized; both check expiry.
+
+With public booking enabled, `POST /__zelyra/calendar/slots` accepts the same
+booking token plus `local_date` (`YYYY-MM-DD`), `duration_minutes` (1–720),
+and positive `units`. The server resolves the tenant, room, and IANA time zone
+from the unconsumed token. It combines that room's weekly rules, date exception,
+manual windows, and weighted occupancy to return up to 256 suggestions on a
+15-minute grid. The JSON includes the room's `time_zone`, UTC epoch-millisecond
+`starts_at`/`ends_at` pairs, and `more_available`. Dates are restricted to
+1970–2200; unknown fields, invalid dates, and used or revoked tokens are
+rejected. The endpoint is read-only and rate-limited to 30 requests per minute.
+Suggestions can become stale; the booking endpoint reruns availability and
+capacity checks under the resource lock before it commits.
 
 The token hash resolves one tenant and is locked during booking. Token status,
 the matching reservation, and its audit row are checked before the common
@@ -292,19 +312,25 @@ MariaDB/PostgreSQL dispatch tests cover forged resource IDs, parallel use and
 audit rollback; real-server tests cover operator issuance and redemption.
 The live integration test exercises booking, rescheduling, cancellation and
 both feed transports from Chromium with JavaScript enabled; CI runs it on both
-MariaDB and PostgreSQL. The public action page covers its current manual UTC
-form flow; a free-slot calendar, authenticated operator token management,
-custom notification templates, and a complete provider worker remain open.
+MariaDB and PostgreSQL. The slot API and browser picker are also accepted on
+both databases, including local time-zone schedules, date exceptions, consumed
+tokens, and stale-suggestion invalidation. Authenticated management now covers
+booking-token issuance and revocation. Cancellation, rescheduling and feed-token
+administration remain local; custom notification templates and a complete
+provider worker remain open.
 
 ## Optional public action page
 
 When any of `public_booking`, `public_cancellation`, or
 `public_rescheduling` is enabled, the server also serves
 `GET /__zelyra/calendar/public`. It includes only forms for enabled actions.
-The form submits to the existing JSON endpoint after the user enters an
-explicit UTC start/end value ending in `Z`; the booking form also asks for an
-email address and capacity units. The page does not load customer records or
-offer a free-slot picker. JavaScript is required.
+The booking form asks for a resource-local date, duration, capacity units, and
+email, then loads token-scoped suggestions from `/__zelyra/calendar/slots`.
+Times are displayed in the room's time zone. Changing the date, duration, or
+units clears previous suggestions. Booking submits the selected UTC interval;
+the server rechecks it under the resource lock. Rescheduling still asks for
+explicit UTC start/end values ending in `Z`. The page does not load customer
+records. JavaScript is required.
 
 Create a private action link by appending the issued single-use token as a URL
 fragment: `/__zelyra/calendar/public#booking=TOKEN`,
@@ -318,12 +344,12 @@ submitted, then cleared from the page after success. The page uses a strict CSP,
 must be served over TLS; disable request-body logging at the proxy.
 
 Chromium exercises successful booking, rescheduling and cancellation through
-these forms on MariaDB and PostgreSQL. These checks cover the present UTC form
-flow; they do not establish a free-slot calendar or authenticated operator
-token management. The separate schedule manager has its own authenticated
-MariaDB/PostgreSQL browser acceptance. The action page is not enabled by
-default and appears only when at least one corresponding public endpoint is
-enabled.
+these forms on MariaDB and PostgreSQL. Booking acceptance covers free-slot
+lookup, resource time-zone display, strict local-date validation, and clearing
+stale suggestions after changing capacity. The separate schedule manager has
+its own authenticated MariaDB/PostgreSQL browser acceptance. The action page is
+not enabled by default and appears only when at least one corresponding public
+endpoint is enabled.
 
 The example also provides `issue_feed_token`, `issue_feed_subscription_token`,
 `list_feed_tokens` and `revoke_feed_token` operator tasks. They issue
@@ -429,8 +455,9 @@ transactionally and queues one generic update email; a same-target retry does
 not duplicate it. Reminder queueing is transactional and idempotent, but uses a
 generic default message and requires an external scheduler.
 The platform has a tenant-authorized native calendar view and authenticated
-weekly/date schedule management. Optional routes provide public booking,
-cancellation, time-only rescheduling, and a bounded iCalendar feed. A free-slot
-picker, authenticated operator token management, custom templates, complete
-provider synchronization, broader browser acceptance, and upgrade review remain
-release-gate requirements.
+weekly/date schedule management. Optional routes provide public booking with
+token-scoped free-slot suggestions, cancellation, time-only rescheduling, and a
+bounded iCalendar feed. Authenticated management covers booking-token issuance
+and revocation; cancellation, rescheduling and feed-token administration remain
+local. Custom templates, complete provider synchronization, broader browser
+acceptance, and upgrade review remain release-gate requirements.

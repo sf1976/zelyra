@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{Datelike, NaiveDate, NaiveTime};
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use zelyra_ast::{Program, Type};
 use zelyra_database::{
     execute_read_only_query, with_advisory_decision_transaction, DatabaseError, Query, QueryValue,
@@ -22,6 +23,9 @@ use super::file_retention_admin::no_store;
 pub(super) const MANAGE_UI_PATH: &str = "/__zelyra/calendar/manage";
 pub(super) const MANAGE_UI_SCRIPT_PATH: &str = "/__zelyra/calendar/manage.js";
 pub(super) const MANAGE_SCHEDULE_PATH: &str = "/__zelyra/calendar/manage/schedule";
+pub(super) const MANAGE_TOKENS_UI_PATH: &str = "/__zelyra/calendar/manage/tokens";
+pub(super) const MANAGE_TOKENS_SCRIPT_PATH: &str = "/__zelyra/calendar/manage/tokens.js";
+pub(super) const MANAGE_TOKENS_PATH: &str = "/__zelyra/calendar/manage/tokens/data";
 
 const MAX_BODY_BYTES: usize = 128 * 1024;
 const MAX_ROOMS: usize = 500;
@@ -35,6 +39,9 @@ const MANAGE_UI_SCRIPT: &str = r##"(() => {
   const status = document.querySelector("#status");
   const rulesBody = document.querySelector("#weekly-rules");
   const exceptionsBody = document.querySelector("#date-exceptions");
+  const tokenAdminLink = document.querySelector("#manage-tokens-link");
+  const tenantForLink = new URLSearchParams(location.search).get("tenant_id");
+  if (tokenAdminLink && tenantForLink) tokenAdminLink.href += `?tenant_id=${encodeURIComponent(tenantForLink)}`;
 
   function show(message) { status.textContent = message; }
   function el(name, text) {
@@ -172,6 +179,107 @@ const MANAGE_UI_SCRIPT: &str = r##"(() => {
   }).catch((error) => show(error.message));
 })();"##;
 
+const TOKEN_MANAGE_UI_SCRIPT: &str = r##"(() => {
+  const roomSelect = document.querySelector("#token-room-id");
+  const tokenRows = document.querySelector("#booking-tokens");
+  const status = document.querySelector("#token-status");
+  const secretSection = document.querySelector("#issued-token");
+  const secretLink = document.querySelector("#issued-token-link");
+
+  function show(message) { status.textContent = message; }
+  function el(name, text) {
+    const node = document.createElement(name);
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+  function requestUrl() {
+    const url = new URL("/__zelyra/calendar/manage/tokens/data", location.origin);
+    const tenantId = new URLSearchParams(location.search).get("tenant_id");
+    if (tenantId) url.searchParams.set("tenant_id", tenantId);
+    return url;
+  }
+  async function request(method, payload) {
+    const response = await fetch(requestUrl(), {
+      method,
+      headers: payload ? { "content-type": "application/json" } : {},
+      body: payload ? JSON.stringify(payload) : undefined,
+      credentials: "same-origin",
+      referrerPolicy: "same-origin",
+      cache: "no-store",
+      redirect: "error"
+    });
+    const value = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(value.message || "The token request failed.");
+    return value;
+  }
+  function renderTokens(rows) {
+    tokenRows.replaceChildren();
+    const selectedRoom = Number(roomSelect.value);
+    const visible = rows.filter((token) => !selectedRoom || token.room_id === selectedRoom);
+    for (const token of visible) {
+      const tr = el("tr");
+      const state = token.consumed ? "Consumed" : token.revoked ? "Revoked" : "Available";
+      tr.append(el("td", String(token.id)), el("td", String(token.room_id)),
+        el("td", token.expires_at), el("td", state));
+      const action = el("td");
+      if (!token.consumed && !token.revoked) {
+        const button = el("button", "Revoke");
+        button.type = "button";
+        button.addEventListener("click", async () => {
+          button.disabled = true;
+          try {
+            const result = await request("POST", { action: "revoke", token_id: token.id });
+            secretLink.value = "";
+            secretSection.hidden = true;
+            await loadTokens();
+            show(result.changed ? `Booking token ${token.id} revoked.` : "Token already unavailable.");
+          } catch (error) { show(error.message); button.disabled = false; }
+        });
+        action.append(button);
+      }
+      tr.append(action);
+      tokenRows.append(tr);
+    }
+    if (!visible.length) {
+      const tr = el("tr"); tr.append(el("td", "No booking tokens for this resource.")); tokenRows.append(tr);
+    }
+  }
+  let tokenData = { rooms: [], tokens: [] };
+  async function loadTokens() {
+    tokenData = await request("GET", null);
+    renderTokens(tokenData.tokens || []);
+  }
+  roomSelect.addEventListener("change", () => renderTokens(tokenData.tokens || []));
+  document.querySelector("#token-issue-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = event.currentTarget.querySelector("button[type=submit]");
+    button.disabled = true;
+    secretLink.value = "";
+    secretSection.hidden = true;
+    try {
+      const result = await request("POST", { action: "issue", room_id: Number(roomSelect.value) });
+      if (typeof result.token !== "string" || !/^[A-Za-z0-9-]{72}$/.test(result.token)) {
+        throw new Error("The token could not be issued.");
+      }
+      secretLink.value = `${location.origin}/__zelyra/calendar/public#booking=${result.token}`;
+      secretSection.hidden = false;
+      await loadTokens();
+      show(`Booking token ${result.token_id} issued; it expires in 15 minutes. Copy the private link now.`);
+    } catch (error) { show(error.message); }
+    finally { button.disabled = false; }
+  });
+  request("GET", null).then((data) => {
+    tokenData = data;
+    for (const room of data.rooms || []) {
+      const option = el("option", `Resource ${room.id} · capacity ${room.capacity} · ${room.time_zone}`);
+      option.value = room.id;
+      roomSelect.append(option);
+    }
+    if (roomSelect.options.length) roomSelect.selectedIndex = 0;
+    renderTokens(data.tokens || []);
+  }).catch((error) => show(error.message));
+})();"##;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WeeklyRuleRequest {
@@ -196,6 +304,16 @@ struct WeeklyRuleRequest {
 struct ExceptionWindow {
     starts_at: String,
     ends_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenAdminRequest {
+    action: String,
+    #[serde(default)]
+    room_id: Option<i64>,
+    #[serde(default)]
+    token_id: Option<i64>,
 }
 
 pub(super) fn compatible_program(program: &Program) -> bool {
@@ -280,6 +398,21 @@ pub(super) fn compatible_program(program: &Program) -> bool {
         ("weekday", Type::Option(Box::new(Type::Int))),
         ("on_date", Type::Option(Box::new(Type::Date))),
     ];
+    let token_table = [
+        ("tenant_id", Type::Named("TenantId".into())),
+        ("room", Type::Named("booking_rooms".into())),
+        ("token_hash", Type::String),
+        ("expires_at", Type::Timestamp),
+        ("consumed", Type::Bool),
+        ("revoked", Type::Bool),
+    ];
+    let token_admin_audit = [
+        ("tenant_id", Type::Named("TenantId".into())),
+        ("actor_user_id", Type::Named("Id".into())),
+        ("token", Type::Named("booking_tokens".into())),
+        ("room_id", Type::Named("Id".into())),
+        ("action", Type::String),
+    ];
     if !table_ok(
         "booking_rooms",
         &[
@@ -294,11 +427,13 @@ pub(super) fn compatible_program(program: &Program) -> bool {
         || !table_ok("booking_date_exception_windows", &exception_windows)
         || !table_ok("booking_schedule_audit", &audit)
         || !optional_columns_ok("booking_schedule_audit", &audit_optional)
+        || !table_ok("booking_tokens", &token_table)
+        || !table_ok("booking_token_admin_audit", &token_admin_audit)
     {
         return false;
     }
     let result_bool = Type::Result(Box::new(Type::Bool), Box::new(Type::String));
-    let function_ok = |name: &str, args: &[Type]| {
+    let function_signature_ok = |name: &str, args: &[Type], result: &Type| {
         program.functions.iter().any(|function| {
             function.name == name
                 && function.type_params.is_empty()
@@ -307,9 +442,10 @@ pub(super) fn compatible_program(program: &Program) -> bool {
                     .iter()
                     .map(|param| &param.ty)
                     .eq(args.iter())
-                && function.return_type.as_ref() == Some(&result_bool)
+                && function.return_type.as_ref() == Some(result)
         })
     };
+    let function_ok = |name: &str, args: &[Type]| function_signature_ok(name, args, &result_bool);
     function_ok(
         "add_weekly_availability",
         &[
@@ -344,6 +480,21 @@ pub(super) fn compatible_program(program: &Program) -> bool {
             Type::Named("Id".into()),
             Type::Named("Id".into()),
             Type::Date,
+        ],
+    ) && function_signature_ok(
+        "issue_booking_token_for_actor",
+        &[
+            Type::Named("TenantId".into()),
+            Type::Named("Id".into()),
+            Type::Named("Id".into()),
+        ],
+        &Type::Result(Box::new(Type::String), Box::new(Type::String)),
+    ) && function_ok(
+        "revoke_booking_token_by_id_for_actor",
+        &[
+            Type::Named("TenantId".into()),
+            Type::Named("Id".into()),
+            Type::Named("Id".into()),
         ],
     )
 }
@@ -483,6 +634,13 @@ pub(super) fn routes(
             }),
         ),
     );
+    routes.extend(token_management_routes(
+        program.clone(),
+        tenant_column.clone(),
+        database_url.clone(),
+        grants.clone(),
+        policy.clone(),
+    ));
     routes.push(
         ApiRoute::new_with_verified_context("GET", MANAGE_UI_PATH, Some(tenant_column), move |_, _, tenant_id, actor| {
             if verified_context(tenant_id, actor).is_none() {
@@ -530,9 +688,188 @@ pub(super) fn routes(
     routes
 }
 
+fn token_management_routes(
+    program: std::sync::Arc<Program>,
+    tenant_column: String,
+    database_url: String,
+    grants: Option<HashSet<String>>,
+    policy: Option<RuntimePolicy>,
+) -> Vec<ApiRoute> {
+    let mut routes = Vec::new();
+    routes.push(
+        ApiRoute::new_with_verified_context(
+            "GET",
+            MANAGE_TOKENS_PATH,
+            Some(tenant_column.clone()),
+            {
+                let database_url = database_url.clone();
+                move |request, _, tenant_id, actor| {
+                    let Some((tenant_id, _actor)) = verified_context(tenant_id, actor) else {
+                        return json_error(401, "Unauthorized", "verified tenant session required");
+                    };
+                    match read_tokens(&database_url, tenant_id, &request.target) {
+                        Ok(body) => no_store(Response::json(200, body)),
+                        Err(ReadError::Invalid) => {
+                            json_error(400, "InvalidRequest", "invalid token query")
+                        }
+                        Err(ReadError::Unavailable) => unavailable(),
+                    }
+                }
+            },
+        )
+        .with_auth(true, vec!["calendar.manage".into()])
+        .with_session_user_id(true)
+        .with_metadata(
+            Some("v1".into()),
+            false,
+            Some(zelyra_ast::ApiRateLimit {
+                requests: 60,
+                window_seconds: 60,
+            }),
+        ),
+    );
+    routes.push(
+        ApiRoute::new_with_verified_context(
+            "POST",
+            MANAGE_TOKENS_PATH,
+            Some(tenant_column.clone()),
+            {
+                let database_url = database_url.clone();
+                let program = program.clone();
+                let grants = grants.clone();
+                let policy = policy.clone();
+                move |request, _, tenant_id, actor| {
+                    let Some((tenant_id, actor)) = verified_context(tenant_id, actor) else {
+                        return json_error(401, "Unauthorized", "verified tenant session required");
+                    };
+                    if request.body.len() > MAX_BODY_BYTES {
+                        return json_error(413, "RequestTooLarge", "request is too large");
+                    }
+                    if !request.headers.get("content-type").is_some_and(|value| {
+                        value.split(';').next().is_some_and(|value| {
+                            value.trim().eq_ignore_ascii_case("application/json")
+                        })
+                    }) {
+                        return json_error(
+                            415,
+                            "UnsupportedMediaType",
+                            "application/json is required",
+                        );
+                    }
+                    let Ok(input) = serde_json::from_str::<TokenAdminRequest>(&request.body) else {
+                        return json_error(400, "InvalidRequest", "invalid token request");
+                    };
+                    match mutate_token_admin(
+                        &database_url,
+                        &program,
+                        grants.as_ref(),
+                        policy.as_ref(),
+                        tenant_id,
+                        actor,
+                        input,
+                    ) {
+                        Ok(TokenAdminMutation::Issued { token_id, token }) => {
+                            no_store(Response::json(
+                                200,
+                                json!({"changed":true,"token_id":token_id,"token":token})
+                                    .to_string(),
+                            ))
+                        }
+                        Ok(TokenAdminMutation::Revoked(changed)) => {
+                            no_store(Response::json(200, json!({"changed":changed}).to_string()))
+                        }
+                        Err(MutationError::Invalid) => {
+                            json_error(400, "InvalidRequest", "invalid token request")
+                        }
+                        Err(MutationError::Denied) => json_error(
+                            409,
+                            "TokenUnavailable",
+                            "the requested token action is unavailable",
+                        ),
+                        Err(MutationError::Unavailable) => unavailable(),
+                    }
+                }
+            },
+        )
+        .with_auth(true, vec!["calendar.manage".into()])
+        .with_session_user_id(true)
+        .with_metadata(
+            Some("v1".into()),
+            false,
+            Some(zelyra_ast::ApiRateLimit {
+                requests: 20,
+                window_seconds: 60,
+            }),
+        ),
+    );
+    routes.push(
+        ApiRoute::new_with_verified_context(
+            "GET",
+            MANAGE_TOKENS_UI_PATH,
+            Some(tenant_column),
+            move |_, _, tenant_id, actor| {
+                if verified_context(tenant_id, actor).is_none() {
+                    return no_store(Response::html(401, "<h1>Unauthorized</h1>"));
+                }
+                let mut response = Response::html(200, token_management_html());
+                response.headers.extend([
+                    ("Content-Security-Policy".into(), "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".into()),
+                    ("Referrer-Policy".into(), "same-origin".into()),
+                    ("X-Content-Type-Options".into(), "nosniff".into()),
+                    ("X-Frame-Options".into(), "DENY".into()),
+                ]);
+                no_store(response)
+            },
+        )
+        .with_top_level_navigation()
+        .with_auth(true, vec!["calendar.manage".into()])
+        .with_session_user_id(true)
+        .with_metadata(
+            Some("v1".into()),
+            false,
+            Some(zelyra_ast::ApiRateLimit {
+                requests: 60,
+                window_seconds: 60,
+            }),
+        ),
+    );
+    routes.push(
+        ApiRoute::new("GET", MANAGE_TOKENS_SCRIPT_PATH, |request, _| {
+            if request.target != MANAGE_TOKENS_SCRIPT_PATH || !request.body.is_empty() {
+                return no_store(Response::empty(404));
+            }
+            let mut response = Response::javascript(200, TOKEN_MANAGE_UI_SCRIPT);
+            response.headers.extend([
+                (
+                    "Content-Security-Policy".into(),
+                    "default-src 'none'".into(),
+                ),
+                ("Referrer-Policy".into(), "no-referrer".into()),
+                ("X-Content-Type-Options".into(), "nosniff".into()),
+            ]);
+            no_store(response)
+        })
+        .with_metadata(
+            Some("v1".into()),
+            false,
+            Some(zelyra_ast::ApiRateLimit {
+                requests: 120,
+                window_seconds: 60,
+            }),
+        ),
+    );
+    routes
+}
+
 fn management_html() -> String {
     format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Calendar schedule</title><script src="{MANAGE_UI_SCRIPT_PATH}" defer></script><style>body{{font-family:sans-serif;max-width:70rem;margin:2rem auto;padding:0 1rem;color:#18181b}}label{{display:block;margin:.7rem 0}}input,select,button{{font:inherit;padding:.35rem}}table{{border-collapse:collapse;width:100%;margin:1rem 0}}th,td{{border:1px solid #d4d4d8;padding:.5rem;text-align:left}}section{{margin:2rem 0}}#status{{min-height:1.5em}}.note{{color:#52525b}}</style></head><body><main><h1>Calendar schedule</h1><p class="note">Times are local to the selected resource. An empty date override closes that date. Changes are audited.</p><label for="room-id">Resource</label><select id="room-id"></select><section><h2>Weekly availability</h2><form id="weekly-form"><label>ISO weekday <input name="weekday" type="number" min="1" max="7" required></label><label>Starts at <input name="starts_at" type="time" required></label><label>Ends at <input name="ends_at" type="time" required></label><button type="submit">Add weekly rule</button></form><table><thead><tr><th>ID</th><th>Weekday</th><th>Time</th><th>Status</th><th>Action</th></tr></thead><tbody id="weekly-rules"></tbody></table></section><section><h2>Date override</h2><form id="exception-form"><label>Date <input name="on_date" type="date" required></label><label>Replacement windows <input name="windows" placeholder="09:00-12:00,13:00-17:00"></label><p class="note">Enter one or more comma-separated HH:MM-HH:MM ranges. Leave blank to close the date. The list shows the 100 most recent overrides.</p><button type="submit">Save date override</button><button id="clear-exception-date" type="button">Clear override for this date</button></form><table><thead><tr><th>Date</th><th>Schedule</th><th>Action</th></tr></thead><tbody id="date-exceptions"></tbody></table></section><p id="status" role="status" aria-live="polite"></p></main></body></html>"#
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Calendar schedule</title><script src="{MANAGE_UI_SCRIPT_PATH}" defer></script><style>body{{font-family:sans-serif;max-width:70rem;margin:2rem auto;padding:0 1rem;color:#18181b}}label{{display:block;margin:.7rem 0}}input,select,button{{font:inherit;padding:.35rem}}table{{border-collapse:collapse;width:100%;margin:1rem 0}}th,td{{border:1px solid #d4d4d8;padding:.5rem;text-align:left}}section{{margin:2rem 0}}#status{{min-height:1.5em}}.note{{color:#52525b}}</style></head><body><main><h1>Calendar schedule</h1><p class="note">Times are local to the selected resource. An empty date override closes that date. Changes are audited.</p><p><a id="manage-tokens-link" href="/__zelyra/calendar/manage/tokens">Manage booking tokens</a></p><label for="room-id">Resource</label><select id="room-id"></select><section><h2>Weekly availability</h2><form id="weekly-form"><label>ISO weekday <input name="weekday" type="number" min="1" max="7" required></label><label>Starts at <input name="starts_at" type="time" required></label><label>Ends at <input name="ends_at" type="time" required></label><button type="submit">Add weekly rule</button></form><table><thead><tr><th>ID</th><th>Weekday</th><th>Time</th><th>Status</th><th>Action</th></tr></thead><tbody id="weekly-rules"></tbody></table></section><section><h2>Date override</h2><form id="exception-form"><label>Date <input name="on_date" type="date" required></label><label>Replacement windows <input name="windows" placeholder="09:00-12:00,13:00-17:00"></label><p class="note">Enter one or more comma-separated HH:MM-HH:MM ranges. Leave blank to close the date. The list shows the 100 most recent overrides.</p><button type="submit">Save date override</button><button id="clear-exception-date" type="button">Clear override for this date</button></form><table><thead><tr><th>Date</th><th>Schedule</th><th>Action</th></tr></thead><tbody id="date-exceptions"></tbody></table></section><p id="status" role="status" aria-live="polite"></p></main></body></html>"#
+    )
+}
+
+fn token_management_html() -> String {
+    format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Booking tokens</title><script src="{MANAGE_TOKENS_SCRIPT_PATH}" defer></script><style>body{{font-family:sans-serif;max-width:70rem;margin:2rem auto;padding:0 1rem;color:#18181b}}label{{display:block;margin:.7rem 0}}input,select,button,textarea{{font:inherit;padding:.35rem}}table{{border-collapse:collapse;width:100%;margin:1rem 0}}th,td{{border:1px solid #d4d4d8;padding:.5rem;text-align:left}}section{{margin:2rem 0}}#token-status{{min-height:1.5em}}.note{{color:#52525b}}textarea{{display:block;width:100%;min-height:4rem}}</style></head><body><main><h1>Booking tokens</h1><p class="note">Issue a one-use booking link for a resource. The bearer is shown once and expires after 15 minutes. Token creation and revocation are audited with the signed-in operator.</p><label for="token-room-id">Resource</label><select id="token-room-id"></select><form id="token-issue-form"><button type="submit">Issue booking link</button></form><section id="issued-token" hidden><h2>Copy this private link now</h2><textarea id="issued-token-link" readonly aria-label="One-time private booking link"></textarea><p class="note">The link contains a secret in its URL fragment. Share it only through a private channel.</p></section><section><h2>Recent booking tokens</h2><p class="note">Up to 200 most recent tokens are listed. Raw bearer values and hashes are never listed.</p><table><thead><tr><th>ID</th><th>Resource</th><th>Expires</th><th>Status</th><th>Action</th></tr></thead><tbody id="booking-tokens"></tbody></table></section><p id="token-status" role="status" aria-live="polite"></p></main></body></html>"#
     )
 }
 
@@ -661,6 +998,75 @@ fn read_schedule(database_url: &str, tenant_id: i64, target: &str) -> Result<Str
         .map(|row| room_json(row))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(json!({"rooms":room_values,"truncated":truncated}).to_string())
+}
+
+fn admin_target_matches(target: &str, expected_path: &str) -> bool {
+    let Some((path, query)) = target.split_once('?') else {
+        return target == expected_path;
+    };
+    if path != expected_path || query.is_empty() {
+        return false;
+    }
+    let mut tenant_seen = false;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            return false;
+        };
+        if key != "tenant_id"
+            || tenant_seen
+            || value.is_empty()
+            || !value.bytes().all(|byte| byte.is_ascii_digit())
+            || value.parse::<i64>().ok().is_none_or(|value| value <= 0)
+        {
+            return false;
+        }
+        tenant_seen = true;
+    }
+    tenant_seen
+}
+
+fn read_tokens(database_url: &str, tenant_id: i64, target: &str) -> Result<String, ReadError> {
+    if !admin_target_matches(target, MANAGE_TOKENS_PATH) {
+        return Err(ReadError::Invalid);
+    }
+    let rooms = execute_read_only_query(
+        database_url,
+        "SELECT id, capacity, time_zone, dst_policy, enabled FROM booking_rooms WHERE tenant_id = :tenant_id ORDER BY id LIMIT 501",
+        vec![("tenant_id".into(), QueryValue::Int(tenant_id))],
+    )
+    .map_err(|_| ReadError::Unavailable)?;
+    let truncated = rooms.rows.len() > MAX_ROOMS;
+    let room_values = rooms
+        .rows
+        .iter()
+        .take(MAX_ROOMS)
+        .map(|row| room_json(row))
+        .collect::<Result<Vec<_>, _>>()?;
+    let tokens = execute_read_only_query(
+        database_url,
+        "SELECT id, room_id, expires_at, consumed, revoked FROM booking_tokens WHERE tenant_id = :tenant_id ORDER BY id DESC LIMIT 201",
+        vec![("tenant_id".into(), QueryValue::Int(tenant_id))],
+    )
+    .map_err(|_| ReadError::Unavailable)?;
+    let tokens_truncated = tokens.rows.len() > 200;
+    let token_values = tokens
+        .rows
+        .iter()
+        .take(200)
+        .map(|row| {
+            if row.len() != 5 {
+                return Err(ReadError::Unavailable);
+            }
+            Ok(json!({
+                "id": row[0].parse::<i64>().map_err(|_| ReadError::Unavailable)?,
+                "room_id": row[1].parse::<i64>().map_err(|_| ReadError::Unavailable)?,
+                "expires_at": row[2],
+                "consumed": db_bool(&row[3]),
+                "revoked": db_bool(&row[4]),
+            }))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(json!({"rooms":room_values,"rooms_truncated":truncated,"tokens":token_values,"tokens_truncated":tokens_truncated}).to_string())
 }
 
 fn room_json(row: &[String]) -> Result<serde_json::Value, ReadError> {
@@ -894,6 +1300,265 @@ fn mutate_schedule(
     }
 }
 
+enum TokenAdminMutation {
+    Issued { token_id: i64, token: String },
+    Revoked(bool),
+}
+
+fn mutate_token_admin(
+    database_url: &str,
+    program: &Program,
+    grants: Option<&HashSet<String>>,
+    policy: Option<&RuntimePolicy>,
+    tenant_id: i64,
+    actor_id: i64,
+    input: TokenAdminRequest,
+) -> Result<TokenAdminMutation, MutationError> {
+    match input.action.as_str() {
+        "issue" => {
+            if input.token_id.is_some() {
+                return Err(MutationError::Invalid);
+            }
+            let room_id = input
+                .room_id
+                .filter(|value| *value > 0)
+                .ok_or(MutationError::Invalid)?;
+            let result = with_advisory_decision_transaction(
+                database_url,
+                &format!("calendar-token-issue:{tenant_id}:{room_id}"),
+                |transaction| {
+                    let db_error = |message: &str| DatabaseError {
+                        message: message.into(),
+                    };
+                    let outcome = {
+                        let mut query = |query: &Query| {
+                            transaction
+                                .execute(query)
+                                .map_err(|error| error.to_string())
+                        };
+                        execute_api_function_captured_with_transactional_query(
+                            program,
+                            "issue_booking_token_for_actor",
+                            vec![
+                                Value::Int(tenant_id),
+                                Value::Int(actor_id),
+                                Value::Int(room_id),
+                            ],
+                            VerifiedApiTransactionContext {
+                                database_url,
+                                grants,
+                                policy,
+                                tenant_id,
+                            },
+                            &mut query,
+                        )
+                    };
+                    let token = match outcome.value {
+                        Some(Value::Result(Ok(value))) => match *value {
+                            Value::String(token) => token,
+                            _ => return Err(db_error("calendar-token-handler-failed")),
+                        },
+                        Some(Value::Result(Err(_))) => {
+                            return Err(db_error("calendar-token-denied"))
+                        }
+                        _ => return Err(db_error("calendar-token-handler-failed")),
+                    };
+                    if token.len() != 72
+                        || !token
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                    {
+                        return Err(db_error("calendar-token-handler-failed"));
+                    }
+                    let digest = format!("{:x}", Sha256::digest(token.as_bytes()));
+                    let issued = transaction.execute(&Query {
+                        sql: "SELECT t.id, COUNT(a.id) FROM booking_tokens t JOIN booking_token_admin_audit a ON a.tenant_id = t.tenant_id AND a.token_id = t.id WHERE t.tenant_id = :tenant_id AND t.room_id = :room_id AND t.token_hash = :token_hash AND t.consumed = false AND t.revoked = false AND a.actor_user_id = :actor_id AND a.room_id = :room_id AND a.action = 'issued' GROUP BY t.id".into(),
+                        params: vec![
+                            ("tenant_id".into(), QueryValue::Int(tenant_id)),
+                            ("room_id".into(), QueryValue::Int(room_id)),
+                            ("token_hash".into(), QueryValue::String(digest.clone())),
+                            ("actor_id".into(), QueryValue::Int(actor_id)),
+                        ],
+                    })?;
+                    let [row] = issued.rows.as_slice() else {
+                        return Err(db_error("calendar-token-audit-failed"));
+                    };
+                    if row.len() != 2 || row[1] != "1" {
+                        return Err(db_error("calendar-token-audit-failed"));
+                    }
+                    let token_id = row[0]
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|value| *value > 0)
+                        .ok_or_else(|| db_error("calendar-token-audit-failed"))?;
+                    let token_audits = transaction.execute(&Query {
+                        sql: "SELECT COUNT(*) FROM booking_token_audit WHERE tenant_id = :tenant_id AND token_hash = :token_hash AND room_id = :room_id AND action = 'issued'".into(),
+                        params: vec![
+                            ("tenant_id".into(), QueryValue::Int(tenant_id)),
+                            ("token_hash".into(), QueryValue::String(digest)),
+                            ("room_id".into(), QueryValue::Int(room_id)),
+                        ],
+                    })?;
+                    if token_audits
+                        .rows
+                        .first()
+                        .and_then(|row| row.first())
+                        .map(String::as_str)
+                        != Some("1")
+                    {
+                        return Err(db_error("calendar-token-audit-failed"));
+                    }
+                    Ok(TokenAdminMutation::Issued { token_id, token })
+                },
+            );
+            match result {
+                Ok(mutation) => Ok(mutation),
+                Err(error) if error.message == "calendar-token-denied" => {
+                    Err(MutationError::Denied)
+                }
+                Err(_) => Err(MutationError::Unavailable),
+            }
+        }
+        "revoke" => {
+            if input.room_id.is_some() {
+                return Err(MutationError::Invalid);
+            }
+            let token_id = input
+                .token_id
+                .filter(|value| *value > 0)
+                .ok_or(MutationError::Invalid)?;
+            let result = with_advisory_decision_transaction(
+                database_url,
+                &format!("calendar-token-revoke:{tenant_id}:{token_id}"),
+                |transaction| {
+                    let db_error = |message: &str| DatabaseError {
+                        message: message.into(),
+                    };
+                    let before = token_admin_audit_count(
+                        transaction,
+                        tenant_id,
+                        actor_id,
+                        token_id,
+                        "revoked",
+                    )?;
+                    let outcome = {
+                        let mut query = |query: &Query| {
+                            transaction
+                                .execute(query)
+                                .map_err(|error| error.to_string())
+                        };
+                        execute_api_function_captured_with_transactional_query(
+                            program,
+                            "revoke_booking_token_by_id_for_actor",
+                            vec![
+                                Value::Int(tenant_id),
+                                Value::Int(actor_id),
+                                Value::Int(token_id),
+                            ],
+                            VerifiedApiTransactionContext {
+                                database_url,
+                                grants,
+                                policy,
+                                tenant_id,
+                            },
+                            &mut query,
+                        )
+                    };
+                    let changed = match outcome.value {
+                        Some(Value::Result(Ok(value))) => match *value {
+                            Value::Bool(changed) => changed,
+                            _ => return Err(db_error("calendar-token-handler-failed")),
+                        },
+                        Some(Value::Result(Err(_))) => {
+                            return Err(db_error("calendar-token-denied"))
+                        }
+                        _ => return Err(db_error("calendar-token-handler-failed")),
+                    };
+                    let after = token_admin_audit_count(
+                        transaction,
+                        tenant_id,
+                        actor_id,
+                        token_id,
+                        "revoked",
+                    )?;
+                    if after != before + i64::from(changed) {
+                        return Err(db_error("calendar-token-audit-failed"));
+                    }
+                    if changed {
+                        let state = transaction.execute(&Query {
+                            sql: "SELECT t.room_id, t.consumed, t.revoked, COUNT(a.id) FROM booking_tokens t JOIN booking_token_admin_audit a ON a.tenant_id = t.tenant_id AND a.token_id = t.id WHERE t.tenant_id = :tenant_id AND t.id = :token_id AND a.actor_user_id = :actor_id AND a.action = 'revoked' GROUP BY t.id, t.room_id, t.consumed, t.revoked".into(),
+                            params: vec![
+                                ("tenant_id".into(), QueryValue::Int(tenant_id)),
+                                ("token_id".into(), QueryValue::Int(token_id)),
+                                ("actor_id".into(), QueryValue::Int(actor_id)),
+                            ],
+                        })?;
+                        let [row] = state.rows.as_slice() else {
+                            return Err(db_error("calendar-token-audit-failed"));
+                        };
+                        if row.len() != 4 || db_bool(&row[1]) || !db_bool(&row[2]) || row[3] != "1"
+                        {
+                            return Err(db_error("calendar-token-audit-failed"));
+                        }
+                        let token_audits = transaction.execute(&Query {
+                            sql: "SELECT COUNT(*) FROM booking_token_audit WHERE tenant_id = :tenant_id AND room_id = :room_id AND action = 'revoked' AND token_hash = (SELECT token_hash FROM booking_tokens WHERE tenant_id = :tenant_id AND id = :token_id)".into(),
+                            params: vec![
+                                ("tenant_id".into(), QueryValue::Int(tenant_id)),
+                                ("room_id".into(), QueryValue::Int(row[0].parse::<i64>().map_err(|_| db_error("calendar-token-audit-failed"))?)),
+                                ("token_id".into(), QueryValue::Int(token_id)),
+                            ],
+                        })?;
+                        if token_audits
+                            .rows
+                            .first()
+                            .and_then(|row| row.first())
+                            .map(String::as_str)
+                            != Some("1")
+                        {
+                            return Err(db_error("calendar-token-audit-failed"));
+                        }
+                    }
+                    Ok(TokenAdminMutation::Revoked(changed))
+                },
+            );
+            match result {
+                Ok(mutation) => Ok(mutation),
+                Err(error) if error.message == "calendar-token-denied" => {
+                    Err(MutationError::Denied)
+                }
+                Err(_) => Err(MutationError::Unavailable),
+            }
+        }
+        _ => Err(MutationError::Invalid),
+    }
+}
+
+fn token_admin_audit_count(
+    transaction: &mut zelyra_database::DecisionTransaction<'_>,
+    tenant_id: i64,
+    actor_id: i64,
+    token_id: i64,
+    action: &str,
+) -> Result<i64, DatabaseError> {
+    let result = transaction.execute(&Query {
+        sql: "SELECT COUNT(*) FROM booking_token_admin_audit WHERE tenant_id = :tenant_id AND actor_user_id = :actor_id AND token_id = :token_id AND action = :action".into(),
+        params: vec![
+            ("tenant_id".into(), QueryValue::Int(tenant_id)),
+            ("actor_id".into(), QueryValue::Int(actor_id)),
+            ("token_id".into(), QueryValue::Int(token_id)),
+            ("action".into(), QueryValue::String(action.into())),
+        ],
+    })?;
+    result
+        .rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|value| value.parse::<i64>().ok())
+        .ok_or_else(|| DatabaseError {
+            message: "calendar token audit count is invalid".into(),
+        })
+}
+
 enum AuditFilter {
     Rule(i64),
     Weekday(i64),
@@ -1009,6 +1674,38 @@ mod tests {
         assert!(html.contains(MANAGE_UI_SCRIPT_PATH));
         assert!(html.contains("Weekly availability"));
         assert!(html.contains("Date override"));
+        assert!(html.contains(MANAGE_TOKENS_UI_PATH));
+        assert!(token_management_html().contains(MANAGE_TOKENS_SCRIPT_PATH));
+        assert!(TOKEN_MANAGE_UI_SCRIPT.contains(MANAGE_TOKENS_PATH));
+        assert!(TOKEN_MANAGE_UI_SCRIPT.contains("#booking="));
+        let renamed_issue = include_str!("../../examples/native_calendar_booking.zyl").replace(
+            "fn issue_booking_token_for_actor(",
+            "fn renamed_booking_token_issue(",
+        );
+        let renamed_issue =
+            zelyra_parser::parse(&zelyra_lexer::lex(&renamed_issue).unwrap()).unwrap();
+        assert!(!compatible_program(&renamed_issue));
+    }
+
+    #[test]
+    fn token_admin_query_accepts_only_the_verified_tenant_selector() {
+        assert!(admin_target_matches(MANAGE_TOKENS_PATH, MANAGE_TOKENS_PATH));
+        assert!(admin_target_matches(
+            &format!("{MANAGE_TOKENS_PATH}?tenant_id=7"),
+            MANAGE_TOKENS_PATH
+        ));
+        assert!(!admin_target_matches(
+            &format!("{MANAGE_TOKENS_PATH}?tenant_id=7&tenant_id=8"),
+            MANAGE_TOKENS_PATH
+        ));
+        assert!(!admin_target_matches(
+            &format!("{MANAGE_TOKENS_PATH}?room_id=7"),
+            MANAGE_TOKENS_PATH
+        ));
+        assert!(!admin_target_matches(
+            &format!("{MANAGE_TOKENS_PATH}/extra?tenant_id=7"),
+            MANAGE_TOKENS_PATH
+        ));
     }
 
     #[test]

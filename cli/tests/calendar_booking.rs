@@ -80,6 +80,19 @@ fn binary() -> &'static Path {
 fn run(arguments: &[&str]) -> Output {
     Command::new(binary()).args(arguments).output().unwrap()
 }
+fn post_json(address: std::net::SocketAddr, path: &str, payload: serde_json::Value) -> String {
+    use std::io::{Read, Write};
+    let body = payload.to_string();
+    let mut stream =
+        std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(5)).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    write!(stream, "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
 fn temporary_directory(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("zelyra-calendar-{}-{name}", std::process::id()))
 }
@@ -419,7 +432,7 @@ impl CalendarFixture {
         zelyra_database::execute_query(&self.url, sql, params).unwrap()
     }
     fn cleanup(&self) {
-        self.apply("DROP TABLE IF EXISTS calendar_admin_memberships; DROP TABLE IF EXISTS calendar_admin_permissions; DROP TABLE IF EXISTS calendar_admin_sessions; DROP TABLE IF EXISTS calendar_admin_users; DROP TABLE IF EXISTS booking_schedule_audit; DROP TABLE IF EXISTS booking_date_exception_windows; DROP TABLE IF EXISTS booking_date_exceptions; DROP TABLE IF EXISTS booking_weekly_rules; DROP TABLE IF EXISTS booking_token_audit; DROP TABLE IF EXISTS booking_tokens; DROP TABLE IF EXISTS booking_cancel_token_audit; DROP TABLE IF EXISTS booking_cancel_tokens; DROP TABLE IF EXISTS booking_reschedule_token_audit; DROP TABLE IF EXISTS booking_reschedule_tokens; DROP TABLE IF EXISTS booking_feed_token_audit; DROP TABLE IF EXISTS booking_feed_tokens; DROP TABLE IF EXISTS booking_events; DROP TABLE IF EXISTS booking_windows; DROP TABLE IF EXISTS booking_rooms;");
+        self.apply("DROP TABLE IF EXISTS calendar_admin_memberships; DROP TABLE IF EXISTS calendar_admin_permissions; DROP TABLE IF EXISTS calendar_admin_sessions; DROP TABLE IF EXISTS calendar_admin_users; DROP TABLE IF EXISTS booking_schedule_audit; DROP TABLE IF EXISTS booking_date_exception_windows; DROP TABLE IF EXISTS booking_date_exceptions; DROP TABLE IF EXISTS booking_weekly_rules; DROP TABLE IF EXISTS booking_token_admin_audit; DROP TABLE IF EXISTS booking_token_audit; DROP TABLE IF EXISTS booking_tokens; DROP TABLE IF EXISTS booking_cancel_token_audit; DROP TABLE IF EXISTS booking_cancel_tokens; DROP TABLE IF EXISTS booking_reschedule_token_audit; DROP TABLE IF EXISTS booking_reschedule_tokens; DROP TABLE IF EXISTS booking_feed_token_audit; DROP TABLE IF EXISTS booking_feed_tokens; DROP TABLE IF EXISTS booking_events; DROP TABLE IF EXISTS booking_windows; DROP TABLE IF EXISTS booking_rooms;");
     }
     fn count(&self, room: i64) -> i64 {
         self.query(
@@ -2182,6 +2195,31 @@ fn public_booking_runs_through_cli_server_and_project_env() {
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
+    let mut slots_stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+    slots_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let slots_body = serde_json::json!({"token":token,"local_date":"2024-01-01","duration_minutes":60,"units":1}).to_string();
+    write!(slots_stream, "POST /__zelyra/calendar/slots HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", slots_body.len(), slots_body).unwrap();
+    let mut slots_response = String::new();
+    slots_stream.read_to_string(&mut slots_response).unwrap();
+    assert!(
+        slots_response.starts_with("HTTP/1.1 200 "),
+        "slot lookup did not return 200: {slots_response}"
+    );
+    assert!(slots_response
+        .to_ascii_lowercase()
+        .contains("cache-control: no-store"));
+    assert!(!slots_response.contains(&token));
+    let slots_payload =
+        serde_json::from_str::<serde_json::Value>(slots_response.split("\r\n\r\n").nth(1).unwrap())
+            .unwrap();
+    assert_eq!(slots_payload["time_zone"], "UTC");
+    assert!(slots_payload["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|slot| { slot["starts_at"] == START && slot["ends_at"] == START + HOUR }));
     let body = serde_json::json!({"token":token,"starts_at":START,"ends_at":START+HOUR,"request_key":"public-http","customer_email":"public@example.test","units":1}).to_string();
     write!(stream, "POST /__zelyra/calendar/book HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
     let mut response = String::new();
@@ -2199,6 +2237,103 @@ fn public_booking_runs_through_cli_server_and_project_env() {
         ["booking_id"]
         .as_i64()
         .unwrap();
+    let mut consumed_slots_stream =
+        TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+    consumed_slots_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let body = serde_json::json!({"token":token,"local_date":"2024-01-01","duration_minutes":60,"units":1}).to_string();
+    write!(consumed_slots_stream, "POST /__zelyra/calendar/slots HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+    let mut consumed_slots_response = String::new();
+    consumed_slots_stream
+        .read_to_string(&mut consumed_slots_response)
+        .unwrap();
+    assert!(
+        consumed_slots_response.starts_with("HTTP/1.1 404 "),
+        "consumed booking token must not browse slots: {consumed_slots_response}"
+    );
+    let issue_slot_token = |room_id: i64| {
+        let output = Command::new(binary())
+            .args([
+                "task",
+                "run",
+                entry.to_str().unwrap(),
+                "issue_token",
+                "--args",
+                &format!("[7,{room_id}]"),
+            ])
+            .env_remove("ZELYRA_DATABASE_MAIN_URL")
+            .env_remove("DATABASE_URL")
+            .env_remove("ZELYRA_FEATURE_API")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<(i64, String)>(line).ok())
+            .find(|(id, value)| *id > 0 && value.len() == 72)
+            .expect("issue_token must return a token")
+            .1
+    };
+    let berlin_token = issue_slot_token(28);
+    let berlin_slots_response = post_json(
+        address,
+        "/__zelyra/calendar/slots",
+        serde_json::json!({"token":berlin_token,"local_date":"2024-01-07","duration_minutes":60,"units":1}),
+    );
+    assert!(
+        berlin_slots_response.starts_with("HTTP/1.1 200 "),
+        "Berlin slot query failed: {berlin_slots_response}"
+    );
+    let berlin_slots = serde_json::from_str::<serde_json::Value>(
+        berlin_slots_response.split("\r\n\r\n").nth(1).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(berlin_slots["time_zone"], "Europe/Berlin");
+    assert!(berlin_slots["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|slot| {
+            slot["starts_at"] == utc_millis("2024-01-07", "01:30:00")
+                && slot["ends_at"] == utc_millis("2024-01-07", "02:30:00")
+        }));
+
+    let exception_token = issue_slot_token(27);
+    let exception_slots_response = post_json(
+        address,
+        "/__zelyra/calendar/slots",
+        serde_json::json!({"token":exception_token,"local_date":"2024-01-02","duration_minutes":60,"units":1}),
+    );
+    assert!(
+        exception_slots_response.starts_with("HTTP/1.1 200 "),
+        "date-exception slot query failed: {exception_slots_response}"
+    );
+    let exception_slots = serde_json::from_str::<serde_json::Value>(
+        exception_slots_response.split("\r\n\r\n").nth(1).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(exception_slots["slots"].as_array().unwrap().len(), 2);
+    assert!(exception_slots["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|slot| {
+            slot["starts_at"] == utc_millis("2024-01-02", "10:30:00")
+                && slot["ends_at"] == utc_millis("2024-01-02", "11:30:00")
+        }));
+    assert!(exception_slots["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|slot| {
+            slot["starts_at"] == utc_millis("2024-01-02", "13:00:00")
+                && slot["ends_at"] == utc_millis("2024-01-02", "14:00:00")
+        }));
     let issued_reschedule = Command::new(binary())
         .args([
             "task",
@@ -2645,9 +2780,73 @@ fn calendar_schedule_admin_is_authenticated_audited_and_transactional() {
         "4",
         "each successful schedule mutation must be audited with the verified actor"
     );
+    let token_admin =
+        run_calendar_admin_browser(address, allowed_session, denied_session, "tokens")
+            .expect("calendar token admin Chromium browser test is enabled");
+    assert_eq!(token_admin["status"], "accepted");
+    let token_id = token_admin["token_id"].as_i64().unwrap();
+    assert_eq!(
+        fixture.query(
+            "SELECT COUNT(*) FROM booking_token_admin_audit WHERE tenant_id = 7 AND actor_user_id = 501 AND token_id = :token_id AND action IN ('issued', 'revoked')",
+            vec![("token_id".into(), QueryValue::Int(token_id))],
+        )
+        .rows[0][0],
+        "2",
+        "token issue and revoke must be audited with the verified actor"
+    );
     let denied = run_calendar_admin_browser(address, allowed_session, denied_session, "denied")
         .expect("calendar admin Chromium browser test is enabled");
     assert_eq!(denied["status"], 403);
+    assert_eq!(denied["token_status"], 403);
+
+    fixture.apply("UPDATE booking_token_admin_audit SET action = 'x'");
+    if fixture.postgres {
+        fixture.apply("ALTER TABLE booking_token_admin_audit ALTER COLUMN action TYPE VARCHAR(1)");
+    } else {
+        fixture.apply("ALTER TABLE booking_token_admin_audit MODIFY action VARCHAR(1) NOT NULL");
+    }
+    let token_count_before = fixture
+        .query(
+            "SELECT COUNT(*) FROM booking_tokens WHERE tenant_id = 7 AND room_id = 11",
+            vec![],
+        )
+        .rows[0][0]
+        .clone();
+    let token_audit_count_before = fixture
+        .query(
+            "SELECT COUNT(*) FROM booking_token_audit WHERE tenant_id = 7 AND room_id = 11",
+            vec![],
+        )
+        .rows[0][0]
+        .clone();
+    let token_admin_failure = run_calendar_admin_browser(
+        address,
+        allowed_session,
+        denied_session,
+        "token_audit_failure",
+    )
+    .expect("calendar token audit failure browser test is enabled");
+    assert_eq!(token_admin_failure["status"], 503);
+    assert_eq!(
+        fixture
+            .query(
+                "SELECT COUNT(*) FROM booking_tokens WHERE tenant_id = 7 AND room_id = 11",
+                vec![],
+            )
+            .rows[0][0],
+        token_count_before,
+        "token issuance must roll back when actor audit fails"
+    );
+    assert_eq!(
+        fixture
+            .query(
+                "SELECT COUNT(*) FROM booking_token_audit WHERE tenant_id = 7 AND room_id = 11",
+                vec![],
+            )
+            .rows[0][0],
+        token_audit_count_before,
+        "token audit must roll back with failed actor audit"
+    );
 
     fixture.apply("UPDATE booking_schedule_audit SET action = 'x'");
     if fixture.postgres {

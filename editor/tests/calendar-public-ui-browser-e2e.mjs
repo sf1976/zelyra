@@ -32,17 +32,45 @@ try {
   const form = page.locator(`form[data-calendar-action="${input.action}"]`);
   if (input.action !== "cancellation") {
     const iso = (millis) => new Date(millis).toISOString().replace(".000Z", "Z");
-    await form.locator("[name=starts_at]").fill(iso(input.starts_at));
-    await form.locator("[name=ends_at]").fill(iso(input.ends_at));
+    if (input.action === "rescheduling") {
+      await form.locator("[name=starts_at]").fill(iso(input.starts_at));
+      await form.locator("[name=ends_at]").fill(iso(input.ends_at));
+    }
   }
   if (input.action === "booking") {
     await form.locator("[name=customer_email]").fill("calendar-ui@example.test");
     await form.locator("[name=units]").fill("1");
-    await form.locator("[name=starts_at]").fill("2024-02-31T12:00:00Z");
-    await form.getByRole("button", { name: /request booking/i }).click();
-    await page.getByText("Enter a valid UTC date and time.").waitFor();
-    assert.ok(!requestedUrls.some((url) => url.endsWith("/__zelyra/calendar/book")), "invalid UTC dates must be rejected before submission");
-    await form.locator("[name=starts_at]").fill(new Date(input.starts_at).toISOString().replace(".000Z", "Z"));
+    await form.locator("[name=local_date]").fill(new Date(input.starts_at).toISOString().slice(0, 10));
+    await page.evaluate(async (token) => {
+      const response = await fetch("/__zelyra/calendar/slots", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token, local_date: "2024-02-31", duration_minutes: 60, units: 1 }),
+      });
+      window.invalidSlotDateStatus = response.status;
+    }, input.token);
+    assert.equal(await page.evaluate(() => window.invalidSlotDateStatus), 400, "invalid local dates must be rejected by the slot API");
+    const slotsResponsePromise = page.waitForResponse((response) =>
+      response.url().endsWith("/__zelyra/calendar/slots") && response.request().method() === "POST",
+    );
+    await form.getByRole("button", { name: /find available times/i }).click();
+    const slotsResponse = await slotsResponsePromise;
+    assert.equal(slotsResponse.status(), 200);
+    const slotData = await slotsResponse.json();
+    assert.equal(slotData.time_zone, "UTC");
+    const requestedSlot = `${input.starts_at},${input.ends_at}`;
+    assert.ok(slotData.slots.some((slot) => slot.starts_at === input.starts_at && slot.ends_at === input.ends_at));
+    await form.locator('[name="slot"]').selectOption(requestedSlot);
+    await form.locator("[name=units]").fill("2");
+    assert.equal(await form.locator('[name="slot"]').isDisabled(), true, "changing capacity must invalidate old suggestions");
+    await form.locator("[name=units]").fill("1");
+    const refreshedSlotsPromise = page.waitForResponse((response) =>
+      response.url().endsWith("/__zelyra/calendar/slots") && response.request().method() === "POST",
+    );
+    await form.getByRole("button", { name: /find available times/i }).click();
+    const refreshedSlots = await refreshedSlotsPromise;
+    assert.equal(refreshedSlots.status(), 200);
+    await form.locator('[name="slot"]').selectOption(requestedSlot);
   }
 
   const endpoint = input.action === "booking" ? "book" : input.action === "cancellation" ? "cancel" : "reschedule";

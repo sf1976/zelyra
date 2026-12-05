@@ -86,6 +86,16 @@ table booking_token_audit scoped by tenant_id: TenantId {
     created_at: Timestamp required default now
 }
 
+table booking_token_admin_audit scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    actor_user_id: Id required
+    token: booking_tokens required
+    room_id: Id required
+    action: String(24) required
+    created_at: Timestamp required default now
+}
+
 // Reusable read-only feed tokens remain valid until expiry or revocation.
 table booking_feed_tokens scoped by tenant_id: TenantId {
     id: Id primary auto
@@ -284,6 +294,73 @@ fn revoke_booking_token_by_id(tenant_id: TenantId, token_id: Id) -> Result<Bool,
         sql {
             INSERT INTO booking_token_audit (tenant_id, token_hash, room_id, action)
             VALUES (:tenant_id, :token_hash, :room_id, 'revoked')
+        }
+        return Ok(true)
+    }
+}
+
+// Authenticated admin routes use these variants so the verified operator is
+// recorded in a separate audit stream in the same transaction as the token.
+fn issue_booking_token_for_actor(tenant_id: TenantId, actor_user_id: Id, room_id: Id) -> Result<String, String>
+    uses Random, Clock, Database(read: [booking_rooms, booking_tokens]),
+         Database(write: [booking_tokens, booking_token_audit, booking_token_admin_audit])
+{
+    token = uuid_v4() + uuid_v4()
+    token_hash = hash_sha256(token)
+    issued_at = now()
+    mutable expires_at = issued_at
+    match timestamp_add_result(issued_at, duration_ms(900000)) {
+        Err(message) => { return Err(message) }
+        Ok(deadline) => { expires_at = deadline }
+    }
+    transaction {
+        rooms = sql_decode<Id[]>(sql<Int[]> {
+            SELECT id FROM booking_rooms WHERE tenant_id = :tenant_id AND id = :room_id AND enabled = true FOR UPDATE
+        })
+        if len(rooms) != 1 { return Err("The resource is unavailable") }
+        sql {
+            INSERT INTO booking_tokens (tenant_id, room_id, token_hash, expires_at, consumed, revoked)
+            VALUES (:tenant_id, :room_id, :token_hash, :expires_at, false, false)
+        }
+        sql {
+            INSERT INTO booking_token_audit (tenant_id, token_hash, room_id, action)
+            VALUES (:tenant_id, :token_hash, :room_id, 'issued')
+        }
+        token_id = issued_booking_token_id(tenant_id, token_hash)
+        sql {
+            INSERT INTO booking_token_admin_audit (tenant_id, actor_user_id, token_id, room_id, action)
+            VALUES (:tenant_id, :actor_user_id, :token_id, :room_id, 'issued')
+        }
+        return Ok(token)
+    }
+}
+
+fn revoke_booking_token_by_id_for_actor(tenant_id: TenantId, actor_user_id: Id, token_id: Id) -> Result<Bool, String>
+    uses Database(read: [booking_tokens]),
+         Database(write: [booking_tokens, booking_token_audit, booking_token_admin_audit])
+{
+    transaction {
+        rows = sql_decode<BookingTokenSummary[]>(sql<Int[]> {
+            SELECT id, room_id, expires_at, consumed, revoked FROM booking_tokens
+            WHERE tenant_id = :tenant_id AND id = :token_id FOR UPDATE
+        })
+        if len(rows) == 0 { return Ok(false) }
+        if rows[0].consumed || rows[0].revoked { return Ok(false) }
+        token_hash = sql_decode<String>(sql<Int> {
+            SELECT token_hash FROM booking_tokens WHERE tenant_id = :tenant_id AND id = :token_id
+        })
+        sql {
+            UPDATE booking_tokens SET revoked = true
+            WHERE tenant_id = :tenant_id AND id = :token_id AND consumed = false AND revoked = false
+        }
+        room_id = rows[0].room_id
+        sql {
+            INSERT INTO booking_token_audit (tenant_id, token_hash, room_id, action)
+            VALUES (:tenant_id, :token_hash, :room_id, 'revoked')
+        }
+        sql {
+            INSERT INTO booking_token_admin_audit (tenant_id, actor_user_id, token_id, room_id, action)
+            VALUES (:tenant_id, :actor_user_id, :token_id, :room_id, 'revoked')
         }
         return Ok(true)
     }
@@ -652,6 +729,173 @@ fn booking_availability_windows(tenant_id: TenantId, room_id: Id,
                     }
                 }
             }
+        }
+    }
+}
+
+fn public_booking_local_day_range(local_date: Date, time_zone: String, dst_policy: String) -> Result<Tuple<Timestamp, Timestamp>, String>
+{
+    match resolve_local_datetime_result(local_date, time("00:00:00"), time_zone, dst_policy) {
+        Err(message) => { return Err(message) }
+        Ok(day_start) => {
+            match date_add_days_result(local_date, 1) {
+                Err(message) => { return Err(message) }
+                Ok(next_date) => {
+                    match resolve_local_datetime_result(next_date, time("00:00:00"), time_zone, dst_policy) {
+                        Err(message) => { return Err(message) }
+                        Ok(day_end) => {
+                            if day_end <= day_start { return Err("The local date has no valid time range") }
+                            return Ok((day_start, day_end))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn public_booking_slots_for_day(tenant_id: TenantId, room_id: Id, local_date: Date,
+                                day_start: Timestamp, day_end: Timestamp,
+                                room: RoomCapacity, duration_minutes: Int, requested_units: Int) -> Result<Tuple<Timestamp, Timestamp>[], String>
+    uses Database(read: [booking_weekly_rules, booking_date_exceptions,
+                         booking_date_exception_windows, booking_windows, booking_events])
+{
+    rule_rows = sql_decode<BookingWeeklyRule[]>(sql<Int[]> {
+        SELECT weekday, starts_at, ends_at FROM booking_weekly_rules
+        WHERE tenant_id = :tenant_id AND room_id = :room_id AND enabled = true
+        ORDER BY weekday, starts_at LIMIT 1001
+    })
+    if len(rule_rows) > 1000 { return Err("The resource has more than 1000 weekly rules") }
+    mutable rules: Tuple<Int, Time, Time>[] = []
+    for rule in rule_rows {
+        rules = append(rules, (rule.weekday, rule.starts_at, rule.ends_at))
+    }
+
+    exception_rows = sql_decode<BookingDateException[]>(sql<Int[]> {
+        SELECT e.id, e.on_date, e.closed, w.starts_at, w.ends_at
+        FROM booking_date_exceptions e
+        LEFT JOIN booking_date_exception_windows w
+          ON w.tenant_id = :tenant_id AND w.exception_id = e.id
+        WHERE e.tenant_id = :tenant_id AND e.room_id = :room_id AND e.on_date = :local_date
+        ORDER BY w.starts_at LIMIT 1001
+    })
+    if len(exception_rows) > 1000 { return Err("The date exception has more than 1000 windows") }
+    mutable exceptions: Tuple<Date, Tuple<Time, Time>[]>[] = []
+    if len(exception_rows) > 0 {
+        exception_id = exception_rows[0].id
+        exception_closed = exception_rows[0].closed
+        mutable exception_windows: Tuple<Time, Time>[] = []
+        for row in exception_rows {
+            if row.id != exception_id || row.on_date != local_date || row.closed != exception_closed {
+                return Err("The resource has inconsistent date exceptions")
+            }
+            if !exception_closed {
+                match row.starts_at {
+                    None => { return Err("An open date exception requires a time window") }
+                    Some(window_start) => {
+                        match row.ends_at {
+                            None => { return Err("A date exception window is incomplete") }
+                            Some(window_end) => {
+                                exception_windows = append(exception_windows, (window_start, window_end))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        exceptions = append(exceptions, (local_date, exception_windows))
+    }
+    recurring_result = calendar_weekly_windows_result(
+        day_start, day_end, room.time_zone, rules, exceptions, room.dst_policy
+    )
+    match recurring_result {
+        Err(message) => { return Err(message) }
+        Ok(recurring) => {
+            manual = sql_decode<BookingWindow[]>(sql<Int[]> {
+                SELECT starts_at, ends_at FROM booking_windows
+                WHERE tenant_id = :tenant_id AND room_id = :room_id AND enabled = true
+                  AND starts_at < :day_end AND ends_at > :day_start
+                ORDER BY starts_at LIMIT 1001
+            })
+            if len(manual) > 1000 { return Err("The resource has more than 1000 manual availability windows") }
+            mutable windows: Tuple<Timestamp, Timestamp>[] = []
+            for window in manual { windows = append(windows, (window.starts_at, window.ends_at)) }
+            for window in recurring { windows = append(windows, window) }
+
+            occupied_rows = sql_decode<BookingCapacityEvent[]>(sql<Int[]> {
+                SELECT starts_at, ends_at, units FROM booking_events
+                WHERE tenant_id = :tenant_id AND room_id = :room_id AND status = 'Confirmed'
+                  AND starts_at < :day_end AND ends_at > :day_start
+                ORDER BY starts_at LIMIT 10001
+            })
+            if len(occupied_rows) > 10000 { return Err("The resource has too many bookings to browse slots") }
+            mutable occupied: Tuple<Timestamp, Timestamp, Int>[] = []
+            for event in occupied_rows {
+                occupied = append(occupied, (event.starts_at, event.ends_at, event.units))
+            }
+
+            slot_length = duration_ms(duration_minutes * 60000)
+            mutable slots: Tuple<Timestamp, Timestamp>[] = []
+            mutable candidate_start = day_start
+            while candidate_start < day_end {
+                match timestamp_add_result(candidate_start, slot_length) {
+                    Err(message) => { return Err(message) }
+                    Ok(candidate_end) => {
+                        if candidate_end > day_end { return Ok(slots) }
+                        mutable schedule_covers_candidate = false
+                        for window in windows {
+                            if window[0] <= candidate_start && window[1] >= candidate_end {
+                                schedule_covers_candidate = true
+                            }
+                        }
+                        if schedule_covers_candidate {
+                            match calendar_weighted_capacity_available_result(
+                                candidate_start, candidate_end, occupied, room.capacity, requested_units
+                            ) {
+                                Err(message) => { return Err(message) }
+                                Ok(true) => {
+                                    slots = append(slots, (candidate_start, candidate_end))
+                                    if len(slots) >= 256 { return Ok(slots) }
+                                }
+                                Ok(false) => {}
+                            }
+                        }
+                        match timestamp_add_result(candidate_start, duration_ms(900000)) {
+                            Err(message) => { return Err(message) }
+                            Ok(next_candidate_start) => { candidate_start = next_candidate_start }
+                        }
+                    }
+                }
+            }
+            return Ok(slots)
+        }
+    }
+}
+
+// Read-only suggestions for a resource-local date. A confirmed reservation
+// still reruns the schedule and weighted-capacity checks under the room lock.
+fn public_booking_slots(tenant_id: TenantId, room_id: Id, local_date: Date,
+                        duration_minutes: Int, requested_units: Int) -> Result<Tuple<Timestamp, Timestamp>[], String>
+    uses Database(read: [booking_rooms, booking_weekly_rules, booking_date_exceptions,
+                         booking_date_exception_windows, booking_windows, booking_events])
+{
+    if duration_minutes <= 0 || duration_minutes > 720 || requested_units <= 0 {
+        return Err("A slot needs a positive duration up to 12 hours and positive units")
+    }
+    room_rows = sql_decode<RoomCapacity[]>(sql<Int[]> {
+        SELECT capacity, time_zone, dst_policy FROM booking_rooms
+        WHERE tenant_id = :tenant_id AND id = :room_id AND enabled = true LIMIT 2
+    })
+    if len(room_rows) != 1 { return Err("The resource is unavailable") }
+    room = room_rows[0]
+    if requested_units > room.capacity { return Err("The requested capacity is unavailable") }
+    range_result = public_booking_local_day_range(local_date, room.time_zone, room.dst_policy)
+    match range_result {
+        Err(message) => { return Err(message) }
+        Ok(day_range) => {
+            return public_booking_slots_for_day(tenant_id, room_id, local_date,
+                                                day_range[0], day_range[1], room,
+                                                duration_minutes, requested_units)
         }
     }
 }

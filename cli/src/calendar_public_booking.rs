@@ -3,6 +3,7 @@
 //! establish tenant context, and the checked handler consumes it transactionally.
 
 use super::file_retention_admin::no_store;
+use chrono::{Datelike, NaiveDate};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, sync::Arc};
@@ -17,6 +18,7 @@ use zelyra_runtime::{
 use zelyra_web::{ApiRoute, Response};
 
 pub(super) const PATH: &str = "/__zelyra/calendar/book";
+pub(super) const SLOTS_PATH: &str = "/__zelyra/calendar/slots";
 pub(super) const CANCEL_PATH: &str = "/__zelyra/calendar/cancel";
 pub(super) const RESCHEDULE_PATH: &str = "/__zelyra/calendar/reschedule";
 pub(super) const FEED_PATH: &str = "/__zelyra/calendar/feed";
@@ -38,6 +40,12 @@ const PUBLIC_UI_SCRIPT: &str = r#"(() => {
 
   function show(node, message) {
     node.textContent = message;
+  }
+
+  function el(tag, text) {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    return node;
   }
 
   function utcMillis(value) {
@@ -74,6 +82,76 @@ const PUBLIC_UI_SCRIPT: &str = r#"(() => {
 
   for (const form of document.querySelectorAll("form[data-calendar-action]")) {
     const result = form.parentElement.querySelector("[data-calendar-result]");
+    if (form.dataset.calendarAction === "booking") {
+      const slotsButton = form.querySelector("[data-find-slots]");
+      const slotsSelect = form.querySelector('[name="slot"]');
+      const slotsStatus = form.querySelector("[data-calendar-slots-status]");
+      const resetSlots = () => {
+        slotsSelect.disabled = true;
+        slotsSelect.replaceChildren(el("option", "Choose an available time"));
+        slotsSelect.options[0].value = "";
+        show(slotsStatus, "Search again after changing the date, duration, or capacity units.");
+      };
+      for (const field of form.querySelectorAll('[name="local_date"], [name="duration_minutes"], [name="units"]')) {
+        field.addEventListener("input", resetSlots);
+        field.addEventListener("change", resetSlots);
+      }
+      slotsButton.addEventListener("click", async () => {
+        if (!token || tokenKind !== "booking") {
+          show(result, "Open the private booking link to find available times.");
+          return;
+        }
+        const values = new FormData(form);
+        const localDate = String(values.get("local_date"));
+        const durationMinutes = Number(values.get("duration_minutes"));
+        const units = Number(values.get("units"));
+        if (!localDate || !Number.isInteger(durationMinutes) || durationMinutes < 1 ||
+            !Number.isSafeInteger(units) || units < 1) {
+          show(slotsStatus, "Choose a date, duration, and positive capacity units first.");
+          return;
+        }
+        slotsButton.disabled = true;
+        show(slotsStatus, "Checking availability…");
+        slotsSelect.replaceChildren(el("option", "Choose an available time"));
+        slotsSelect.options[0].value = "";
+        try {
+          const response = await fetch("/__zelyra/calendar/slots", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ token, local_date: localDate, duration_minutes: durationMinutes, units }),
+            cache: "no-store",
+            credentials: "omit",
+            redirect: "error",
+          });
+          if (!response.ok) throw new Error(`Availability could not be loaded (HTTP ${response.status}).`);
+          const data = await response.json();
+          if (typeof data.time_zone !== "string" || !Array.isArray(data.slots) || data.slots.length > 256) {
+            throw new Error("Availability could not be loaded.");
+          }
+          const format = new Intl.DateTimeFormat(undefined, {
+            timeZone: data.time_zone, month: "short", day: "numeric", hour: "numeric",
+            minute: "2-digit", timeZoneName: "short",
+          });
+          for (const slot of data.slots) {
+            if (!Number.isSafeInteger(slot.starts_at) || !Number.isSafeInteger(slot.ends_at) || slot.ends_at <= slot.starts_at) {
+              throw new Error("Availability could not be loaded.");
+            }
+            const option = el("option", `${format.format(new Date(slot.starts_at))} – ${format.format(new Date(slot.ends_at))}`);
+            option.value = `${slot.starts_at},${slot.ends_at}`;
+            slotsSelect.append(option);
+          }
+          slotsSelect.disabled = data.slots.length === 0;
+          show(slotsStatus, data.slots.length
+            ? `Times shown in ${data.time_zone}.${data.more_available ? " More times are available; narrow the search if needed." : ""}`
+            : "No available times match this date and duration.");
+        } catch (error) {
+          slotsSelect.disabled = true;
+          show(slotsStatus, error instanceof Error ? error.message : "Availability could not be loaded.");
+        } finally {
+          slotsButton.disabled = false;
+        }
+      });
+    }
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       const action = form.dataset.calendarAction;
@@ -90,10 +168,17 @@ const PUBLIC_UI_SCRIPT: &str = r#"(() => {
         let payload;
         if (action === "booking") {
           endpoint = "book";
+          const match = /^(\d+),(\d+)$/.exec(String(values.get("slot")));
+          if (!match) throw new Error("Choose an available time first.");
+          const startsAt = Number(match[1]);
+          const endsAt = Number(match[2]);
+          if (!Number.isSafeInteger(startsAt) || !Number.isSafeInteger(endsAt) || endsAt <= startsAt) {
+            throw new Error("Choose a valid available time.");
+          }
           payload = {
             token,
-            starts_at: utcMillis(String(values.get("starts_at"))),
-            ends_at: utcMillis(String(values.get("ends_at"))),
+            starts_at: startsAt,
+            ends_at: endsAt,
             request_key: requestKey(),
             customer_email: String(values.get("customer_email")),
             units: Number(values.get("units")),
@@ -271,12 +356,15 @@ fn public_ui_html(booking: bool, cancellation: bool, rescheduling: bool) -> Stri
         actions.push_str(
             r#"<section aria-labelledby="booking-heading">
 <h2 id="booking-heading">Book an appointment</h2>
-<p>Enter the requested start and end as UTC timestamps ending in Z. The request is accepted only if the calendar has capacity.</p>
+<p>Choose a local date and duration to browse available times. Suggestions use this resource's time zone and current capacity; the calendar checks again when you book.</p>
 <form data-calendar-action="booking">
-<label>Start (UTC) <input name="starts_at" required autocomplete="off" placeholder="2026-12-10T09:00:00Z" pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,3})?Z"></label>
-<label>End (UTC) <input name="ends_at" required autocomplete="off" placeholder="2026-12-10T10:00:00Z" pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,3})?Z"></label>
-<label>Email <input name="customer_email" type="email" maxlength="320" autocomplete="email" required></label>
+<label>Date <input name="local_date" type="date" min="1970-01-01" max="2200-12-31" required></label>
+<label>Duration <select name="duration_minutes"><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="45">45 minutes</option><option value="60" selected>1 hour</option><option value="90">1 hour 30 minutes</option><option value="120">2 hours</option></select></label>
 <label>Capacity units <input name="units" type="number" min="1" step="1" value="1" required></label>
+<button type="button" data-find-slots>Find available times</button>
+<label>Available times <select name="slot" required disabled><option value="">Choose an available time</option></select></label>
+<p data-calendar-slots-status aria-live="polite"></p>
+<label>Email <input name="customer_email" type="email" maxlength="320" autocomplete="email" required></label>
 <button type="submit">Request booking</button>
 </form><p data-calendar-result aria-live="polite"></p>
 </section>"#,
@@ -305,7 +393,7 @@ fn public_ui_html(booking: bool, cancellation: bool, rescheduling: bool) -> Stri
         );
     }
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Calendar request</title><script src=\"{PUBLIC_UI_SCRIPT_PATH}\" defer></script></head><body><main><h1>Calendar request</h1><p>Your private action link authorizes one operation. Times are entered in UTC. No customer information is loaded into this page.</p><noscript><p>JavaScript must be enabled to submit this request.</p></noscript>{actions}</main></body></html>"
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Calendar request</title><script src=\"{PUBLIC_UI_SCRIPT_PATH}\" defer></script></head><body><main><h1>Calendar request</h1><p>Your private action link authorizes one operation. Booking suggestions use the resource's local time zone; time changes use UTC. No customer information is loaded into this page.</p><noscript><p>JavaScript must be enabled to submit this request.</p></noscript>{actions}</main></body></html>"
     )
 }
 
@@ -435,6 +523,17 @@ pub(super) fn compatible_program(program: &Program) -> bool {
         Type::String,
         Type::Int,
     ];
+    let slot_query = program
+        .functions
+        .iter()
+        .find(|function| function.name == "public_booking_slots");
+    let slot_args = [
+        Type::Named("TenantId".into()),
+        Type::Named("Id".into()),
+        Type::Date,
+        Type::Int,
+        Type::Int,
+    ];
     handler.type_params.is_empty()
         && handler
             .params
@@ -446,6 +545,22 @@ pub(super) fn compatible_program(program: &Program) -> bool {
                 Box::new(Type::Named("Id".into())),
                 Box::new(Type::String),
             ))
+        && slot_query.is_some_and(|function| {
+            function.type_params.is_empty()
+                && function
+                    .params
+                    .iter()
+                    .map(|param| &param.ty)
+                    .eq(slot_args.iter())
+                && function.return_type
+                    == Some(Type::Result(
+                        Box::new(Type::Array(Box::new(Type::Tuple(vec![
+                            Type::Timestamp,
+                            Type::Timestamp,
+                        ])))),
+                        Box::new(Type::String),
+                    ))
+        })
 }
 
 pub(super) fn compatible_cancellation(program: &Program) -> bool {
@@ -1133,6 +1248,205 @@ pub(super) fn api_route(
     ))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SlotsRequest {
+    token: String,
+    local_date: String,
+    duration_minutes: i64,
+    units: i64,
+}
+
+fn parse_local_date(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10
+        || bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || bytes
+            .iter()
+            .enumerate()
+            .any(|(index, byte)| !matches!(index, 4 | 7) && !byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
+    (1970..=2200)
+        .contains(&date.year())
+        .then(|| date.format("%Y-%m-%d").to_string())
+}
+
+/// Return bounded, token-scoped read-only suggestions. The project function
+/// derives availability and occupancy only from the verified token tenant and
+/// resource; the final booking route rechecks everything under its lock.
+pub(super) fn slots_route(
+    program: &Program,
+    database_url: Option<String>,
+    grants: Option<&HashSet<String>>,
+    policy: Option<&RuntimePolicy>,
+) -> Result<ApiRoute, String> {
+    if !compatible_program(program) {
+        return Err(
+            "public slot browsing requires the native booking token and slot-query contract".into(),
+        );
+    }
+    let database_url = database_url.ok_or("public slot browsing requires a configured database")?;
+    if grants.is_some_and(|grants| {
+        !grants.contains("Database")
+            && (!grants.contains("Database(read)") || !grants.contains("Database(write)"))
+    }) {
+        return Err("public slot browsing requires database read and write capabilities".into());
+    }
+    let program = Arc::new(program.clone());
+    let grants = grants.cloned();
+    let policy = policy.cloned();
+    Ok(ApiRoute::new("POST", SLOTS_PATH, move |request, _| {
+        if request.target != SLOTS_PATH {
+            return response(404, "SlotsUnavailable");
+        }
+        if request.body.len() > MAX_BODY_BYTES {
+            return response(413, "RequestTooLarge");
+        }
+        let json = request.headers.get("content-type").is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+        });
+        if !json {
+            return response(415, "UnsupportedMediaType");
+        }
+        let Ok(input) = serde_json::from_str::<SlotsRequest>(&request.body) else {
+            return response(400, "InvalidRequest");
+        };
+        let Some(local_date) = parse_local_date(&input.local_date) else {
+            return response(400, "InvalidRequest");
+        };
+        let valid_token = input.token.len() == 72
+            && input
+                .token
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-');
+        if !valid_token || !(1..=720).contains(&input.duration_minutes) || input.units <= 0 {
+            return response(400, "InvalidRequest");
+        }
+
+        let digest = format!("{:x}", Sha256::digest(input.token.as_bytes()));
+        let utc_now = if is_postgres_url(&database_url) {
+            "clock_timestamp()"
+        } else {
+            "UTC_TIMESTAMP(6)"
+        };
+        let db_error = |message: &str| DatabaseError {
+            message: message.into(),
+        };
+        let result = with_advisory_decision_transaction(
+            &database_url,
+            &format!("calendar-public-slots:{digest}"),
+            |transaction| {
+                let resources = transaction.execute(&Query {
+                    sql: format!("SELECT t.tenant_id, t.room_id, r.capacity, r.time_zone FROM booking_tokens t JOIN booking_rooms r ON r.tenant_id = t.tenant_id AND r.id = t.room_id WHERE t.token_hash = :hash AND t.consumed = false AND t.revoked = false AND t.expires_at > {utc_now} AND r.enabled = true LIMIT 2"),
+                    params: vec![("hash".into(), QueryValue::String(digest.clone()))],
+                })?;
+                let [row] = resources.rows.as_slice() else {
+                    return Err(db_error("invalid-token"));
+                };
+                if row.len() != 4 {
+                    return Err(db_error("invalid-token"));
+                }
+                let tenant_id = row[0]
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| db_error("invalid-token"))?;
+                let room_id = row[1]
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| db_error("invalid-token"))?;
+                let _capacity = row[2]
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| db_error("slot-query-failed"))?;
+                let time_zone = row[3].clone();
+                let outcome = {
+                    let mut query = |query: &Query| {
+                        transaction
+                            .execute(query)
+                            .map_err(|error| error.to_string())
+                    };
+                    execute_api_function_captured_with_transactional_query(
+                        &program,
+                        "public_booking_slots",
+                        vec![
+                            Value::Int(tenant_id),
+                            Value::Int(room_id),
+                            Value::Date(local_date.clone()),
+                            Value::Int(input.duration_minutes),
+                            Value::Int(input.units),
+                        ],
+                        VerifiedApiTransactionContext {
+                            database_url: &database_url,
+                            grants: grants.as_ref(),
+                            policy: policy.as_ref(),
+                            tenant_id,
+                        },
+                        &mut query,
+                    )
+                };
+                let slots = match outcome.value {
+                    Some(Value::Result(Ok(value))) => match *value {
+                        Value::Array(values) => values,
+                        _ => return Err(db_error("slot-query-failed")),
+                    },
+                    Some(Value::Result(Err(_))) => return Err(db_error("slot-query-failed")),
+                    _ => return Err(db_error("slot-query-failed")),
+                };
+                if slots.len() > 256 {
+                    return Err(db_error("slot-query-failed"));
+                }
+                let mut output = Vec::with_capacity(slots.len());
+                for slot in slots {
+                    let Value::Tuple(bounds) = slot else {
+                        return Err(db_error("slot-query-failed"));
+                    };
+                    let [Value::Timestamp(starts_at), Value::Timestamp(ends_at)] = bounds.as_slice() else {
+                        return Err(db_error("slot-query-failed"));
+                    };
+                    if ends_at <= starts_at {
+                        return Err(db_error("slot-query-failed"));
+                    }
+                    output.push(serde_json::json!({"starts_at":starts_at,"ends_at":ends_at}));
+                }
+                let more_available = output.len() == 256;
+                Ok(serde_json::json!({
+                    "time_zone": time_zone,
+                    "slots": output,
+                    "more_available": more_available,
+                }).to_string())
+            },
+        );
+        match result {
+            Ok(body) => {
+                let mut result = Response::json(200, body);
+                result.headers.push(("Referrer-Policy".into(), "no-referrer".into()));
+                result.headers.push(("X-Content-Type-Options".into(), "nosniff".into()));
+                no_store(result)
+            }
+            Err(error) if error.message == "invalid-token" => response(404, "SlotsUnavailable"),
+            Err(_) => response(503, "SlotsUnavailable"),
+        }
+    })
+    .with_metadata(
+        Some("v1".into()),
+        false,
+        Some(zelyra_ast::ApiRateLimit {
+            requests: 30,
+            window_seconds: 60,
+        }),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1179,6 +1493,10 @@ mod tests {
             "fn renamed_booking_handler("
         ))));
         assert!(!compatible_program(&parse(&source.replace(
+            "fn public_booking_slots(",
+            "fn renamed_public_booking_slots("
+        ))));
+        assert!(!compatible_program(&parse(&source.replace(
             "table booking_token_audit scoped by tenant_id: TenantId",
             "table booking_token_audit"
         ))));
@@ -1204,6 +1522,17 @@ mod tests {
             "a".repeat(72)
         ))
         .is_none());
+    }
+
+    #[test]
+    fn public_slot_dates_are_strict_and_bounded() {
+        assert_eq!(
+            parse_local_date("2026-12-05").as_deref(),
+            Some("2026-12-05")
+        );
+        assert!(parse_local_date("2024-02-31").is_none());
+        assert!(parse_local_date("2026-2-05").is_none());
+        assert!(parse_local_date("2201-01-01").is_none());
     }
 
     #[test]
@@ -1266,6 +1595,7 @@ mod tests {
         assert_eq!(script.status, 200);
         assert!(script.body.contains("history.replaceState"));
         assert!(script.body.contains("credentials: \"omit\""));
+        assert!(script.body.contains("/__zelyra/calendar/slots"));
         assert!(script.body.contains("textContent = message"));
         let query = app.dispatch(&request(
             &format!("{PUBLIC_UI_PATH}?token={}", "a".repeat(72)),

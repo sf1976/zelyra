@@ -8835,12 +8835,13 @@ fn validate_project_features(path: &str, program: &zelyra_ast::Program) -> Resul
         return Err(());
     }
     if public_calendar_booking
-        && project_uses_reserved_route(program, calendar_public_booking::PATH)
+        && (project_uses_reserved_route(program, calendar_public_booking::PATH)
+            || project_uses_reserved_route(program, calendar_public_booking::SLOTS_PATH))
     {
         diagnostic(
             path,
             "E-WEB-005",
-            "route conflicts with the enabled public calendar booking endpoint",
+            "route conflicts with the enabled public calendar booking or slot endpoint",
             1,
             1,
         );
@@ -8865,6 +8866,9 @@ fn validate_project_features(path: &str, program: &zelyra_ast::Program) -> Resul
             calendar_admin::MANAGE_UI_PATH,
             calendar_admin::MANAGE_UI_SCRIPT_PATH,
             calendar_admin::MANAGE_SCHEDULE_PATH,
+            calendar_admin::MANAGE_TOKENS_UI_PATH,
+            calendar_admin::MANAGE_TOKENS_SCRIPT_PATH,
+            calendar_admin::MANAGE_TOKENS_PATH,
         ]
         .iter()
         .any(|reserved| project_uses_reserved_route(program, reserved))
@@ -8872,7 +8876,7 @@ fn validate_project_features(path: &str, program: &zelyra_ast::Program) -> Resul
         diagnostic(
             path,
             "E-CALENDAR-006",
-            "route conflicts with authenticated calendar schedule administration",
+            "route conflicts with authenticated calendar schedule or token administration",
             1,
             1,
         );
@@ -13766,6 +13770,18 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
     );
     if public_calendar_booking {
         match calendar_public_booking::api_route(
+            &program,
+            database_url.clone(),
+            capability_grants.as_ref(),
+            runtime_policy.as_ref(),
+        ) {
+            Ok(route) => api_routes.push(route),
+            Err(error) => {
+                diagnostic(&path, "E-CALENDAR-005", &error, 1, 1);
+                return ExitCode::from(1);
+            }
+        }
+        match calendar_public_booking::slots_route(
             &program,
             database_url.clone(),
             capability_grants.as_ref(),

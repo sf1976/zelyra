@@ -94,8 +94,16 @@ und schreibt verifizierten Betreiber, Mandant, Ressource und Änderung in
 Nachweis, wird auch die Planänderung zurückgerollt. Anfragen sind begrenzt und
 rate-limitiert. Die Browser-/Serverabnahme prüft Berechtigungsverweigerung,
 Mandantenisolation, Konfliktregeln, Audit und Rollback bei Auditfehlern auf
-MariaDB und PostgreSQL. Die Oberfläche bietet weder freie Terminwahl noch
-Tokenverwaltung für Betreiber.
+MariaDB und PostgreSQL. Die verlinkte Buchungstoken-Verwaltung unter
+`GET /__zelyra/calendar/manage/tokens` gibt Buchungstokens ausschließlich für
+den verifizierten Mandanten aus und widerruft sie; sie erfordert
+`calendar.manage`. Den rohen Buchungslink zeigt sie nur einmal, Listen enthalten
+keine Bearer-Werte. Ausgabe und Widerruf werden gemeinsam mit dem Buchungs-
+Token-Audit und dem Audit des verifizierten Betreibers gespeichert; fehlt ein
+Auditnachweis, wird der Vorgang zurückgerollt. Browser-/Serverabnahme prüft
+Berechtigung, Mandantentrennung, einmalige Anzeige, Widerruf und Audit-Rollback
+auf beiden Datenbanken. Storno-, Umbuchungs- und Feed-Tokens verwenden weiterhin
+die lokalen Betreiberaufgaben des Beispiels.
 
 ## Mit einer Wegwerfdatenbank ausführen
 
@@ -174,12 +182,12 @@ Browser ohne diese Header benötigen weiterhin einen gleichursprünglichen
 Referer. Die Chromium-Abnahme prüft Monat, Woche, Tag, Liste, Druck und
 Mandantentrennung ohne JavaScript auf beiden Datenbanken. Öffentliche Buchungs-,
 Umbuchungs-, Stornierungs- und Feed-Anfragen laufen ebenfalls in Chromium auf
-beiden Datenbanken. Eine öffentliche Aktionsseite bietet Buchungs-, Storno- und
-Umbuchungsformulare; Chromium übermittelt alle drei Formulare auf beiden
-Datenbanken. Nutzer geben explizite UTC-Zeitfenster ein, statt freie Zeiten
-auswählen zu können. Die separate authentifizierte Planverwaltung ist auf
-beiden Datenbanken ebenfalls per Chromium abgenommen. Die freie Terminwahl und
-authentifizierte Betreiberverwaltung für Tokens bleiben offen.
+beiden Datenbanken. Eine öffentliche Aktionsseite bietet für Buchungen eine
+Auswahl aus lokalem Datum und Dauer sowie Formulare für Storno und Umbuchung.
+Chromium prüft die Terminauswahl und übermittelt alle drei Formulare auf beiden
+Datenbanken. Umbuchungen verwenden weiterhin ausdrückliche UTC-Zeitfenster.
+Die Planverwaltung ist authentifiziert; Betreiber verwalten Aktionstokens
+weiterhin nur über lokale Beispielaufgaben.
 
 ## Optionaler öffentlicher Buchungsendpunkt
 
@@ -221,6 +229,19 @@ Minute; für öffentliche Installationen sind ein passender Proxy und eine
 verteilte Ratenbegrenzung erforderlich. TLS muss vorgeschaltet und die
 Request-Body-Protokollierung in Proxy und Monitoring deaktiviert sein. Host-
 und Datenbankuhr müssen synchron laufen; beide prüfen den Ablauf.
+
+Bei aktivierter öffentlicher Buchung nimmt `POST /__zelyra/calendar/slots`
+zusätzlich dasselbe Buchungstoken, `local_date` (`JJJJ-MM-TT`),
+`duration_minutes` (1–720) und positive `units` entgegen. Der Server ermittelt
+Mandant, Raum und IANA-Zeitzone aus dem unverbrauchten Token. Wochenregeln,
+Datums-Ausnahme, manuelle Fenster und gewichtete Belegung des Raums ergeben bis
+zu 256 Vorschläge auf einem 15-Minuten-Raster. Das JSON enthält `time_zone`,
+UTC-Epoch-Millisekunden für `starts_at`/`ends_at` und `more_available`. Zulässig
+sind Jahre von 1970 bis 2200; unbekannte Felder, ungültige Daten und verbrauchte
+oder widerrufene Tokens werden abgewiesen. Der Endpunkt ist schreibgeschützt
+und auf 30 Anfragen pro Minute begrenzt. Vorschläge können veralten; vor dem
+Commit prüft der Buchungsendpunkt Verfügbarkeit und Kapazität erneut unter der
+Ressourcensperre.
 
 Der Token-Hash löst einen Mandanten auf und wird während der Buchung gesperrt.
 Tokenzustand, zugehörige Buchung und Auditzeile werden vor dem Commit der
@@ -300,20 +321,26 @@ MariaDB/PostgreSQL prüfen gefälschte Ressourcen-IDs, parallele Einlösung und
 Audit-Rollback; Server-Tests prüfen Ausgabe und Einlösung.
 Der Live-Integrationstest prüft Buchung, Umbuchung, Stornierung und beide
 Feed-Transporte zusätzlich in Chromium mit aktiviertem JavaScript; die CI
-führt ihn auf MariaDB und PostgreSQL aus. Die öffentliche Aktionsseite deckt
-den aktuellen manuellen UTC-Formularablauf ab; freie Terminwahl,
-authentifizierte Tokenverwaltung und vollständiger Provider-Worker bleiben offen.
+führt ihn auf MariaDB und PostgreSQL aus. Slot-API und Terminauswahl im Browser
+sind ebenfalls auf beiden Datenbanken abgenommen, einschließlich lokaler
+Zeitzonenpläne, Datums-Ausnahmen, verbrauchter Tokens und verworfener veralteter
+Vorschläge. Authentifizierte Verwaltung umfasst jetzt Ausgabe und Widerruf von
+Buchungstokens. Storno-, Umbuchungs- und Feed-Tokens bleiben lokal; eigene
+Benachrichtigungsvorlagen und ein vollständiger Provider-Worker bleiben offen.
 
 ## Optionale öffentliche Aktionsseite
 
 Wenn mindestens eine der Einstellungen `public_booking`,
 `public_cancellation` oder `public_rescheduling` aktiviert ist, stellt der
 Server zusätzlich `GET /__zelyra/calendar/public` bereit. Die Seite zeigt nur
-Formulare für aktivierte Aktionen. Das Formular ruft den bestehenden
-JSON-Endpunkt auf, nachdem der Nutzer Start und Ende ausdrücklich als UTC-Wert
-mit abschließendem `Z` eingibt. Das Buchungsformular fragt außerdem E-Mail und
-Kapazitätseinheiten ab. Die Seite lädt keine Kundendatensätze und bietet keine
-Auswahl freier Termine. JavaScript ist erforderlich.
+Formulare für aktivierte Aktionen. Das Buchungsformular fragt lokales Datum,
+Dauer, Kapazitätseinheiten und E-Mail ab und lädt tokengebundene Vorschläge von
+`/__zelyra/calendar/slots`. Die Zeiten werden in der Zeitzone des Raums
+angezeigt. Bei Änderung von Datum, Dauer oder Kapazität werden alte Vorschläge
+gelöscht. Die Buchung sendet das ausgewählte UTC-Intervall; der Server prüft es
+unter der Ressourcensperre erneut. Für Umbuchungen gibt der Nutzer Start und
+Ende weiterhin ausdrücklich als UTC-Wert mit abschließendem `Z` ein. Die Seite
+lädt keine Kundendatensätze. JavaScript ist erforderlich.
 
 Für einen privaten Aktionslink das ausgegebene Einmal-Token als URL-Fragment
 anhängen: `/__zelyra/calendar/public#booking=TOKEN`,
@@ -328,12 +355,12 @@ Ratenbegrenzung und müssen über TLS erreichbar sein; der Proxy darf keine
 Request-Bodies protokollieren.
 
 Chromium prüft erfolgreiche Buchung, Umbuchung und Stornierung über diese
-Formulare auf MariaDB und PostgreSQL. Die Abnahme gilt für den manuellen
-UTC-Formularablauf; sie umfasst keine freie Terminwahl oder authentifizierte
-Betreiberverwaltung für Tokens. Die separate Planverwaltung hat eine eigene
-authentifizierte Browserabnahme auf beiden Datenbanken. Die Aktionsseite ist nicht
-standardmäßig aktiv und erscheint nur, wenn mindestens ein zugehöriger
-öffentlicher Endpunkt aktiviert ist.
+Formulare auf MariaDB und PostgreSQL. Die Buchungsabnahme umfasst freie
+Terminsuche, Zeitzonendarstellung, strikte lokale Datumsprüfung und das Löschen
+alter Vorschläge nach einer Änderung der Kapazität. Die separate
+Planverwaltung hat eine eigene authentifizierte Browserabnahme auf beiden
+Datenbanken. Die Aktionsseite ist nicht standardmäßig aktiv und erscheint nur,
+wenn mindestens ein zugehöriger öffentlicher Endpunkt aktiviert ist.
 
 Das Beispiel bietet zusätzlich die Betreiberbefehle `issue_feed_token`,
 `issue_feed_subscription_token`, `list_feed_tokens` und `revoke_feed_token`.
@@ -456,9 +483,10 @@ Ressourcen prüfen Kapazität und Verfügbarkeit atomar und senden eine generisc
 Aktualisierungs-Mail. Erinnerungen sind je Buchung idempotent, verwenden aber
 einen generischen Text und benötigen einen externen Scheduler. Wochenregeln und
 Datums-Ausnahmen werden im Beispiel persistiert, angewendet und über die
-authentifizierte Planverwaltung gepflegt. Weiterhin fehlen freie Terminwahl,
-authentifizierte Betreiberverwaltung für Tokens, eigene Vorlagen und die
-vollständige Synchronisierung mit externen Anbietern. Die optionalen Routen erlauben
+authentifizierte Planverwaltung gepflegt. Öffentliche Buchungen zeigen nun
+tokengebundene freie Terminvorschläge. Weiterhin fehlen authentifizierte
+Betreiberverwaltung für Tokens, eigene Vorlagen und die vollständige
+Synchronisierung mit externen Anbietern. Die optionalen Routen erlauben
 öffentliche Buchungen, Stornierungen, zeitliche Umbuchungen und einen
 begrenzten iCalendar-Feed. Die
 Plattform bietet eine mandantenautorisierte native Kalenderansicht. Die offenen
