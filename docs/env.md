@@ -56,6 +56,14 @@ und Clock. Die sicherheitsrelevante Betreiberentscheidung verlangt eine Prüfung
 des Handlers und Schutz von Bearer-Tokens und Transport. Siehe die
 [Buchungsanleitung](calendar-booking.de.md#optionale-öffentliche-umbuchung).
 
+`[calendar] public_feed` aktiviert unabhängig `POST /__zelyra/calendar/feed`.
+Der Boolesche Schalter hat den Standard `false`, keine Umgebungsüberschreibung
+und betrifft `zelyra check` sowie `zelyra serve`. Er benötigt den Vertrag des
+nativen Beispiels, `web`, `api` und Datenbank-Lese-/Schreibfähigkeit. Dieser
+sicherheitsrelevante Schalter zeigt Tokeninhabern die Ressourcenbelegung;
+Tokens und Transport müssen geschützt werden. Siehe die
+[Buchungsanleitung](calendar-booking.de.md#optionaler-öffentlicher-feed).
+
 ## Projektweite `.env`-Unterstützung der CLI
 
 `zelyra init` legt eine geschützte, zunächst leere `.env`, eine

@@ -52,6 +52,12 @@ contract, `web`, `api`, Database, Email and Clock are required. This is a
 security-sensitive operator choice: review the handler and protect bearer
 tokens and transport. See the [booking guide](calendar-booking.en.md#optional-public-rescheduling).
 
+`[calendar] public_feed` independently enables `POST /__zelyra/calendar/feed`. It is a boolean, defaults to `false`, has no
+environment override, and affects `zelyra check` and `zelyra serve`. It
+requires the native example contract, `web`, `api` and database read/write
+capabilities. This security-sensitive switch exposes resource occupancy to
+feed-token holders; protect tokens and transport. See the [booking guide](calendar-booking.en.md#optional-public-feed).
+
 ## Project-wide CLI `.env` support
 
 `zelyra init` creates a protected, initially empty `.env`, a placeholder-only

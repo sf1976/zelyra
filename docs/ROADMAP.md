@@ -2877,4 +2877,8 @@ resolved server-side. Public feed links and full provider synchronization remain
 open.
 
 Feed-token operator primitives issue resource-bound hash-only tokens with
-15-minute expiry and audited revocation; a public feed endpoint remains open.
+15-minute expiry and audited revocation; direct subscription URLs remain open.
+
+An optional token-authenticated POST returns a bounded, audited iCalendar feed
+for one resource without customer details. The 15-minute bearer is not a
+direct subscription URL.

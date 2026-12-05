@@ -206,7 +206,7 @@ example handler and permission boundaries: matching the checked schema and
 signature does not prove arbitrary application code. The local operator CLI is
 not authentication, and the audit does not identify an operator. Live tests
 cover tenant forgery, simultaneous redemption and audit failure on MariaDB and
-PostgreSQL. Public feed tokens remain unavailable.
+PostgreSQL. Direct subscription URLs remain unavailable.
 
 The example also exposes trusted-tenant `issue_reschedule_token`,
 `reschedule_with_token`, and `revoke_reschedule_token` functions. Each token is
@@ -259,7 +259,30 @@ Listing returns at most 200 recent entries without bearer values or hashes;
 revocation uses the ID. The local CLI does not authenticate the operator and
 the audit does not identify one. Audit failure rolls back issuance or
 revocation. The token table grants no booking or management access by itself;
-a public feed endpoint is not yet implemented.
+the optional public feed endpoint is described below.
+
+## Optional public feed
+
+`[calendar] public_feed = true` enables `POST /__zelyra/calendar/feed`. Send
+`application/json` with `{"token":"<bearer>","starts_at":1704067200000,
+"ends_at":1704153600000}`; timestamps are Unix milliseconds. The server
+resolves tenant and resource from the token; caller-supplied IDs are rejected.
+The requested half-open interval must be nonempty and at most 366 days. The
+response is `text/calendar`, includes up to 1,000 confirmed overlapping events
+with generic `Busy` summaries and no customer details, and returns each event's
+whole interval at second precision. More than 1,000 events or an audit failure
+returns `503`; expired or revoked tokens return `404`. Responses use
+`no-store` and `no-referrer`. Each successful request records an audit event;
+revocation and expiry are checked again before commit. Rate limiting is 30 per
+minute per connecting IP in each server process. Use TLS and shared limits at
+an operator-managed proxy and disable request-body logs. Tokens are reusable
+for 15 minutes until revoked and must be transmitted privately.
+
+This POST interface deliberately keeps the bearer out of URLs. Ordinary
+calendar clients that require a subscription URL cannot use it directly, and
+the short token lifetime is not a long-lived subscription. Local operator
+commands do not authenticate the operator, and the audit does not identify one.
+The project owner must review the example schema, permissions and transport.
 
 ## Boundaries
 

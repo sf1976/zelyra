@@ -1914,7 +1914,7 @@ fn public_booking_runs_through_cli_server_and_project_env() {
     assert!(!disabled_check.status.success());
     assert!(String::from_utf8_lossy(&disabled_check.stderr)
         .contains("public calendar booking requires the API and web features"));
-    fs::write(&config, "[calendar]\npublic_booking = true\npublic_cancellation = true\npublic_rescheduling = true\n[capabilities]\ndatabase = true\nemail = true\nclock = true\nrandom = true\n").unwrap();
+    fs::write(&config, "[calendar]\npublic_booking = true\npublic_cancellation = true\npublic_rescheduling = true\npublic_feed = true\n[capabilities]\ndatabase = true\nemail = true\nclock = true\nrandom = true\n").unwrap();
     let issued = Command::new(binary())
         .args([
             "task",
@@ -2047,6 +2047,51 @@ fn public_booking_runs_through_cli_server_and_project_env() {
     );
     assert!(!reschedule_response.contains(&reschedule_token));
     assert!(reschedule_response
+        .to_ascii_lowercase()
+        .contains("cache-control: no-store"));
+    let issued_feed = Command::new(binary())
+        .args([
+            "task",
+            "run",
+            entry.to_str().unwrap(),
+            "issue_feed_token",
+            "--args",
+            "[7,11]",
+        ])
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .env_remove("DATABASE_URL")
+        .env_remove("ZELYRA_FEATURE_API")
+        .output()
+        .unwrap();
+    assert!(
+        issued_feed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&issued_feed.stderr)
+    );
+    let (_, feed_token) = String::from_utf8_lossy(&issued_feed.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<(i64, String)>(line).ok())
+        .find(|(_, value)| value.len() == 72)
+        .unwrap();
+    let mut feed_stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+    feed_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let body = serde_json::json!({"token":feed_token,"starts_at":START,"ends_at":START+4*HOUR})
+        .to_string();
+    write!(feed_stream, "POST /__zelyra/calendar/feed HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+    let mut feed_response = String::new();
+    feed_stream.read_to_string(&mut feed_response).unwrap();
+    assert!(
+        feed_response.starts_with("HTTP/1.1 200 "),
+        "{feed_response}"
+    );
+    assert!(feed_response
+        .to_ascii_lowercase()
+        .contains("content-type: text/calendar"));
+    assert!(feed_response.contains("BEGIN:VEVENT"));
+    assert!(!feed_response.contains(&feed_token) && !feed_response.contains("public@example.test"));
+    assert!(feed_response
         .to_ascii_lowercase()
         .contains("cache-control: no-store"));
     let issued_cancel = Command::new(binary())

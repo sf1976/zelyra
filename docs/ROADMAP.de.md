@@ -3000,5 +3000,9 @@ Ressourcen-IDs werden serverseitig ermittelt. Öffentliche Feed-Links und die
 vollständige Anbietersynchronisierung bleiben offen.
 
 Feed-Token-Betreiberbausteine geben ressourcengebundene Tokens mit
-Hashspeicherung, 15 Minuten Ablauf und auditiertem Widerruf aus; ein öffentlicher
-Feed-Endpunkt bleibt offen.
+Hashspeicherung, 15 Minuten Ablauf und auditiertem Widerruf aus; direkte
+Abonnement-URLs bleiben offen.
+
+Ein optionaler token-authentifizierter POST liefert einen begrenzten,
+auditierten iCalendar-Feed einer Ressource ohne Kundendaten. Der 15 Minuten
+gültige Bearer ist keine direkte Abonnement-URL.
