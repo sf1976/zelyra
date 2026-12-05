@@ -2882,3 +2882,7 @@ Feed-token operator primitives issue resource-bound hash-only tokens with
 An optional token-authenticated POST returns a bounded, audited iCalendar feed
 for one resource without customer details. The 15-minute bearer is not a
 direct subscription URL.
+
+Direct authenticated calendar navigation accepts narrowly checked top-level
+Fetch Metadata; cross-site and mutating requests remain protected. Chromium
+checks views, print and tenant isolation without JavaScript on both databases.

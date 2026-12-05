@@ -426,7 +426,7 @@ jobs:
               cargo test --locked -p zelyra-database outbox::delivery_retention_tests::live_mail_retention_prunes_only_terminal_rows_and_audits_atomically -- --ignored --exact --nocapture
             ZELYRA_TEST_DATABASE_URL="$zelyra_auth_test_url" \
               cargo test --locked -p zelyra-cli --bin zelyra tests::mail_delivery_ui_http_dispatch_checks_permissions_escaping_tenant_isolation_and_audit -- --ignored --exact --nocapture
-            ZELYRA_TEST_DATABASE_URL="$zelyra_auth_test_url" \
+            ZELYRA_TEST_DATABASE_URL="$zelyra_auth_test_url" ZELYRA_CALENDAR_BROWSER_E2E=1 \
               cargo test --locked -p zelyra-cli --bin zelyra tests::calendar_views_http_dispatch_renders_tenant_scoped_views_and_audits -- --ignored --exact --nocapture
             ZELYRA_TEST_DATABASE_URL="$zelyra_auth_test_url" ZELYRA_DB_POOL_MAX_SIZE=1 \
               cargo test --locked -p zelyra-database advisory_decisions_release_locks_and_rollback_on_failure_unwind_and_deadline -- --ignored --nocapture

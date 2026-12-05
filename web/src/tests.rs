@@ -7320,6 +7320,50 @@ fn mutating_api_rejects_cross_origin_browser_requests_unless_cors_allows_them() 
 }
 
 #[test]
+fn opted_in_read_only_api_accepts_direct_navigation_but_rejects_cross_site_requests() {
+    let route = ApiRoute::new("GET", "/calendar", |_request, _| Response::html(200, "ok"))
+        .with_top_level_navigation();
+    let app = WebApp::new(Vec::new(), Vec::new())
+        .with_apis(vec![route])
+        .with_allowed_hosts(vec!["example.test".into()])
+        .unwrap();
+    let direct = parse_request("GET /calendar HTTP/1.1\r\nHost: example.test\r\nCookie: zelyra_session=session-token\r\nSec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n\r\n").unwrap();
+    assert_eq!(app.dispatch(&direct).status, 200);
+    let default_route = ApiRoute::new("GET", "/calendar", |_request, _| Response::html(200, "ok"));
+    let default_app = WebApp::new(Vec::new(), Vec::new())
+        .with_apis(vec![default_route])
+        .with_allowed_hosts(vec!["example.test".into()])
+        .unwrap();
+    assert_eq!(default_app.dispatch(&direct).status, 403);
+    for (header, value) in [
+        ("sec-fetch-site", "cross-site"),
+        ("sec-fetch-mode", "no-cors"),
+        ("sec-fetch-dest", "iframe"),
+    ] {
+        let mut request = direct.clone();
+        request.headers.insert(header.into(), value.into());
+        assert_eq!(app.dispatch(&request).status, 403);
+    }
+    let mut cross_origin = direct.clone();
+    cross_origin
+        .headers
+        .insert("origin".into(), "https://attacker.test".into());
+    assert_eq!(app.dispatch(&cross_origin).status, 403);
+    let mut missing = direct.clone();
+    missing.headers.remove("sec-fetch-site");
+    assert_eq!(app.dispatch(&missing).status, 403);
+    let post_route = ApiRoute::new("POST", "/calendar", |_request, _| Response::html(200, "ok"))
+        .with_top_level_navigation();
+    let post_app = WebApp::new(Vec::new(), Vec::new())
+        .with_apis(vec![post_route])
+        .with_allowed_hosts(vec!["example.test".into()])
+        .unwrap();
+    let mut post = direct;
+    post.method = "POST".into();
+    assert_eq!(post_app.dispatch(&post).status, 403);
+}
+
+#[test]
 fn crud_delete_requires_csrf() {
     let app = WebApp::with_database_url(
         Vec::new(),

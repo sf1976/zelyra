@@ -666,6 +666,7 @@ pub(super) fn api_route(
                 no_store(response)
             },
         )
+        .with_top_level_navigation()
         .with_auth(true, vec!["calendar.view".into()])
         .with_session_user_id(true)
         .with_metadata(

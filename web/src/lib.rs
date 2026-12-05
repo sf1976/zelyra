@@ -192,6 +192,7 @@ pub struct ApiRoute {
     pub tenant_column: Option<String>,
     /// Supplies a verified authenticated session user id to the route handler.
     pub session_user_id: bool,
+    allow_top_level_navigation: bool,
     handler: Arc<ApiHandler>,
 }
 
@@ -237,6 +238,7 @@ impl ApiRoute {
             rate_limit: None,
             tenant_column: None,
             session_user_id: false,
+            allow_top_level_navigation: false,
             handler: Arc::new(move |request, path_params, _tenant_id, _user_id| {
                 handler(request, path_params)
             }),
@@ -262,6 +264,7 @@ impl ApiRoute {
             rate_limit: None,
             tenant_column: Some(tenant_column.into()),
             session_user_id: false,
+            allow_top_level_navigation: false,
             handler: Arc::new(move |request, path_params, tenant_id, _user_id| {
                 handler(request, path_params, tenant_id)
             }),
@@ -287,8 +290,17 @@ impl ApiRoute {
             rate_limit: None,
             tenant_column,
             session_user_id: false,
+            allow_top_level_navigation: false,
             handler: Arc::new(handler),
         }
+    }
+
+    /// Allow a read-only HTML route to receive direct browser navigations that
+    /// have no Origin or Referer, but carry Fetch Metadata proving a top-level
+    /// navigation. Do not enable this on routes with business side effects.
+    pub fn with_top_level_navigation(mut self) -> Self {
+        self.allow_top_level_navigation = true;
+        self
     }
 
     pub fn with_session_user_id(mut self, enabled: bool) -> Self {
@@ -2304,6 +2316,7 @@ impl WebApp {
                 }
                 if api_request_requires_origin_check(request)
                     && !self.api_request_origin_is_allowed(request)
+                    && !(api.allow_top_level_navigation && is_direct_top_level_navigation(request))
                 {
                     return self.apply_api_metadata(api, self.apply_api_cors(
                         request,
@@ -3425,6 +3438,24 @@ fn api_request_requires_origin_check(request: &Request) -> bool {
         && (request.headers.contains_key("origin")
             || request.headers.contains_key("referer")
             || cookie_value(request, "zelyra_session").is_some())
+}
+
+fn is_direct_top_level_navigation(request: &Request) -> bool {
+    request.method == "GET"
+        && !request.headers.contains_key("origin")
+        && !request.headers.contains_key("referer")
+        && request
+            .headers
+            .get("sec-fetch-site")
+            .is_some_and(|v| v == "none")
+        && request
+            .headers
+            .get("sec-fetch-mode")
+            .is_some_and(|v| v == "navigate")
+        && request
+            .headers
+            .get("sec-fetch-dest")
+            .is_some_and(|v| v == "document")
 }
 
 fn verify_csrf_request(request: &Request, csrf: &CsrfProtection, candidate: Option<&str>) -> bool {

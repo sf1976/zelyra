@@ -144,6 +144,13 @@ functions keep those nominal types; authenticated HTTP calls use verified
 session identity, while the optional public booking route derives the tenant
 from the bearer token.
 
+The authenticated calendar view can be opened directly in browsers that send
+Fetch Metadata for a top-level navigation, even when Origin and Referer are
+absent. Cross-site requests remain subject to origin checks. Browsers without
+those headers still need a same-origin Referer. Chromium acceptance covers
+month, week, day, list, print and tenant isolation with JavaScript disabled on
+both databases; public-flow browser acceptance remains open.
+
 ## Optional public booking endpoint
 
 For this example, `[calendar] public_booking = true` in `zelyra.toml` enables

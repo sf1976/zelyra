@@ -3006,3 +3006,8 @@ Abonnement-URLs bleiben offen.
 Ein optionaler token-authentifizierter POST liefert einen begrenzten,
 auditierten iCalendar-Feed einer Ressource ohne Kundendaten. Der 15 Minuten
 gültige Bearer ist keine direkte Abonnement-URL.
+
+Die direkte authentifizierte Kalendernavigation akzeptiert eng geprüfte Fetch
+Metadata für Aufrufe auf oberster Ebene; fremde und schreibende Anfragen bleiben
+geschützt. Chromium prüft Ansichten, Druck und Mandantentrennung ohne JavaScript
+auf beiden Datenbanken.

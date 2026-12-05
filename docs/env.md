@@ -64,6 +64,13 @@ sicherheitsrelevante Schalter zeigt Tokeninhabern die Ressourcenbelegung;
 Tokens und Transport müssen geschützt werden. Siehe die
 [Buchungsanleitung](calendar-booking.de.md#optionaler-öffentlicher-feed).
 
+`ZELYRA_CALENDAR_BROWSER_E2E` ist ein reiner Testschalter in der
+Prozessumgebung. Standardmäßig ist er deaktiviert; genau `1` aktiviert den
+optionalen Chromium-Test innerhalb des ignorierten Live-Kalenderansichtstests.
+Er enthält kein Secret, ändert keine Produktionsbefehle und benötigt die
+Wegwerfdatenbank und die festgelegten Playwright-Abhängigkeiten unter `editor`.
+Die CI setzt ihn für beide Datenbank-Backends.
+
 ## Projektweite `.env`-Unterstützung der CLI
 
 `zelyra init` legt eine geschützte, zunächst leere `.env`, eine

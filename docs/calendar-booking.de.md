@@ -140,6 +140,14 @@ nominalen Typen bei. Bei authentifiziertem HTTP kommt die Mandantenidentität
 aus der verifizierten Sitzung, beim optionalen öffentlichen Buchungsendpunkt
 aus dem Bearer-Token.
 
+Die authentifizierte Kalenderansicht lässt sich direkt in Browsern öffnen, die
+Fetch Metadata für eine Navigation auf oberster Ebene senden, auch wenn Origin
+und Referer fehlen. Fremde Anfragen unterliegen weiter der Origin-Prüfung.
+Browser ohne diese Header benötigen weiterhin einen gleichursprünglichen
+Referer. Die Chromium-Abnahme prüft Monat, Woche, Tag, Liste, Druck und
+Mandantentrennung ohne JavaScript auf beiden Datenbanken; die Browserabnahme
+der öffentlichen Abläufe bleibt offen.
+
 ## Optionaler öffentlicher Buchungsendpunkt
 
 Für dieses Beispiel aktiviert `[calendar] public_booking = true` in der

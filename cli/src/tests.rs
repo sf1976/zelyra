@@ -2202,6 +2202,27 @@ fn calendar_views_http_dispatch_renders_tenant_scoped_views_and_audits() {
     )
     .unwrap();
     assert_eq!(audit.rows[0][0], "6");
+    if std::env::var("ZELYRA_CALENDAR_BROWSER_E2E").as_deref() == Ok("1") {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let browser_app = app.clone();
+        std::thread::spawn(move || {
+            let _ = zelyra_web::serve_app_listener(browser_app, listener);
+        });
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../editor/tests/calendar-views-browser-e2e.mjs");
+        let output = std::process::Command::new("node")
+            .arg(script)
+            .arg(format!("http://{address}"))
+            .output()
+            .expect("run calendar browser acceptance");
+        assert!(
+            output.status.success(),
+            "calendar browser test failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     apply("DROP TABLE cal_audit;");
     assert_eq!(
         app.dispatch(&req("cal-one", 11, "view=day&date=2026-12-04&format=ical"))
