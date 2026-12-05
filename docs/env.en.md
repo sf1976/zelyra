@@ -1,21 +1,5 @@
 # Zelyra: `.env` and configuration
 
-## Optional public calendar booking (1.9.7 working branch)
-
-`[calendar] public_booking` in `zelyra.toml` is a boolean, defaults to `false`,
-and has no environment override. It affects `zelyra check` and `zelyra serve`.
-Setting it to `true` enables an unauthenticated bearer-token booking endpoint
-for the native booking example's checked schema and handler; it requires the
-`web` and `api` features and the example's `Database`, `Email`, `Clock`, and
-`Random` capabilities. Invalid types, missing contract fields, disabled
-features or incompatible schema/handler signatures fail closed. The project
-owner must review the handler's behavior; the signature check is not a proof.
-This is a security-sensitive
-operator choice; the token itself is a secret and must not be stored in this
-setting. The project owner controls issuance, permissions and transport.
-See the [booking guide](calendar-booking.en.md#optional-public-booking-endpoint)
-for the body format, tenant binding, audit limits, TLS, rate limits and tests.
-
 This is the central reference for environment-dependent settings and optional
 project switches. Update it whenever a Zelyra setting is added or changed.
 
@@ -35,6 +19,23 @@ process environment → .env → zelyra.toml → safe defaults
 ```
 
 Secrets are never printed by `zelyra config`.
+
+## Optional public calendar booking (1.9.7 working branch)
+
+`[calendar] public_booking` in `zelyra.toml` is a boolean, defaults to `false`,
+and has no environment override. It affects `zelyra check` and `zelyra serve`.
+Setting it to `true` enables an unauthenticated bearer-token booking endpoint
+for the native booking example's checked schema and handler; it requires the
+`web` and `api` features and the example's `Database`, `Email`, `Clock`, and
+`Random` capabilities. Invalid types, missing contract fields, disabled
+features or incompatible schema/handler signatures fail closed. The project
+owner must review the handler's behavior; the signature check is not a proof.
+This is a security-sensitive
+operator choice; the token itself is a secret and must not be stored in this
+setting. The project owner controls issuance, permissions and transport.
+See the [booking guide](calendar-booking.en.md#optional-public-booking-endpoint)
+for the body format, tenant binding, audit limits, TLS, rate limits and tests.
+
 
 ## Project-wide CLI `.env` support
 

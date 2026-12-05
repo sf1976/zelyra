@@ -10,8 +10,8 @@ release yet.
 - Explicit tenant-scoped `booking_rooms`, `booking_windows`, and
   `booking_events` tables. The example creates no hidden tables.
 - A reservation requires one enabled UTC availability window to contain the
-  requested interval. Each event consumes one unit of the room's persisted
-  positive capacity.
+  requested interval. Each event consumes its requested positive number of units
+  from the room's persisted capacity.
 - `calendar_reserve_lock_intervals` locks the tenant-owned room and overlapping
   events. The conflict check, idempotency lookup, capacity check, and insert run
   in the same transaction. PostgreSQL uses `READ COMMITTED`.
