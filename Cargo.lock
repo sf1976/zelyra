@@ -4382,6 +4382,7 @@ dependencies = [
 name = "zelyra-cli"
 version = "1.9.7"
 dependencies = [
+ "base64 0.22.1",
  "blake2 0.10.6",
  "chrono",
  "chrono-tz",

@@ -43,6 +43,7 @@ reedline = "0.52.1"
 nu-ansi-term = "0.50"
 
 [dev-dependencies]
+base64.workspace = true
 blake2 = "0.10"
 
 [target.'cfg(unix)'.dependencies]

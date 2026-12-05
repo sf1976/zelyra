@@ -1,9 +1,9 @@
-# Native calendar booking example (unreleased 1.9.7 branch)
+# Native calendar booking example (1.9.8 iTIP scheduling)
 
 This guide documents `examples/native_calendar_booking.zyl`. It is a runnable,
-typed example that composes the current calendar primitives into a reservation
-flow. It is not a general-purpose calendar API and is not included in a stable
-release yet.
+typed example that composes the calendar primitives into a reservation flow.
+It is not a general-purpose calendar API. It composes the Zelyra 1.9.8 typed
+iTIP scheduling builders with the released 1.9.7 calendar primitives.
 
 ## What the example demonstrates
 
@@ -22,6 +22,22 @@ release yet.
   its original ID and does not reactivate it.
 - `reserve_then_rollback` demonstrates that an outer business error rolls back
   the nested reservation and its idempotency record.
+- `calendar_icalendar_request_result` and
+  `calendar_icalendar_cancel_result` are typed language builtins that generate
+  RFC 5546 scheduling requests and cancellations. They include organizer and
+  attendee mailboxes, a stable UID and a sequence. Their event tuples use UTC
+  timestamps; text is escaped and physical lines are folded to RFC 5545 limits.
+- New booking confirmation sends `METHOD:REQUEST` with sequence 0. Rescheduling
+  sends an updated `REQUEST` using the same tenant/booking UID and a higher
+  persisted sequence. Cancellation sends `METHOD:CANCEL` using that UID and
+  the next sequence. The outbox message and booking state change share one
+  transaction. `mail_queue` sets the matching `text/calendar; method=...`
+  attachment MIME parameter.
+- `booking_rooms.organizer_email` supplies the organizer address. Its default
+  `calendar@example.test` is only for the disposable demo; configure an address
+  controlled by the application and aligned with the mail sender. The
+  customer's attendee address is included in the iTIP object; other customer
+  details are omitted.
 - `cancel_booking` locks a tenant-owned booking, transitions `Confirmed` to
   `Cancelled` in a transaction, and returns `false` on a repeated cancellation.
   A foreign tenant or missing authenticated session is rejected. The operator
@@ -154,10 +170,11 @@ Do not bypass a risky migration review. The following commands create synthetic
 tenant `7`, room `11`, and a four-hour UTC availability window on 2024-01-01.
 They refuse duplicate room IDs; run them only once in the disposable database.
 
-Reservation transactionally queues a confirmation email to the supplied
-address. This example uses the reserved `.test` domain; actual SMTP delivery
-requires server-side mail configuration and an explicitly started outbox
-worker.
+Reservation transactionally queues a confirmation email and a `booking.ics`
+attachment to the supplied address. Rescheduling queues an updated event with
+the same UID and new UTC interval. The event contains no customer details. This
+example uses the reserved `.test` domain; actual SMTP delivery requires
+server-side mail configuration and an explicitly started outbox worker.
 
 ```sh
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl prepare_demo --args '[7,11]'
@@ -324,11 +341,13 @@ MariaDB and PostgreSQL. The slot API and browser picker are also accepted on
 both databases, including local time-zone schedules, date exceptions, consumed
 tokens, and stale-suggestion invalidation. Authenticated management covers
 issue/revoke for booking, cancellation, rescheduling and feed tokens, with
-verified-operator audit on both databases. Confirmation, cancellation, update
-and reminder messages use the project-defined typed `BookingNotificationMail`
-view. Applications can customize its escaped HTML in source; the shared
-renderer removes the empty content slot before queueing mail. Complete provider
-synchronization and the provider worker remain open.
+verified-operator audit on both databases. Reminder messages use the
+project-defined typed `BookingNotificationMail` view. Confirmation,
+rescheduling and cancellation use `mail_queue` for their iTIP event attachment;
+its MIME `method` parameter matches the calendar object's `METHOD` property.
+`mail_queue_template` does not accept attachments. Applications can customize
+the reminder view's escaped HTML in source. Complete provider synchronization
+and the provider worker remain open.
 
 ## Optional public action page
 
@@ -457,19 +476,19 @@ time, duration, timestamp, free-window, capacity, weekly-window, and iCalendar
 helpers are checked through AST, MIR, and bytecode. This does not claim that
 database effects run on MIR or bytecode.
 
-This package is still partial. A successful booking queues one confirmation
-email in the same transaction; an idempotent retry does not duplicate it, and
-rollback removes it. The first cancellation transactionally queues one
-cancellation email; an idempotent retry does not duplicate it. Same-resource
-same or changed-resource rescheduling checks capacity and availability
-transactionally and queues one generic update email; a same-target retry does
-not duplicate it. Reminder queueing is transactional and idempotent, but uses a
-generic default message and requires an external scheduler.
+This example remains partial overall. A successful booking queues an RFC 5546
+`REQUEST` with sequence 0 in the same transaction; rescheduling queues a new
+`REQUEST` with the same UID and next sequence; cancellation queues an RFC 5546
+`CANCEL` with that UID and next sequence. Idempotent retries do not duplicate
+these messages, and rollback removes both booking changes and outbox rows.
+Reminder queueing is transactional and idempotent, but uses a generic default
+message and requires an external scheduler.
 The platform has a tenant-authorized native calendar view and authenticated
 weekly/date schedule management. Optional routes provide public booking with
 token-scoped free-slot suggestions, cancellation, time-only rescheduling, and a
 bounded iCalendar feed. Authenticated management covers issue/revoke for
 booking, cancellation, rescheduling and feed tokens, with verified-operator
 audit. Project-defined typed message templates are implemented and covered by
-the MariaDB/PostgreSQL live tests. Complete provider synchronization, broader
-browser acceptance, and upgrade review remain release-gate requirements.
+the MariaDB/PostgreSQL live tests. Persistent Google/Microsoft synchronization
+remains a separate work package. Broader browser acceptance and upgrade review
+remain release-gate requirements.

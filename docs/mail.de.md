@@ -362,7 +362,9 @@ Zeichen außerhalb der unterstützten WinAnsi-Schrift werden als `?` ausgegeben.
 Für einen Versand ohne HTML-Text nimmt `mail_queue` fünf Argumente an:
 Empfänger, Betreff, Text und Dateiname plus Inhalt. `Bytes` muss ein durch
 `render_pdf` erzeugtes PDF sein; ein `String` ist nur mit einem literalen
-`.ics`-Dateinamen zulässig und wird als `text/calendar` validiert. Mit
+`.ics`-Dateinamen zulässig und wird als `text/calendar` validiert. Enthält das
+Kalenderobjekt genau eine unterstützte `METHOD`-Eigenschaft (`PUBLISH`,
+`REQUEST` oder `CANCEL`), erhält der MIME-Typ denselben `method`-Parameter. Mit
 HTML-Alternative sind es sechs Argumente; der HTML-Text steht an vierter
 Stelle. Je Nachricht ist höchstens ein PDF oder iCalendar-Anhang mit maximal
 2 MiB erlaubt. Dateinamen dürfen keine Pfade enthalten. Die Outbox-Payload ist
@@ -395,6 +397,13 @@ match calendar_icalendar_result(events, generated_at) {
     Err(message) => { print(message) }
 }
 ```
+
+Für interaktive Terminmeldungen erzeugt `calendar_icalendar_request_result`
+neue Anforderungen und Änderungen; `calendar_icalendar_cancel_result`
+erzeugt Stornos. Beide liefern einen Kalender-`String`, der als `.ics`-Inhalt
+an `mail_queue` übergeben werden kann. Der MIME-Parameter `method` entspricht
+dem eingebetteten `METHOD`-Wert. Für Kalenderabonnements bleibt der reine
+Feed-Renderer `calendar_icalendar_result` verfügbar.
 
 Das vollständige prüfbare Beispiel steht in
 [`examples/pdf_mail_outbox/main.zyl`](../examples/pdf_mail_outbox/main.zyl). Diese

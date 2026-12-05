@@ -22,6 +22,7 @@ table booking_rooms scoped by tenant_id: TenantId {
     id: Id primary auto
     tenant_id: TenantId required
     capacity: Int required
+    organizer_email: String(320) required default "calendar@example.test"
     time_zone: String(64) required default "UTC"
     dst_policy: String(16) required default "reject"
     enabled: Bool required default true
@@ -148,6 +149,8 @@ table booking_events scoped by tenant_id: TenantId {
     ends_at: Timestamp required
     units: Int required
     customer_email: String(320) required
+    organizer_email: String(320) required
+    calendar_sequence: Int required default 0
     reminder_queued: Bool required default false
     status: String(24) required default "Confirmed"
     request_key_hash: String(64) required unique within tenant
@@ -238,12 +241,12 @@ struct BookingCancelTokenSummary { id: Id booking_id: Id expires_at: Timestamp c
 
 struct PriorBooking { id: Id request_hash: String }
 struct BookingStatus { status: String }
-struct BookingForCancellation { status: String customer_email: String }
+struct BookingForCancellation { status: String customer_email: String starts_at: Timestamp ends_at: Timestamp organizer_email: String calendar_sequence: Int }
 struct BookingForReminder { id: Id customer_email: String }
-struct BookingForReschedule { room_id: Id starts_at: Timestamp ends_at: Timestamp units: Int customer_email: String status: String }
+struct BookingForReschedule { room_id: Id starts_at: Timestamp ends_at: Timestamp units: Int customer_email: String organizer_email: String calendar_sequence: Int status: String }
 struct BookingWeeklyRule { weekday: Int starts_at: Time ends_at: Time }
 struct BookingDateException { id: Id on_date: Date closed: Bool starts_at: Time? ends_at: Time? }
-struct RoomCapacity { capacity: Int time_zone: String dst_policy: String }
+struct RoomCapacity { capacity: Int time_zone: String dst_policy: String organizer_email: String }
 struct BookingWindow { starts_at: Timestamp ends_at: Timestamp }
 struct BookingCapacityEvent { starts_at: Timestamp ends_at: Timestamp units: Int }
 struct BookingToken { room_id: Id expires_at: Timestamp consumed: Bool revoked: Bool }
@@ -1126,7 +1129,7 @@ fn public_booking_slots(tenant_id: TenantId, room_id: Id, local_date: Date,
         return Err("A slot needs a positive duration up to 12 hours and positive units")
     }
     room_rows = sql_decode<RoomCapacity[]>(sql<Int[]> {
-        SELECT capacity, time_zone, dst_policy FROM booking_rooms
+        SELECT capacity, time_zone, dst_policy, organizer_email FROM booking_rooms
         WHERE tenant_id = :tenant_id AND id = :room_id AND enabled = true LIMIT 2
     })
     if len(room_rows) != 1 { return Err("The resource is unavailable") }
@@ -1143,12 +1146,42 @@ fn public_booking_slots(tenant_id: TenantId, room_id: Id, local_date: Date,
     }
 }
 
+// Reuse a tenant-and-booking-scoped UID so calendar clients can recognize an
+// update after rescheduling. The UID contains no sequential application ID.
+fn booking_calendar_event(tenant_id: TenantId, booking_id: Id,
+                      starts_at: Timestamp, ends_at: Timestamp,
+                      organizer_email: String, attendee_email: String,
+                      sequence: Int, description: String) -> Result<String, String> uses Clock
+{
+    if ends_at <= starts_at { return Err("The booking interval must be non-empty") }
+    uid = "booking-" + hash_sha256(json_encode((tenant_id, booking_id))) + "@siedelmann.com"
+    attendees: String[] = [attendee_email]
+    events: Tuple<String, Timestamp, Timestamp, String, String, String, String[], Int>[] = [
+        (uid, starts_at, ends_at, "Room booking", description, organizer_email, attendees, sequence)
+    ]
+    return calendar_icalendar_request_result(events, now())
+}
+
+fn booking_calendar_cancellation(tenant_id: TenantId, booking_id: Id,
+                      starts_at: Timestamp, ends_at: Timestamp,
+                      organizer_email: String, attendee_email: String,
+                      sequence: Int, description: String) -> Result<String, String> uses Clock
+{
+    if ends_at <= starts_at { return Err("The booking interval must be non-empty") }
+    uid = "booking-" + hash_sha256(json_encode((tenant_id, booking_id))) + "@siedelmann.com"
+    attendees: String[] = [attendee_email]
+    events: Tuple<String, Timestamp, Timestamp, String, String, String, String[], Int>[] = [
+        (uid, starts_at, ends_at, "Room booking", description, organizer_email, attendees, sequence)
+    ]
+    return calendar_icalendar_cancel_result(events, now())
+}
+
 fn reserve_booking(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
                    ends_at: Timestamp, request_key: String, customer_email: String,
                    requested_units: Int) -> Result<Id, String>
     uses Database(read: [booking_rooms, booking_windows, booking_weekly_rules,
                          booking_date_exceptions, booking_date_exception_windows, booking_events]),
-         Database(write: [booking_events, _zelyra_outbox]), Email
+         Database(write: [booking_events, _zelyra_outbox]), Email, Clock
 {
     if len(request_key) == 0 || len(request_key) > 128 {
         return Err("The idempotency key must contain 1 to 128 characters")
@@ -1170,7 +1203,7 @@ fn reserve_booking(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
             return Ok(prior[0].id)
         }
         rooms = sql_decode<RoomCapacity[]>(sql<Int[]> {
-            SELECT capacity, time_zone, dst_policy FROM booking_rooms
+            SELECT capacity, time_zone, dst_policy, organizer_email FROM booking_rooms
             WHERE tenant_id = :tenant_id AND id = :room_id AND enabled = true FOR UPDATE
         })
         if len(rooms) != 1 { return Err("The resource is unavailable") }
@@ -1201,16 +1234,27 @@ fn reserve_booking(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
             }
             Err(message) => { return Err(message) }
         }
+        organizer_email = rooms[0].organizer_email
         sql {
-            INSERT INTO booking_events (tenant_id, room_id, starts_at, ends_at, units, customer_email, status, request_key_hash, request_hash)
-            VALUES (:tenant_id, :room_id, :starts_at, :ends_at, :requested_units, :customer_email, 'Confirmed', :request_key_hash, :request_hash)
+            INSERT INTO booking_events (tenant_id, room_id, starts_at, ends_at, units, customer_email, organizer_email, calendar_sequence, status, request_key_hash, request_hash)
+            VALUES (:tenant_id, :room_id, :starts_at, :ends_at, :requested_units, :customer_email, :organizer_email, 0, 'Confirmed', :request_key_hash, :request_hash)
         }
         booking_id = sql_decode<Id>(sql<Int> {
             SELECT id FROM booking_events
             WHERE tenant_id = :tenant_id AND request_key_hash = :request_key_hash
         })
-        mail_queue_template("BookingNotificationMail", customer_email, "Booking confirmed",
-            BookingNotificationMailData { booking_id: booking_id, message: "Your room booking is confirmed." })
+        calendar_event = booking_calendar_event(tenant_id, booking_id, starts_at, ends_at,
+            organizer_email, customer_email, 0,
+            "Your room booking is confirmed.")
+        match calendar_event {
+            Ok(calendar) => {
+                mail_queue(customer_email, "Booking confirmed",
+                    "Your room booking is confirmed. The calendar event file is attached.",
+                    "<p>Your room booking is confirmed. The calendar event file is attached.</p>",
+                    "booking.ics", calendar)
+            }
+            Err(message) => { return Err(message) }
+        }
         return Ok(booking_id)
     }
 }
@@ -1262,11 +1306,11 @@ fn reserve_with_booking_token(tenant_id: TenantId, token: String,
 // Cancellation is tenant-bound and serializes concurrent retries on the
 // booking row. The booking state and capacity are updated in one transaction.
 fn cancel_booking(tenant_id: TenantId, booking_id: Id) -> Result<Bool, String>
-    uses Database(read: [booking_events]), Database(write: [booking_events, _zelyra_outbox]), Email
+    uses Database(read: [booking_events]), Database(write: [booking_events, _zelyra_outbox]), Email, Clock
 {
     transaction {
         rows = sql_decode<BookingForCancellation[]>(sql<Int[]> {
-            SELECT status, customer_email FROM booking_events
+            SELECT status, customer_email, starts_at, ends_at, organizer_email, calendar_sequence FROM booking_events
             WHERE tenant_id = :tenant_id AND id = :booking_id FOR UPDATE
         })
         if len(rows) == 0 { return Err("The booking was not found") }
@@ -1274,13 +1318,27 @@ fn cancel_booking(tenant_id: TenantId, booking_id: Id) -> Result<Bool, String>
         if rows[0].status != "Confirmed" {
             return Err("The booking cannot be cancelled from its current state")
         }
+        if rows[0].calendar_sequence >= 2147483647 {
+            return Err("The calendar event sequence is exhausted")
+        }
         customer_email = rows[0].customer_email
+        sequence = rows[0].calendar_sequence + 1
         sql {
-            UPDATE booking_events SET status = 'Cancelled'
+            UPDATE booking_events SET status = 'Cancelled', calendar_sequence = :sequence
             WHERE tenant_id = :tenant_id AND id = :booking_id AND status = 'Confirmed'
         }
-        mail_queue_template("BookingNotificationMail", customer_email, "Booking cancelled",
-            BookingNotificationMailData { booking_id: booking_id, message: "Your room booking has been cancelled." })
+        calendar_event = booking_calendar_cancellation(tenant_id, booking_id,
+            rows[0].starts_at, rows[0].ends_at, rows[0].organizer_email,
+            customer_email, sequence, "Your room booking has been cancelled.")
+        match calendar_event {
+            Ok(calendar) => {
+                mail_queue(customer_email, "Booking cancelled",
+                    "Your room booking has been cancelled. The calendar cancellation is attached.",
+                    "<p>Your room booking has been cancelled. The calendar cancellation is attached.</p>",
+                    "booking-cancelled.ics", calendar)
+            }
+            Err(message) => { return Err(message) }
+        }
         return Ok(true)
     }
 }
@@ -1512,7 +1570,7 @@ fn reschedule_booking(tenant_id: TenantId, booking_id: Id, target_room_id: Id,
                       starts_at: Timestamp, ends_at: Timestamp) -> Result<Bool, String>
     uses Database(read: [booking_rooms, booking_windows, booking_weekly_rules,
                          booking_date_exceptions, booking_date_exception_windows, booking_events]),
-         Database(write: [booking_events, _zelyra_outbox]), Email
+         Database(write: [booking_events, _zelyra_outbox]), Email, Clock
 {
     if ends_at <= starts_at { return Err("The booking interval must be non-empty") }
     // Read the room hint before opening the write transaction. On MariaDB's
@@ -1521,7 +1579,7 @@ fn reschedule_booking(tenant_id: TenantId, booking_id: Id, target_room_id: Id,
     // ERROR 1020 if a concurrent reservation commits first. The row is
     // revalidated under lock below before any mutation.
     candidate = sql_decode<BookingForReschedule[]>(sql<Int[]> {
-        SELECT room_id, starts_at, ends_at, units, customer_email, status FROM booking_events
+        SELECT room_id, starts_at, ends_at, units, customer_email, organizer_email, calendar_sequence, status FROM booking_events
         WHERE tenant_id = :tenant_id AND id = :booking_id
     })
     if len(candidate) == 0 { return Err("The booking was not found") }
@@ -1542,7 +1600,7 @@ fn reschedule_booking(tenant_id: TenantId, booking_id: Id, target_room_id: Id,
             _old_busy = calendar_reserve_lock_intervals("RoomBookings", tenant_id, room_id, starts_at, ends_at)
         }
         current = sql_decode<BookingForReschedule[]>(sql<Int[]> {
-            SELECT room_id, starts_at, ends_at, units, customer_email, status FROM booking_events
+            SELECT room_id, starts_at, ends_at, units, customer_email, organizer_email, calendar_sequence, status FROM booking_events
             WHERE tenant_id = :tenant_id AND id = :booking_id FOR UPDATE
         })
         if len(current) == 0 || current[0].room_id != room_id {
@@ -1555,8 +1613,11 @@ fn reschedule_booking(tenant_id: TenantId, booking_id: Id, target_room_id: Id,
             && current[0].starts_at == starts_at && current[0].ends_at == ends_at {
             return Ok(false)
         }
+        if current[0].calendar_sequence >= 2147483647 {
+            return Err("The calendar event sequence is exhausted")
+        }
         rooms = sql_decode<RoomCapacity[]>(sql<Int[]> {
-            SELECT capacity, time_zone, dst_policy FROM booking_rooms
+            SELECT capacity, time_zone, dst_policy, organizer_email FROM booking_rooms
             WHERE tenant_id = :tenant_id AND id = :target_room_id AND enabled = true FOR UPDATE
         })
         if len(rooms) != 1 { return Err("The resource is unavailable") }
@@ -1588,13 +1649,26 @@ fn reschedule_booking(tenant_id: TenantId, booking_id: Id, target_room_id: Id,
             }
             Err(message) => { return Err(message) }
         }
+        sequence = current[0].calendar_sequence + 1
         sql {
-            UPDATE booking_events SET room_id = :target_room_id, starts_at = :starts_at, ends_at = :ends_at
+            UPDATE booking_events SET room_id = :target_room_id, starts_at = :starts_at, ends_at = :ends_at,
+                calendar_sequence = :sequence
             WHERE tenant_id = :tenant_id AND id = :booking_id AND status = 'Confirmed'
         }
         customer_email = current[0].customer_email
-        mail_queue_template("BookingNotificationMail", customer_email, "Booking updated",
-            BookingNotificationMailData { booking_id: booking_id, message: "Your room booking time or resource has changed." })
+        organizer_email = current[0].organizer_email
+        calendar_event = booking_calendar_event(tenant_id, booking_id, starts_at, ends_at,
+            organizer_email, customer_email, sequence,
+            "Your room booking time or resource has changed.")
+        match calendar_event {
+            Ok(calendar) => {
+                mail_queue(customer_email, "Booking updated",
+                    "Your room booking time or resource has changed. The updated calendar event file is attached.",
+                    "<p>Your room booking time or resource has changed. The updated calendar event file is attached.</p>",
+                    "booking.ics", calendar)
+            }
+            Err(message) => { return Err(message) }
+        }
         return Ok(true)
     }
 }
@@ -1706,7 +1780,7 @@ fn reserve_then_rollback(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
                          ends_at: Timestamp, request_key: String, customer_email: String) -> Result<Id, String>
     uses Database(read: [booking_rooms, booking_windows, booking_weekly_rules,
                          booking_date_exceptions, booking_date_exception_windows, booking_events]),
-         Database(write: [booking_events, _zelyra_outbox]), Email
+         Database(write: [booking_events, _zelyra_outbox]), Email, Clock
 {
     transaction {
         result = reserve_booking(tenant_id, room_id, starts_at, ends_at, request_key, customer_email, 1)
@@ -1926,7 +2000,7 @@ fn reserve_booking_cli(tenant_number: Int, room_number: Int, start_millis: Int,
                        requested_units: Int)
     uses Database(read: [booking_rooms, booking_windows, booking_weekly_rules,
                          booking_date_exceptions, booking_date_exception_windows, booking_events]),
-         Database(write: [booking_events, _zelyra_outbox]), Email
+         Database(write: [booking_events, _zelyra_outbox]), Email, Clock
 {
     tenant_id = json_decode<TenantId>(json_encode(tenant_number))
     room_id = json_decode<Id>(json_encode(room_number))
@@ -1938,7 +2012,7 @@ fn reserve_booking_cli(tenant_number: Int, room_number: Int, start_millis: Int,
 }
 
 fn cancel_booking_cli(tenant_number: Int, booking_number: Int)
-    uses Database(read: [booking_events]), Database(write: [booking_events, _zelyra_outbox]), Email
+    uses Database(read: [booking_events]), Database(write: [booking_events, _zelyra_outbox]), Email, Clock
 {
     tenant_id = json_decode<TenantId>(json_encode(tenant_number))
     booking_id = json_decode<Id>(json_encode(booking_number))
@@ -1963,7 +2037,7 @@ fn reschedule_booking_cli(tenant_number: Int, booking_number: Int, target_room_n
                           start_millis: Int, end_millis: Int)
     uses Database(read: [booking_rooms, booking_windows, booking_weekly_rules,
                          booking_date_exceptions, booking_date_exception_windows, booking_events]),
-         Database(write: [booking_events, _zelyra_outbox]), Email
+         Database(write: [booking_events, _zelyra_outbox]), Email, Clock
 {
     tenant_id = json_decode<TenantId>(json_encode(tenant_number))
     booking_id = json_decode<Id>(json_encode(booking_number))

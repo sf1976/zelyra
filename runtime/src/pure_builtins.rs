@@ -9,6 +9,7 @@ const MAX_CALENDAR_AVAILABILITY_DAYS: i64 = 366;
 const MAX_CALENDAR_AVAILABILITY_RULES: usize = 1_000;
 const MAX_CALENDAR_DATE_EXCEPTIONS: usize = 366;
 const MAX_ICALENDAR_EVENTS: usize = 10_000;
+const MAX_ICALENDAR_ATTENDEES: usize = 100;
 const MAX_ICALENDAR_TEXT_BYTES: usize = 16 * 1024;
 const MAX_ICALENDAR_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
@@ -132,6 +133,8 @@ pub fn is_pure_builtin(name: &str) -> bool {
             | "calendar_capacity_available_result"
             | "calendar_weighted_capacity_available_result"
             | "calendar_icalendar_result"
+            | "calendar_icalendar_request_result"
+            | "calendar_icalendar_cancel_result"
             | "calendar_weekly_windows_result"
             | "date_add_days_result"
             | "date_add_months_result"
@@ -318,6 +321,28 @@ pub fn execute_pure_builtin(
                     .map_err(|message| Box::new(Value::String(message))),
             ))
         }
+        "calendar_icalendar_request_result" | "calendar_icalendar_cancel_result"
+            if arguments.len() == 2 =>
+        {
+            let cancellation = name == "calendar_icalendar_cancel_result";
+            let result = match arguments.as_slice() {
+                [Value::Array(events), Value::Timestamp(generated_at)] => {
+                    calendar_icalendar_schedule(events, *generated_at, cancellation)
+                        .map(Value::String)
+                }
+                [events, generated_at] => Err(format!(
+                    "{name} expects (String, Timestamp, Timestamp, String, String, String, String[], Int)[] and a generated-at Timestamp; found {} and {}",
+                    events.ty(),
+                    generated_at.ty()
+                )),
+                _ => unreachable!("the arity guard ensures two arguments"),
+            };
+            Ok(Value::Result(
+                result
+                    .map(Box::new)
+                    .map_err(|message| Box::new(Value::String(message))),
+            ))
+        }
         "calendar_weekly_windows_result" if arguments.len() == 6 => {
             let result = match arguments.as_slice() {
                 [
@@ -382,6 +407,12 @@ pub fn execute_pure_builtin(
             span,
             "calendar_icalendar_result expects two arguments and no type arguments",
         )),
+        "calendar_icalendar_request_result" | "calendar_icalendar_cancel_result" => {
+            Err(builtin_error(
+                span,
+                format!("{name} expects two arguments and no type arguments"),
+            ))
+        }
         "resolve_local_datetime_result" if arguments.len() == 4 => {
             let result = match arguments.as_slice() {
                 [Value::Date(date), Value::Time(time), Value::String(time_zone), Value::String(policy)] => {
@@ -2330,6 +2361,213 @@ fn calendar_icalendar(events: &[Value], generated_at: i64) -> Result<String, Str
     }
     append_ical_line(&mut output, "END:VCALENDAR")?;
     Ok(output)
+}
+
+/// Builds an iTIP scheduling request or cancellation from caller-authorized
+/// events. Each tuple is `(uid, start, end, summary, description, organizer,
+/// attendees, sequence)`; it deliberately does not resolve identities or
+/// authorize recipients.
+fn calendar_icalendar_schedule(
+    events: &[Value],
+    generated_at: i64,
+    cancellation: bool,
+) -> Result<String, String> {
+    if events.len() != 1 {
+        return Err("calendar scheduling messages must contain exactly one event".into());
+    }
+    let Some((minimum_timestamp, maximum_timestamp)) = timestamp_bounds_millis() else {
+        return Err("supported UTC timestamp bounds are unavailable".into());
+    };
+    if !(minimum_timestamp..=maximum_timestamp).contains(&generated_at) {
+        return Err("calendar event timestamp must be a valid UTC instant".into());
+    }
+    if events.len() > MAX_ICALENDAR_EVENTS {
+        return Err(format!(
+            "calendar scheduling message exceeds the limit of {MAX_ICALENDAR_EVENTS} events"
+        ));
+    }
+    let generated_at = format_ical_utc_timestamp(generated_at)?;
+    let mut parsed_events = Vec::with_capacity(events.len());
+    let mut seen_uids = std::collections::HashSet::with_capacity(events.len());
+    for (index, event) in events.iter().enumerate() {
+        let Some(fields) = (match event {
+            Value::Tuple(fields) => Some(fields.as_slice()),
+            _ => None,
+        }) else {
+            return Err(format!(
+                "calendar scheduling event {} must be a (String, Timestamp, Timestamp, String, String, String, String[], Int) tuple",
+                index + 1
+            ));
+        };
+        let [Value::String(uid), Value::Timestamp(start), Value::Timestamp(end), Value::String(summary), Value::String(description), Value::String(organizer), Value::Array(attendees), Value::Int(sequence)] =
+            fields
+        else {
+            return Err(format!(
+                "calendar scheduling event {} must be a (String, Timestamp, Timestamp, String, String, String, String[], Int) tuple",
+                index + 1
+            ));
+        };
+        if uid.trim().is_empty() || uid.len() > 1_024 {
+            return Err(format!(
+                "calendar scheduling event {} must have a non-empty UID up to 1024 bytes",
+                index + 1
+            ));
+        }
+        if !seen_uids.insert(uid.as_str()) {
+            return Err("calendar scheduling event UIDs must be unique".into());
+        }
+        if !(minimum_timestamp..=maximum_timestamp).contains(start)
+            || !(minimum_timestamp..=maximum_timestamp).contains(end)
+            || start >= end
+        {
+            return Err(format!(
+                "calendar scheduling event {} must have a non-empty, valid UTC interval",
+                index + 1
+            ));
+        }
+        if summary.len() > MAX_ICALENDAR_TEXT_BYTES || description.len() > MAX_ICALENDAR_TEXT_BYTES
+        {
+            return Err(format!(
+                "calendar scheduling event {} text exceeds the 16 KiB limit",
+                index + 1
+            ));
+        }
+        if !(0..=i32::MAX as i64).contains(sequence) {
+            return Err(format!(
+                "calendar scheduling event {} sequence must be between 0 and {}",
+                index + 1,
+                i32::MAX
+            ));
+        }
+        validate_icalendar_email(organizer).map_err(|_| {
+            format!(
+                "calendar scheduling event {} has an invalid organizer address",
+                index + 1
+            )
+        })?;
+        if attendees.is_empty() || attendees.len() > MAX_ICALENDAR_ATTENDEES {
+            return Err(format!(
+                "calendar scheduling event {} must have 1 to {MAX_ICALENDAR_ATTENDEES} attendees",
+                index + 1
+            ));
+        }
+        let mut parsed_attendees = Vec::with_capacity(attendees.len());
+        let mut seen_attendees = std::collections::HashSet::with_capacity(attendees.len());
+        for attendee in attendees {
+            let Value::String(attendee) = attendee else {
+                return Err(format!(
+                    "calendar scheduling event {} attendees must be String email addresses",
+                    index + 1
+                ));
+            };
+            validate_icalendar_email(attendee).map_err(|_| {
+                format!(
+                    "calendar scheduling event {} has an invalid attendee address",
+                    index + 1
+                )
+            })?;
+            if !seen_attendees.insert(attendee.as_str()) {
+                return Err(format!(
+                    "calendar scheduling event {} attendee addresses must be unique",
+                    index + 1
+                ));
+            }
+            parsed_attendees.push(attendee.clone());
+        }
+        parsed_attendees.sort();
+        parsed_events.push((
+            uid.clone(),
+            *start,
+            *end,
+            escape_ical_text(summary)?,
+            escape_ical_text(description)?,
+            organizer.clone(),
+            parsed_attendees,
+            *sequence,
+        ));
+    }
+    parsed_events.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+
+    let method = if cancellation { "CANCEL" } else { "REQUEST" };
+    let status = if cancellation {
+        "CANCELLED"
+    } else {
+        "CONFIRMED"
+    };
+    let mut output = String::new();
+    for line in [
+        "BEGIN:VCALENDAR".to_owned(),
+        "VERSION:2.0".to_owned(),
+        "PRODID:-//Zelyra//Native Calendar//EN".to_owned(),
+        "CALSCALE:GREGORIAN".to_owned(),
+        format!("METHOD:{method}"),
+    ] {
+        append_ical_line(&mut output, &line)?;
+    }
+    for (uid, start, end, summary, description, organizer, attendees, sequence) in parsed_events {
+        for line in [
+            "BEGIN:VEVENT".to_owned(),
+            format!("UID:{}", escape_ical_text(&uid)?),
+            format!("DTSTAMP:{generated_at}"),
+            format!("SEQUENCE:{sequence}"),
+            format!("DTSTART:{}", format_ical_utc_timestamp(start)?),
+            format!("DTEND:{}", format_ical_utc_timestamp(end)?),
+            format!("SUMMARY:{summary}"),
+            format!("DESCRIPTION:{description}"),
+            format!("ORGANIZER:mailto:{organizer}"),
+        ] {
+            append_ical_line(&mut output, &line)?;
+        }
+        for attendee in attendees {
+            let line = if cancellation {
+                format!("ATTENDEE:mailto:{attendee}")
+            } else {
+                format!("ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{attendee}")
+            };
+            append_ical_line(&mut output, &line)?;
+        }
+        for line in [format!("STATUS:{status}"), "END:VEVENT".to_owned()] {
+            append_ical_line(&mut output, &line)?;
+        }
+    }
+    append_ical_line(&mut output, "END:VCALENDAR")?;
+    Ok(output)
+}
+
+fn validate_icalendar_email(address: &str) -> Result<(), ()> {
+    if address.len() > 254 || !address.is_ascii() {
+        return Err(());
+    }
+    let mut parts = address.split('@');
+    let local = parts.next().ok_or(())?;
+    let domain = parts.next().ok_or(())?;
+    if parts.next().is_some()
+        || local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || !local.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '+' | '-')
+        })
+    {
+        return Err(());
+    }
+    let labels = domain.split('.').collect::<Vec<_>>();
+    if labels.len() < 2
+        || labels.iter().any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || character == '-')
+        })
+    {
+        return Err(());
+    }
+    Ok(())
 }
 
 fn escape_ical_text(value: &str) -> Result<String, String> {

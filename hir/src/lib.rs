@@ -896,6 +896,8 @@ impl<'a> Resolver<'a> {
                             | "calendar_capacity_available_result"
                             | "calendar_weighted_capacity_available_result"
                             | "calendar_icalendar_result"
+                            | "calendar_icalendar_request_result"
+                            | "calendar_icalendar_cancel_result"
                             | "calendar_weekly_windows_result"
                             | "calendar_occupied_intervals"
                             | "calendar_reserve_lock_intervals"

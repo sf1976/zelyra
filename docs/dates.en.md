@@ -114,6 +114,21 @@ events, 16 KiB per summary and description, and 8 MiB total output. The builtin
 does not load or authorize records and does not manage feed tokens. It emits
 UTC event data in the format defined by [RFC 5545](https://www.rfc-editor.org/rfc/rfc5545.html).
 
+`calendar_icalendar_request_result(events, generated_at) -> Result<String, String>`
+and `calendar_icalendar_cancel_result(events, generated_at) -> Result<String, String>`
+create outgoing RFC 5546 iTIP scheduling messages. Each message accepts exactly
+one preauthorized event tuple `(uid, start, end, summary, description,
+organizer_email, attendees, sequence)`. `attendees` is a `String[]` with 1–100
+unique ASCII mailbox addresses, and `sequence` is between 0 and 2,147,483,647.
+Multiple event tuples are rejected. Requests include `METHOD:REQUEST`, organizer,
+attendees, and `STATUS:CONFIRMED`; cancellations include `METHOD:CANCEL` and
+`STATUS:CANCELLED`. Both preserve UID and caller-supplied sequence and use the
+same bounds, UTC formatting, escaping, and line folding as the feed renderer.
+They do not load events or authorize organizer/attendee addresses. When queued
+by `mail_queue`, the MIME `method` parameter is set to match the generated
+calendar method. Attendee mailboxes are personal data and belong only in
+messages sent to those attendees.
+
 ## Timestamp and Duration
 
 `Timestamp` is a UTC instant expressed in integer Unix milliseconds.

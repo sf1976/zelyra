@@ -1,6 +1,8 @@
 //! Calendar compiler integration and real-backend reservation acceptance.
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use blake2::{Blake2s256, Digest};
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -9,6 +11,23 @@ use std::{
 };
 use zelyra_database::QueryValue;
 use zelyra_runtime::{execute_api_function_with_capabilities_and_policies, RuntimeError, Value};
+
+struct FixedCalendarClock(i64);
+
+impl zelyra_runtime::HostServices for FixedCalendarClock {
+    fn unix_time_millis(&self) -> Result<i64, String> {
+        Ok(self.0)
+    }
+
+    fn environment_variable(&self, _name: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fill_random(&self, output: &mut [u8]) -> Result<(), String> {
+        output.fill(0);
+        Ok(())
+    }
+}
 
 struct ExpiringClock {
     calls: std::sync::atomic::AtomicUsize,
@@ -320,6 +339,130 @@ fn native_calendar_builtins_reach_the_cli_and_pure_backends() {
     fs::remove_dir_all(directory).unwrap();
 }
 
+#[test]
+fn native_booking_calendar_events_use_stable_opaque_uids_and_utc_intervals() {
+    let source = include_str!("../../examples/native_calendar_booking.zyl");
+    let program = zelyra_parser::parse(&zelyra_lexer::lex(source).unwrap()).unwrap();
+    zelyra_runtime::check(&program).expect("booking example type checks");
+    let grants = HashSet::from([String::from("Clock")]);
+    let start = 1_767_261_600_000;
+    let end = start + 60 * 60 * 1_000;
+
+    let invite = |tenant: i64, booking: i64, starts_at: i64, ends_at: i64, sequence: i64| {
+        zelyra_runtime::execute_function_with_host_services_and_capabilities_and_policies(
+            &program,
+            "booking_calendar_event",
+            vec![
+                Value::Int(tenant),
+                Value::Int(booking),
+                Value::Timestamp(starts_at),
+                Value::Timestamp(ends_at),
+                Value::String("calendar@example.test".into()),
+                Value::String("customer@example.test".into()),
+                Value::Int(sequence),
+                Value::String("Your room booking is confirmed.".into()),
+            ],
+            None,
+            Some(&grants),
+            None,
+            Arc::new(FixedCalendarClock(start)),
+        )
+        .unwrap()
+    };
+    let calendar_text = |result| {
+        let Value::Result(Ok(value)) = result else {
+            panic!("expected a generated calendar request, got {result:?}");
+        };
+        let Value::String(calendar) = *value else {
+            panic!("calendar request result must contain a String");
+        };
+        calendar
+    };
+
+    let confirmation = calendar_text(invite(7, 11, start, end, 0));
+    assert!(confirmation
+        .split("\r\n")
+        .filter(|line| !line.is_empty())
+        .all(|line| line.len() <= 75));
+    let unfolded_confirmation = confirmation.replace("\r\n ", "");
+    assert!(unfolded_confirmation.contains("METHOD:REQUEST\r\n"));
+    assert!(unfolded_confirmation.contains("DTSTAMP:20260101T100000Z\r\n"));
+    assert!(unfolded_confirmation.contains("DTSTART:20260101T100000Z\r\n"));
+    assert!(unfolded_confirmation.contains("DTEND:20260101T110000Z\r\n"));
+    assert!(unfolded_confirmation.contains("SUMMARY:Room booking\r\n"));
+    assert!(unfolded_confirmation.contains("DESCRIPTION:Your room booking is confirmed.\r\n"));
+    assert!(unfolded_confirmation.contains("ORGANIZER:mailto:calendar@example.test\r\n"));
+    assert!(unfolded_confirmation.contains("ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:customer@example.test\r\n"));
+    assert!(unfolded_confirmation.contains("SEQUENCE:0\r\n"));
+
+    let uid = |calendar: &str| {
+        let unfolded = calendar.replace("\r\n ", "");
+        unfolded
+            .lines()
+            .find_map(|line| line.strip_prefix("UID:"))
+            .expect("calendar request has a UID")
+            .to_owned()
+    };
+    let confirmation_uid = uid(&confirmation);
+    assert!(confirmation_uid.starts_with("booking-"));
+    assert!(confirmation_uid.ends_with("@siedelmann.com"));
+    assert_eq!(
+        confirmation_uid.len(),
+        "booking-".len() + 64 + "@siedelmann.com".len()
+    );
+
+    let reschedule = calendar_text(invite(
+        7,
+        11,
+        start + 2 * 60 * 60 * 1_000,
+        end + 2 * 60 * 60 * 1_000,
+        1,
+    ));
+    let unfolded_reschedule = reschedule.replace("\r\n ", "");
+    assert!(unfolded_reschedule.contains("METHOD:REQUEST\r\n"));
+    assert!(unfolded_reschedule.contains("DTSTART:20260101T120000Z\r\n"));
+    assert!(unfolded_reschedule.contains("DTEND:20260101T130000Z\r\n"));
+    assert!(unfolded_reschedule.contains("SEQUENCE:1\r\n"));
+    assert_eq!(uid(&reschedule), confirmation_uid);
+    assert_ne!(
+        uid(&calendar_text(invite(8, 11, start, end, 0))),
+        confirmation_uid
+    );
+
+    let cancellation =
+        zelyra_runtime::execute_function_with_host_services_and_capabilities_and_policies(
+            &program,
+            "booking_calendar_cancellation",
+            vec![
+                Value::Int(7),
+                Value::Int(11),
+                Value::Timestamp(start),
+                Value::Timestamp(end),
+                Value::String("calendar@example.test".into()),
+                Value::String("customer@example.test".into()),
+                Value::Int(2),
+                Value::String("Your room booking has been cancelled.".into()),
+            ],
+            None,
+            Some(&grants),
+            None,
+            Arc::new(FixedCalendarClock(start)),
+        )
+        .unwrap();
+    let cancellation = calendar_text(cancellation);
+    assert!(cancellation.contains("METHOD:CANCEL\r\n"));
+    assert!(cancellation.contains("STATUS:CANCELLED\r\n"));
+    assert!(cancellation.contains("SEQUENCE:2\r\n"));
+    assert_eq!(uid(&cancellation), confirmation_uid);
+
+    let invalid = invite(7, 11, end, start, 0);
+    assert!(matches!(
+        invalid,
+        Value::Result(Err(message))
+            if matches!(*message, Value::String(ref message) if message == "The booking interval must be non-empty")
+    ));
+}
+
 struct CalendarFixture {
     url: String,
     program: Arc<zelyra_ast::Program>,
@@ -451,6 +594,80 @@ impl CalendarFixture {
         .rows[0][0]
             .parse()
             .unwrap()
+    }
+    fn calendar_uid(&self, tenant_id: i64, booking_id: i64) -> String {
+        let grants = HashSet::from([String::from("Clock")]);
+        let result =
+            zelyra_runtime::execute_function_with_host_services_and_capabilities_and_policies(
+                &self.program,
+                "booking_calendar_event",
+                vec![
+                    Value::Int(tenant_id),
+                    Value::Int(booking_id),
+                    Value::Timestamp(START),
+                    Value::Timestamp(START + HOUR),
+                    Value::String("calendar@example.test".into()),
+                    Value::String("customer@example.test".into()),
+                    Value::Int(0),
+                    Value::String("test calendar event".into()),
+                ],
+                None,
+                Some(&grants),
+                None,
+                Arc::new(FixedCalendarClock(START)),
+            )
+            .unwrap();
+        let Value::Result(Ok(value)) = result else {
+            panic!("expected a generated calendar event, got {result:?}");
+        };
+        let Value::String(calendar) = *value else {
+            panic!("calendar event result must contain a String");
+        };
+        let unfolded = calendar.replace("\r\n ", "");
+        unfolded
+            .lines()
+            .find_map(|line| line.strip_prefix("UID:"))
+            .expect("calendar event has a UID")
+            .to_owned()
+    }
+
+    fn mail_payload_for_calendar_event(
+        &self,
+        uid: &str,
+        method: &str,
+        sequence: i64,
+    ) -> serde_json::Value {
+        let rows = self
+            .query(
+                "SELECT payload FROM _zelyra_outbox WHERE event_type = 'zelyra.mail.send'",
+                vec![],
+            )
+            .rows;
+        let matching = rows
+            .iter()
+            .map(|row| serde_json::from_str::<serde_json::Value>(&row[0]).expect("outbox JSON"))
+            .filter(|payload| {
+                payload["attachments"][0]["content"]
+                    .as_str()
+                    .and_then(|content| BASE64.decode(content).ok())
+                    .and_then(|calendar| String::from_utf8(calendar).ok())
+                    .is_some_and(|calendar| {
+                        let calendar = calendar.replace("\r\n ", "");
+                        calendar.contains(&format!("METHOD:{method}\r\n"))
+                            && calendar.contains(&format!("SEQUENCE:{sequence}\r\n"))
+                            && calendar.contains(&format!("UID:{uid}\r\n"))
+                    })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            matching.len(),
+            1,
+            "expected one {method} calendar outbox payload for UID {uid:?} and sequence {sequence}"
+        );
+        matching
+            .into_iter()
+            .next()
+            .expect("one matching calendar payload")
     }
     fn call(
         &self,
@@ -1125,6 +1342,8 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     ).rows[0][0].parse::<i64>().unwrap();
     let first = fixture.reserve(11, "first");
     assert!(booking_id(&first).is_some(), "{first:?}");
+    let first_booking_id = booking_id(&first).unwrap();
+    let first_calendar_uid = fixture.calendar_uid(7, first_booking_id);
     assert_eq!(fixture.reserve(11, "first"), first);
     let changed_email = execute_api_function_with_capabilities_and_policies(
         &fixture.program,
@@ -1151,13 +1370,26 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         outbox_before_first + 1,
         "idempotent retry must not duplicate mail"
     );
+    let confirmation_mail =
+        fixture.mail_payload_for_calendar_event(&first_calendar_uid, "REQUEST", 0);
+    assert_eq!(
+        confirmation_mail["attachments"][0]["filename"],
+        "booking.ics"
+    );
+    assert_eq!(
+        confirmation_mail["attachments"][0]["content_type"],
+        "text/calendar; method=REQUEST; charset=utf-8"
+    );
+    assert!(confirmation_mail["attachments"][0]["content"]
+        .as_str()
+        .is_some_and(|content| !content.is_empty()));
     assert_eq!(
         fixture.query(
             "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%Your room booking is confirmed.%' AND payload NOT LIKE '%<slot />%'",
             vec![],
         ).rows[0][0].parse::<i64>().unwrap(),
         confirmation_messages_before + 1,
-        "the configured mail view must render its body and omit the empty view slot"
+        "confirmation mail and its iTIP attachment must be queued once"
     );
     assert_denied(
         fixture
@@ -1274,7 +1506,6 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
             .unwrap()
     )
     .is_some());
-    let first_booking_id = booking_id(&first).unwrap();
     let outbox_before_cancel = fixture.outbox_count();
     let cancellation_messages_before = fixture.query(
         "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%Your room booking has been cancelled.%' AND payload NOT LIKE '%<slot />%'",
@@ -1285,13 +1516,38 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         Value::Result(Ok(Box::new(Value::Bool(true))))
     );
     assert_eq!(fixture.outbox_count(), outbox_before_cancel + 1);
+    let cancellation_mail =
+        fixture.mail_payload_for_calendar_event(&first_calendar_uid, "CANCEL", 1);
+    assert_eq!(
+        cancellation_mail["attachments"][0]["filename"],
+        "booking-cancelled.ics"
+    );
+    assert_eq!(
+        cancellation_mail["attachments"][0]["content_type"],
+        "text/calendar; method=CANCEL; charset=utf-8"
+    );
+    assert_eq!(
+        fixture
+            .query(
+                "SELECT calendar_sequence FROM booking_events WHERE tenant_id = :tenant AND id = :booking",
+                vec![
+                    ("tenant".into(), QueryValue::Int(7)),
+                    ("booking".into(), QueryValue::Int(first_booking_id)),
+                ],
+            )
+            .rows[0][0]
+            .parse::<i64>()
+            .unwrap(),
+        1,
+        "cancellation advances the persisted iTIP sequence"
+    );
     assert_eq!(
         fixture.query(
             "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%Your room booking has been cancelled.%' AND payload NOT LIKE '%<slot />%'",
             vec![],
         ).rows[0][0].parse::<i64>().unwrap(),
         cancellation_messages_before + 1,
-        "the cancellation notification must use the configured mail view"
+        "the cancellation notification must include one iTIP cancellation"
     );
     assert_eq!(
         fixture.cancel(7, first_booking_id, Some(7)).unwrap(),
@@ -1317,6 +1573,7 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
 
     let movable = fixture.reserve(18, "reschedule-first");
     let movable_id = booking_id(&movable).unwrap();
+    let movable_calendar_uid = fixture.calendar_uid(7, movable_id);
     let moved_range = (START + HOUR, START + 2 * HOUR);
     let outbox_before_reschedule = fixture.outbox_count();
     let reschedule_messages_before = fixture.query(
@@ -1331,12 +1588,37 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     );
     assert_eq!(fixture.outbox_count(), outbox_before_reschedule + 1);
     assert_eq!(
+        fixture
+            .query(
+                "SELECT calendar_sequence FROM booking_events WHERE tenant_id = :tenant AND id = :booking",
+                vec![
+                    ("tenant".into(), QueryValue::Int(7)),
+                    ("booking".into(), QueryValue::Int(movable_id)),
+                ],
+            )
+            .rows[0][0]
+            .parse::<i64>()
+            .unwrap(),
+        1,
+        "rescheduling advances the persisted iTIP sequence"
+    );
+    let reschedule_mail =
+        fixture.mail_payload_for_calendar_event(&movable_calendar_uid, "REQUEST", 1);
+    assert_eq!(reschedule_mail["attachments"][0]["filename"], "booking.ics");
+    assert_eq!(
+        reschedule_mail["attachments"][0]["content_type"],
+        "text/calendar; method=REQUEST; charset=utf-8"
+    );
+    assert!(reschedule_mail["attachments"][0]["content"]
+        .as_str()
+        .is_some_and(|content| !content.is_empty()));
+    assert_eq!(
         fixture.query(
             "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%Your room booking time or resource has changed.%' AND payload NOT LIKE '%<slot />%'",
             vec![],
         ).rows[0][0].parse::<i64>().unwrap(),
         reschedule_messages_before + 1,
-        "the rescheduling notification must use the configured mail view"
+        "the rescheduling notification must include one updated iTIP request"
     );
     assert_eq!(
         fixture
@@ -1671,7 +1953,7 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         source.to_owned()
     };
     let source = source.replace("fn main() {}", r#"
-        fn main() uses Email, Database(read: [booking_rooms, booking_windows, booking_weekly_rules, booking_date_exceptions, booking_date_exception_windows, booking_events]), Database(write: [booking_events, _zelyra_outbox]) {
+        fn main() uses Email, Clock, Database(read: [booking_rooms, booking_windows, booking_weekly_rules, booking_date_exceptions, booking_date_exception_windows, booking_events]), Database(write: [booking_events, _zelyra_outbox]) {
             tenant = json_decode<TenantId>("7")
             room_id = json_decode<Id>("16")
             start = json_decode<Timestamp>("1704067200000")
@@ -1851,7 +2133,7 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     assert_eq!(queued, reminder_candidates);
     assert_eq!(fixture.outbox_count(), outbox_before_reminders + queued);
     fixture.query(
-        "INSERT INTO booking_events (tenant_id, room_id, starts_at, ends_at, units, customer_email, status, request_key_hash, request_hash) VALUES (7, 11, :start, :end, 1, 'custom@example.test', 'Confirmed', :key, :hash)",
+        "INSERT INTO booking_events (tenant_id, room_id, starts_at, ends_at, units, customer_email, organizer_email, status, request_key_hash, request_hash) VALUES (7, 11, :start, :end, 1, 'custom@example.test', 'calendar@example.test', 'Confirmed', :key, :hash)",
         vec![("start".into(), QueryValue::Timestamp(START)), ("end".into(), QueryValue::Timestamp(START + HOUR)), ("key".into(), QueryValue::String("c".repeat(64))), ("hash".into(), QueryValue::String("d".repeat(64)))],
     );
     assert_eq!(

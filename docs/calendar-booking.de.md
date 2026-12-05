@@ -1,9 +1,9 @@
-# Beispiel für native Kalenderbuchungen (unveröffentlichter Zweig 1.9.7)
+# Beispiel für native Kalenderbuchungen (iTIP-Terminmeldungen in 1.9.8)
 
 Diese Anleitung beschreibt `examples/native_calendar_booking.zyl`. Das
-ausführbare, typisierte Beispiel verbindet die vorhandenen Kalenderbausteine
-zu einem Reservierungsablauf. Es ist noch keine allgemeine Kalender-API und
-noch nicht Bestandteil eines stabilen Releases.
+ausführbare, typisierte Beispiel verbindet die Kalenderbausteine zu einem
+Reservierungsablauf. Es ist keine allgemeine Kalender-API. Es verbindet die
+typsicheren iTIP-Sprachbausteine aus 1.9.8 mit den Kalenderfunktionen aus 1.9.7.
 
 ## Was das Beispiel zeigt
 
@@ -38,6 +38,23 @@ noch nicht Bestandteil eines stabilen Releases.
   nicht erneut.
 - `reserve_then_rollback` zeigt, dass ein Geschäftsfehler in einer äußeren
   Transaktion auch Buchung und Idempotenzeintrag zurückrollt.
+- `calendar_icalendar_request_result` und
+  `calendar_icalendar_cancel_result` sind typsichere Sprach-Builtins für
+  Terminanforderungen und Stornos nach RFC 5546. Sie enthalten Organisator- und
+  Teilnehmer-Mailboxen, eine stabile UID und eine Sequenz. Die Tupel verwenden
+  UTC-Zeitstempel; Text wird escaped und physische Zeilen werden gemäß RFC 5545
+  gefaltet.
+- Neue Buchungen senden `METHOD:REQUEST` mit Sequenz 0. Umbuchungen senden eine
+  aktualisierte `REQUEST` mit derselben Mandanten-/Buchungs-UID und höherer
+  persistierter Sequenz. Beim Storno wird dieselbe UID mit der nächsten Sequenz
+  als `METHOD:CANCEL` gesendet. Outbox-Nachricht und Buchungszustand teilen eine
+  Transaktion. `mail_queue` setzt den passenden MIME-Parameter
+  `text/calendar; method=...`.
+- `booking_rooms.organizer_email` enthält die Organisatoradresse. Der
+  Standardwert `calendar@example.test` ist nur für die wegwerfbare Demo
+  vorgesehen; in der Anwendung muss eine kontrollierte Adresse passend zum
+  konfigurierten Mail-Absender eingetragen werden. Die Teilnehmeradresse des
+  Kunden steht im iTIP-Objekt; weitere Kundendaten werden weggelassen.
 - `cancel_booking` sperrt eine mandanteneigene Buchung, wechselt `Confirmed`
   innerhalb einer Transaktion zu `Cancelled` und liefert bei einer
   wiederholten Stornierung `false`. Ein fremder Mandant oder eine fehlende
@@ -148,10 +165,12 @@ Befehle legen den synthetischen Mandanten `7`, Raum `11` und ein vierstündiges
 UTC-Zeitfenster am 01.01.2024 an. Doppelte Raum-IDs werden abgelehnt; führe die
 Befehle nur einmal in der Wegwerfdatenbank aus.
 
-Die Reservierung reiht eine Bestätigungsmail an die angegebene Adresse in
-derselben Transaktion ein. Das Beispiel verwendet die reservierte `.test`-
-Domain. Für den SMTP-Versand sind serverseitige Mail-Einstellungen und ein
-ausdrücklich gestarteter Outbox-Worker erforderlich.
+Die Reservierung reiht eine Bestätigungsmail samt `booking.ics`-Anhang an die
+angegebene Adresse in derselben Transaktion ein. Eine Umbuchung reiht ein
+aktualisiertes Ereignis mit derselben UID und dem neuen UTC-Zeitraum ein. Das
+Ereignis enthält keine Kundendaten. Das Beispiel verwendet die reservierte
+`.test`-Domain. Für den SMTP-Versand sind serverseitige Mail-Einstellungen und
+ein ausdrücklich gestarteter Outbox-Worker erforderlich.
 
 ```sh
 ./target/debug/zelyra task run /tmp/zelyra-calendar-demo/main.zyl prepare_demo --args '[7,11]'
@@ -331,11 +350,12 @@ sind ebenfalls auf beiden Datenbanken abgenommen, einschließlich lokaler
 Zeitzonenpläne, Datums-Ausnahmen, verbrauchter Tokens und verworfener veralteter
 Vorschläge. Authentifizierte Verwaltung umfasst Ausgabe und Widerruf aller vier
 Tokenfamilien mit verifiziertem Betreiber-Audit auf beiden Datenbanken.
-Bestätigungs-, Storno-, Änderungs- und Erinnerungsmails verwenden die
-projektdefinierte typisierte View `BookingNotificationMail`. Anwendungen können
-deren escaped HTML anpassen; der gemeinsame Renderer entfernt den leeren
-Content-Slot vor dem Einreihen. Vollständige Providersynchronisierung und
-Provider-Worker bleiben offen.
+Erinnerungsmails verwenden die projektdefinierte typisierte View
+`BookingNotificationMail`. Bestätigungs-, Umbuchungs- und Stornomails nutzen
+`mail_queue` für iTIP-Terminanhänge; der MIME-Parameter `method` entspricht der
+`METHOD`-Eigenschaft des Kalenderobjekts. `mail_queue_template` nimmt keine
+Anhänge an. Anwendungen können das escaped HTML der Erinnerungs-View anpassen.
+Vollständige Providersynchronisierung und Provider-Worker bleiben offen.
 
 ## Optionale öffentliche Aktionsseite
 
@@ -487,19 +507,21 @@ Datum-, Uhrzeit-, Dauer-, Zeitstempel-, Freifenster-, Kapazitäts-, Wochenfenste
 und iCalendar-Helfer werden mit AST, MIR und Bytecode geprüft. Das ist keine
 Aussage, dass Datenbankeffekte auf MIR oder Bytecode laufen.
 
-Dieses Paket ist weiterhin teilweise umgesetzt. Eine erfolgreiche Buchung reiht
-eine Bestätigungsmail in derselben Transaktion ein; ein Idempotenz-Retry erzeugt
-keine zweite Mail, und Rollback entfernt sie. Stornierungen reihen nach dem
-ersten Zustandswechsel eine Stornierungsmail ein. Umbuchungen zwischen
-Ressourcen prüfen Kapazität und Verfügbarkeit atomar und senden eine generische
-Aktualisierungs-Mail. Erinnerungen sind je Buchung idempotent, verwenden aber
-einen generischen Text und benötigen einen externen Scheduler. Wochenregeln und
-Datums-Ausnahmen werden im Beispiel persistiert, angewendet und über die
-authentifizierte Planverwaltung gepflegt. Öffentliche Buchungen zeigen nun
-tokengebundene freie Terminvorschläge. Weiterhin fehlen authentifizierte
-Betreiberverwaltung für Tokens, eigene Vorlagen und die vollständige
-Synchronisierung mit externen Anbietern. Die optionalen Routen erlauben
-öffentliche Buchungen, Stornierungen, zeitliche Umbuchungen und einen
-begrenzten iCalendar-Feed. Die
-Plattform bietet eine mandantenautorisierte native Kalenderansicht. Die offenen
-Punkte bleiben zusammen mit breiter Browser- und Upgrade-Abnahme Release-Gates.
+Dieses Beispiel ist insgesamt teilweise umgesetzt. Eine erfolgreiche Buchung
+reiht eine RFC-5546-`REQUEST` mit Sequenz 0 in derselben Transaktion ein;
+Umbuchungen senden eine weitere `REQUEST` mit derselben UID und nächster
+Sequenz; Stornierungen senden eine RFC-5546-`CANCEL`-Meldung mit derselben UID
+und nächster Sequenz. Idempotente Wiederholungen erzeugen keine Duplikate;
+Rollback entfernt Buchungsänderung und Outbox-Eintrag gemeinsam.
+Erinnerungen werden transaktional und idempotent eingereiht, verwenden aber
+einen generischen Standardtext und benötigen einen externen Scheduler. Die
+Plattform bietet eine mandantenautorisierte native Kalenderansicht und
+authentifizierte Verwaltung von Wochenplänen und Datums-Ausnahmen. Optionale
+Routen ermöglichen öffentliche Buchungen mit tokengebundenen freien Vorschlägen,
+Stornierungen, zeitliche Umbuchungen und einen begrenzten iCalendar-Feed. Die
+authentifizierte Verwaltung umfasst Ausgabe und Widerruf von Buchungs-, Storno-,
+Umbuchungs- und Feed-Tokens mit verifiziertem Betreiber-Audit. Projektdefinierte
+typsichere Nachrichtenvorlagen sind implementiert und durch Live-Tests auf
+MariaDB und PostgreSQL abgedeckt. Dauerhafte Google-/Microsoft-Synchronisierung
+bleibt ein separates Arbeitspaket. Umfassendere Browser-Abnahme und
+Upgrade-Prüfung bleiben Release-Gates.

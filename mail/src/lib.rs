@@ -251,12 +251,9 @@ pub fn validate_message(message: &MailMessage<'_>) -> Result<(), MailError> {
         let valid_pdf = attachment.content_type == "application/pdf"
             && attachment.bytes.starts_with(b"%PDF-")
             && attachment.bytes.windows(5).any(|window| window == b"%%EOF");
-        let valid_icalendar = attachment.content_type == "text/calendar; charset=utf-8"
-            && attachment.filename.to_ascii_lowercase().ends_with(".ics")
+        let valid_icalendar = attachment.filename.to_ascii_lowercase().ends_with(".ics")
             && std::str::from_utf8(attachment.bytes).is_ok_and(|calendar| {
-                calendar.starts_with("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n")
-                    && calendar.ends_with("END:VCALENDAR\r\n")
-                    && !calendar.contains('\0')
+                valid_icalendar_attachment(attachment.content_type, calendar)
             });
         if attachment.filename.is_empty()
             || attachment.filename.len() > 255
@@ -277,6 +274,40 @@ pub fn validate_message(message: &MailMessage<'_>) -> Result<(), MailError> {
         return Err(MailError::Message);
     }
     Ok(())
+}
+
+fn valid_icalendar_attachment(content_type: &str, calendar: &str) -> bool {
+    if !calendar.starts_with("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n")
+        || !calendar.ends_with("END:VCALENDAR\r\n")
+        || calendar.contains('\0')
+    {
+        return false;
+    }
+    let content_type_method = match content_type {
+        "text/calendar; charset=utf-8" => None,
+        "text/calendar; method=PUBLISH; charset=utf-8" => Some("PUBLISH"),
+        "text/calendar; method=REQUEST; charset=utf-8" => Some("REQUEST"),
+        "text/calendar; method=CANCEL; charset=utf-8" => Some("CANCEL"),
+        _ => return false,
+    };
+    let mut calendar_method = None;
+    for line in calendar.lines() {
+        let line = line.trim_end_matches('\r');
+        if line
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("METHOD:"))
+        {
+            if calendar_method.is_some() {
+                return false;
+            }
+            calendar_method = Some(&line[7..]);
+        }
+    }
+    match (content_type_method, calendar_method) {
+        (None, None) => true,
+        (Some(expected), Some(actual)) => expected.eq_ignore_ascii_case(actual),
+        _ => false,
+    }
 }
 
 pub fn validate_ca_certificate(pem: &[u8]) -> Result<(), MailError> {
@@ -508,6 +539,53 @@ mod tests {
             ..message
         };
         assert_eq!(validate_message(&invalid_message), Err(MailError::Message));
+    }
+
+    #[test]
+    fn itip_method_parameter_must_match_calendar_object() {
+        for method in ["REQUEST", "CANCEL"] {
+            let calendar =
+                format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:{method}\r\nEND:VCALENDAR\r\n");
+            let attachment = [MailAttachment {
+                filename: "meeting.ics",
+                content_type: match method {
+                    "REQUEST" => "text/calendar; method=REQUEST; charset=utf-8",
+                    "CANCEL" => "text/calendar; method=CANCEL; charset=utf-8",
+                    _ => unreachable!(),
+                },
+                bytes: calendar.as_bytes(),
+            }];
+            let message = MailMessage {
+                to: "user@example.test",
+                subject: "Calendar update",
+                text_body: "Please update your calendar.",
+                html_body: None,
+                message_id: None,
+                attachments: &attachment,
+            };
+            assert_eq!(validate_message(&message), Ok(()));
+            let from = parse_mailbox("organizer@example.test").unwrap();
+            let formatted =
+                String::from_utf8(build_message(&from, &message).unwrap().formatted()).unwrap();
+            assert!(formatted.contains(&format!("method={method}")));
+        }
+
+        let mismatched_calendar =
+            b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nEND:VCALENDAR\r\n";
+        let mismatched = [MailAttachment {
+            filename: "meeting.ics",
+            content_type: "text/calendar; method=CANCEL; charset=utf-8",
+            bytes: mismatched_calendar,
+        }];
+        let message = MailMessage {
+            to: "user@example.test",
+            subject: "Calendar update",
+            text_body: "Please update your calendar.",
+            html_body: None,
+            message_id: None,
+            attachments: &mismatched,
+        };
+        assert_eq!(validate_message(&message), Err(MailError::Message));
     }
 
     #[test]
