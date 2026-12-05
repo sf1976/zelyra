@@ -39,6 +39,15 @@ Body-Format, Mandantenbindung, Auditgrenzen, TLS, Ratenbegrenzung und Tests
 beschreibt die [Buchungsanleitung](calendar-booking.de.md#optionaler-öffentlicher-buchungsendpunkt).
 
 
+`[calendar] public_cancellation` ist ein unabhängiger Boolescher Schalter mit
+Standard `false` ohne Umgebungsüberschreibung. Er betrifft `zelyra check` und
+`zelyra serve` und aktiviert `POST /__zelyra/calendar/cancel` für den Vertrag
+des nativen Buchungsbeispiels. Benötigt werden `web`, `api`, Database, Email und
+Clock. Diese sicherheitsrelevante Betreiberentscheidung verlangt eine Prüfung
+von Handler und Transport sowie Geheimhaltung der Bearer-Tokens. Details zu
+Anfrage, Mandantenbindung, Grenzen und Tests stehen in der
+[Buchungsanleitung](calendar-booking.de.md#optionale-öffentliche-stornierung).
+
 ## Projektweite `.env`-Unterstützung der CLI
 
 `zelyra init` legt eine geschützte, zunächst leere `.env`, eine

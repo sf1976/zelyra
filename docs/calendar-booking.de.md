@@ -185,6 +185,29 @@ gemeinsamen Transaktion geprüft. Ein Auditfehler rollt Buchung und Tokenverbrau
 zurück. Tokens sind einmalig: Nach Erfolg liefert ein Retry `404`. Öffentliche
 Verwaltung, Stornierung und Umbuchung bietet dieses Beispiel noch nicht.
 
+## Optionale öffentliche Stornierung
+
+`[calendar] public_cancellation = true` aktiviert unabhängig von der öffentlichen
+Buchung `POST /__zelyra/calendar/cancel`. Der Endpunkt akzeptiert ausschließlich
+`application/json` mit `{"token":"<bearer>"}`. Mandant und Buchung werden aus
+dem Token-Hash ermittelt; übergebene Mandanten- oder Buchungs-IDs werden
+abgelehnt. Erfolg liefert `200` und `{"cancelled":true}`, ungültige oder
+verbrauchte Tokens `404`, eine abgelehnte Stornierung `409` und interne Fehler
+`503`. Antworten verwenden `no-store` und `no-referrer`. Die Begrenzung auf 30
+Anfragen pro Minute und verbindender IP gilt je Serverprozess; für gemeinsame
+Limits und TLS ist ein betreiberverwalteter Proxy nötig. Request-Bodies dürfen
+nicht protokolliert werden.
+
+Betreiber geben Tokens mit `issue_cancel_token` aus und übermitteln den
+Bearer-Wert vertraulich, niemals in URL, Kommandoargument oder Log. Tokens
+gelten 15 Minuten und sind einmal nutzbar. Tokenverbrauch, Stornierung, Outbox
+und Audit committen gemeinsam; Fehler rollen sie zurück. Der Projekteigentümer
+muss Handler und Berechtigungsgrenzen prüfen: Schema- und Signaturprüfung
+beweisen kein beliebiges Anwendungsverhalten. Die lokale CLI authentifiziert
+den Betreiber nicht und das Audit nennt ihn nicht. Live-Tests prüfen
+Mandantenfälschung, parallele Einlösung und Auditfehler auf MariaDB und
+PostgreSQL. Öffentliche Umbuchungs- und Feed-Tokens fehlen weiterhin.
+
 ## Grenzen
 
 Die Token-Funktionen des Beispiels binden ein aus zwei kryptografisch zufälligen
@@ -205,8 +228,7 @@ Stornotoken bindet genau eine Buchung, läuft nach 15 Minuten ab und wird nur al
 SHA-256-Hash gespeichert. Verbrauch, Stornierung, Outbox und Audit erfolgen
 atomar; ein Fehler rollt die Transaktion zurück. Der Aufrufer muss
 Betreiberrechte und einen geprüften Mandanten durchsetzen; das Audit nennt
-keinen Betreiber. Ein öffentlicher Verwaltungsendpunkt oder Umbuchungstoken ist
-damit nicht enthalten. Rohe Tokens sind geheim und gehören weder in
+keinen Betreiber. Ein Umbuchungstoken ist damit nicht enthalten. Rohe Tokens sind geheim und gehören weder in
 Kommandoargumente noch in URLs oder Logs. Betreiberbefehle `issue_cancel_token`
 mit `[tenant_id, booking_id]`, `list_cancel_tokens` mit `[tenant_id]` und
 `revoke_cancel_token` mit `[tenant_id, token_id]` unterstützen Ausgabe und

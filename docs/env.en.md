@@ -37,6 +37,14 @@ See the [booking guide](calendar-booking.en.md#optional-public-booking-endpoint)
 for the body format, tenant binding, audit limits, TLS, rate limits and tests.
 
 
+`[calendar] public_cancellation` is an independent boolean switch, defaults to
+`false`, has no environment override, and affects `zelyra check` and `zelyra
+serve`. It enables `POST /__zelyra/calendar/cancel` for the native booking
+example contract, requiring `web`, `api`, Database, Email and Clock. This is a
+security-sensitive operator decision: the handler and transport must be reviewed
+and bearer tokens kept secret. See the [booking guide](calendar-booking.en.md#optional-public-cancellation)
+for request format, tenant binding, limits and tests.
+
 ## Project-wide CLI `.env` support
 
 `zelyra init` creates a protected, initially empty `.env`, a placeholder-only

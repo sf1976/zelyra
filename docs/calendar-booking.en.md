@@ -186,6 +186,28 @@ transaction commits. Audit failure rolls back the booking and token use.
 Tokens are single-use: after success a retry returns `404`. There is no public
 management, cancellation or rescheduling endpoint in this example.
 
+## Optional public cancellation
+
+Set `[calendar] public_cancellation = true` to enable
+`POST /__zelyra/calendar/cancel` independently of public booking. The endpoint accepts
+only `application/json` with a body `{"token":"<bearer>"}`. It resolves the
+tenant and booking from the token hash; caller-provided tenant or booking IDs
+are rejected. Success returns `200` and `{"cancelled":true}`; unavailable or
+consumed tokens return `404`, a denied cancellation `409`, and internal failure
+`503`. Responses use `no-store` and `no-referrer`. The endpoint limits requests
+to 30 per minute per connecting IP in each server process; use an operator
+managed proxy for shared limits and TLS, and disable request-body logging.
+
+The operator issues a token with `issue_cancel_token`; deliver its bearer value
+privately and never put it in a URL, command argument, or log. The token is
+valid for 15 minutes and is single-use. The token, cancellation, outbox, and
+audit commit together; failures roll them back. The owner must review the
+example handler and permission boundaries: matching the checked schema and
+signature does not prove arbitrary application code. The local operator CLI is
+not authentication, and the audit does not identify an operator. Live tests
+cover tenant forgery, simultaneous redemption and audit failure on MariaDB and
+PostgreSQL. Public rescheduling and feed tokens remain unavailable.
+
 ## Boundaries
 
 The example's trusted-tenant token functions use two cryptographically random
@@ -205,8 +227,7 @@ tokens bind one booking, expire after 15 minutes, store only a SHA-256 hash,
 and are consumed atomically with the cancellation, outbox, and audit. Failed
 cancellation or audit rolls back the transaction. The caller must enforce
 operator authorization and provide a verified tenant; the audit does not
-identify the operator. These functions do not expose a public management
-endpoint or rescheduling token. Raw tokens are secrets and must not be put in
+identify the operator. These functions do not provide a rescheduling token. Raw tokens are secrets and must not be put in
 command arguments, URLs, or logs. Operator commands `issue_cancel_token`
 with `[tenant_id, booking_id]`, `list_cancel_tokens` with `[tenant_id]`, and
 `revoke_cancel_token` with `[tenant_id, token_id]` support issuance and

@@ -2980,3 +2980,7 @@ Verwaltungs- und Feed-Links bleiben offen.
 Der [Anbieteradapter](calendar-provider.de.md) bietet Embedding-Aufrufern
 begrenzte Google-/Microsoft-Terminanlage und bedingte Google-Änderungen mit
 Mock-Host-Abnahme. Ein vollständiger synchronisierender, auditierter Worker fehlt.
+
+Ein unabhängig aktivierbarer öffentlicher Stornierungsendpunkt löst eine Buchung
+aus einem einmaligen Token auf und committet Stornierung, Tokenverbrauch und
+Audit gemeinsam. Öffentliche Umbuchungs- und Feed-Links bleiben offen.

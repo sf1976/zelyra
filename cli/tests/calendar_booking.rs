@@ -1914,7 +1914,7 @@ fn public_booking_runs_through_cli_server_and_project_env() {
     assert!(!disabled_check.status.success());
     assert!(String::from_utf8_lossy(&disabled_check.stderr)
         .contains("public calendar booking requires the API and web features"));
-    fs::write(&config, "[calendar]\npublic_booking = true\n[capabilities]\ndatabase = true\nemail = true\nclock = true\nrandom = true\n").unwrap();
+    fs::write(&config, "[calendar]\npublic_booking = true\npublic_cancellation = true\n[capabilities]\ndatabase = true\nemail = true\nclock = true\nrandom = true\n").unwrap();
     let issued = Command::new(binary())
         .args([
             "task",
@@ -1999,6 +1999,51 @@ fn public_booking_runs_through_cli_server_and_project_env() {
         .to_ascii_lowercase()
         .contains("cache-control: no-store"));
     assert!(!response.contains(&token));
+    let response_body = response.split("\r\n\r\n").nth(1).unwrap();
+    let booking_id = serde_json::from_str::<serde_json::Value>(response_body).unwrap()
+        ["booking_id"]
+        .as_i64()
+        .unwrap();
+    let issued_cancel = Command::new(binary())
+        .args([
+            "task",
+            "run",
+            entry.to_str().unwrap(),
+            "issue_cancel_token",
+            "--args",
+            &format!("[7,{booking_id}]"),
+        ])
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .env_remove("DATABASE_URL")
+        .env_remove("ZELYRA_FEATURE_API")
+        .output()
+        .unwrap();
+    assert!(
+        issued_cancel.status.success(),
+        "{}",
+        String::from_utf8_lossy(&issued_cancel.stderr)
+    );
+    let (_, cancel_token) = String::from_utf8_lossy(&issued_cancel.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<(i64, String)>(line).ok())
+        .find(|(_, value)| value.len() == 72)
+        .unwrap();
+    let mut cancel_stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+    cancel_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let body = serde_json::json!({"token":cancel_token}).to_string();
+    write!(cancel_stream, "POST /__zelyra/calendar/cancel HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+    let mut cancel_response = String::new();
+    cancel_stream.read_to_string(&mut cancel_response).unwrap();
+    assert!(
+        cancel_response.starts_with("HTTP/1.1 200 "),
+        "{cancel_response}"
+    );
+    assert!(!cancel_response.contains(&cancel_token));
+    assert!(cancel_response
+        .to_ascii_lowercase()
+        .contains("cache-control: no-store"));
     let another = Command::new(binary())
         .args([
             "task",
