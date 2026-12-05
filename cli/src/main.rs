@@ -8845,6 +8845,19 @@ fn validate_project_features(path: &str, program: &zelyra_ast::Program) -> Resul
         );
         return Err(());
     }
+    if (public_calendar_booking || public_calendar_cancellation || public_calendar_rescheduling)
+        && (project_uses_reserved_route(program, calendar_public_booking::PUBLIC_UI_PATH)
+            || project_uses_reserved_route(program, calendar_public_booking::PUBLIC_UI_SCRIPT_PATH))
+    {
+        diagnostic(
+            path,
+            "E-WEB-005",
+            "route conflicts with the enabled public calendar interaction page or script",
+            1,
+            1,
+        );
+        return Err(());
+    }
     let web_used = !program.pages.is_empty()
         || !program.forms.is_empty()
         || !program.tableviews.is_empty()
@@ -13796,6 +13809,14 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
                 return ExitCode::from(1);
             }
         }
+    }
+    if public_calendar_booking || public_calendar_cancellation || public_calendar_rescheduling {
+        api_routes.push(calendar_public_booking::public_ui_route(
+            public_calendar_booking,
+            public_calendar_cancellation,
+            public_calendar_rescheduling,
+        ));
+        api_routes.push(calendar_public_booking::public_ui_script_route());
     }
     match task_cli::setup_declared_schedules(std::path::Path::new(&path), false) {
         Ok(messages) => {

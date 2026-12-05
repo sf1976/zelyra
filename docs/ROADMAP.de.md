@@ -281,20 +281,20 @@ Wiederholungen, Ausnahmen und DST-Verhalten auf beiden Backends.
 Authentifizierte serverseitige Monats-/Wochen-/Tages-/Listen-/Druckansichten und
 ein mandantenauditierter iCalendar-Export sind vorhanden. Optionale öffentliche
 Token-Endpunkte bieten Buchung, Stornierung, Umbuchung und begrenzte Feeds.
-Feed-Tokens sind gehasht, widerrufbar und als kurze Abruf-Tokens oder
+Eine optionale serverseitige Aktionsseite bietet Formulare für öffentliche
+Buchung, Stornierung und Umbuchung. Feed-Tokens sind gehasht, widerrufbar und als kurze Abruf-Tokens oder
 30-Tage-Abonnement-Tokens verfügbar. Der direkte GET-Feed nutzt opake Event-UIDs,
 `no-store`/`no-referrer` und enthält keine Kundendaten. Chromium prüft die
 öffentlichen HTTP-Routen auf beiden Datenbanken, einschließlich direktem
-Feed-Download. Das sind Endpunkttests, keine Abnahme einer interaktiven
-öffentlichen Buchungsoberfläche.
+Feed-Download und alle drei Aktionsformulare. Die Formulare erwarten UTC-Zeiten;
+eine freie Terminwahl ist nicht enthalten.
 
 Das Kalender-Release-Gate bleibt offen: Verwaltung von Plänen/Regeln per UI/API,
-interaktive öffentliche Buchung/Stornierung/Umbuchung, authentifizierte
-Betreiberverwaltung der Tokens, eigene Nachrichtenvorlagen, vollständige
-Providersynchronisierung mit Retry/Abgleich sowie Browserabnahme dieser
-Oberflächen fehlen. Die Laufzeit enthält begrenzte Provider-Schreibadapter,
-aber keinen Provider-Worker. Die lokalen Tokenverwaltungsaufgaben des Beispiels
-authentifizieren keinen Betreiber. Siehe den
+authentifizierte Betreiberverwaltung der Tokens, eigene Nachrichtenvorlagen,
+vollständige Providersynchronisierung mit Retry/Abgleich sowie die Abnahme
+dieser Verwaltungsoberflächen fehlen. Die Laufzeit enthält begrenzte
+Provider-Schreibadapter, aber keinen Provider-Worker. Die lokalen
+Tokenverwaltungsaufgaben des Beispiels authentifizieren keinen Betreiber. Siehe den
 [Kalenderplan](release-plans/1.9.7-calendar.de.md).
 
 ### Zusätzliche verbindliche 2.0.0-Gate: Projektinitialisierung & Datenbankkonfiguration
@@ -2931,10 +2931,11 @@ lokaler TLS-SMTP-Sink mit `.ics`-Anhang, grafische Verwaltungsansicht
 **1.9.7 Kalenderkorrekturen:** Das Buchungsbeispiel bindet die Kundenadresse an
 den Idempotenz-Hash. Monatszahlen verwenden die deklarierten belegenden Zustände;
 Ereignisse über Tagesgrenzen zeigen Datumsangaben. Bestehende Beispiel-Hashes
-erfordern eine Upgrade-Betrachtung; öffentliche Kalender-UI und
-Anbietersynchronisierung bleiben offen. Chromium prüft authentifizierte
-Ansichten ohne JavaScript sowie öffentliche JSON-Routen auf beiden Datenbanken;
-die Abnahme einer interaktiven öffentlichen Oberfläche bleibt offen.
+erfordern eine Upgrade-Betrachtung; Anbietersynchronisierung bleibt offen.
+Chromium prüft authentifizierte Ansichten ohne JavaScript, öffentliche JSON-
+Routen sowie Buchungs-, Storno- und Umbuchungsformulare auf beiden Datenbanken.
+Die Aktionsseite akzeptiert manuell eingegebene UTC-Zeiten und bietet keine
+Auswahl freier Termine.
 
 Das Kalenderbeispiel akzeptiert über `queue_booking_reminders_with_message`
 auch vom Aufrufer gelieferte Betreff- und Erinnerungstexte; ein Vorlageneditor
@@ -2957,8 +2958,9 @@ auf und prüft Verbrauch, Buchung und Audit in einer Transaktion auf MariaDB
 und PostgreSQL. Separate Stornotoken-Bausteine für geprüfte Mandanten binden
 eine Buchung und verbrauchen das Token atomar mit Stornierung, Audit und Outbox.
 Betreiber können Stornotokens lokal ausgeben, auflisten und per ID widerrufen;
-die lokalen Befehle authentifizieren den Betreiber nicht. Die öffentliche
-Buchungsoberfläche bleibt offen. Direkte Feed-Abonnements nutzen eine GET-URL
+die lokalen Befehle authentifizieren den Betreiber nicht. Eine serverseitige
+Aktionsseite bietet nun Buchungs-, Storno- und Umbuchungsformulare; die
+authentifizierte Tokenverwaltung fehlt weiterhin. Direkte Feed-Abonnements nutzen eine GET-URL
 mit einem separat ausgegebenen, widerrufbaren 30-Tage-Token.
 Der [Anbieteradapter](calendar-provider.de.md) bietet Embedding-Aufrufern
 begrenzte Google-/Microsoft-Terminanlage und bedingte Google-Änderungen mit
@@ -2966,13 +2968,13 @@ Mock-Host-Abnahme. Ein vollständiger synchronisierender, auditierter Worker feh
 
 Ein unabhängig aktivierbarer öffentlicher Stornierungsendpunkt löst eine Buchung
 aus einem einmaligen Token auf und committet Stornierung, Tokenverbrauch und
-Audit gemeinsam. Eine öffentliche Stornierungsoberfläche bleibt offen; direkte
+Audit gemeinsam. Die Aktionsseite bietet nun ein Stornoformular; direkte
 Feed-Abonnements sind über den GET-Feed-Endpunkt verfügbar.
 
 Umbuchungstokens für geprüfte Mandanten binden eine Buchung und verbrauchen das
 Token gemeinsam mit geprüfter Umbuchung, Audit und Outbox. Lokale Befehle
-geben Tokens aus, listen sie auf und widerrufen sie; eine öffentliche
-Umbuchungs-UI bleibt offen.
+geben Tokens aus, listen sie auf und widerrufen sie; die Aktionsseite bietet
+nun ein Umbuchungsformular.
 
 Umbuchungstokens binden nun die Ressource bei der Ausgabe und lehnen geänderte
 Ressourcen ab; ältere unveröffentlichte Beispielschemata brauchen eine geprüfte
@@ -2980,8 +2982,9 @@ Migration.
 
 Ein unabhängig aktivierbarer öffentlicher Endpunkt erlaubt zeitliche Umbuchung
 auf die im Einmal-Token gebundene Ressource; Mandanten-, Buchungs- und
-Ressourcen-IDs werden serverseitig ermittelt. Öffentliche Umbuchungsoberfläche
-und vollständige Anbietersynchronisierung bleiben offen.
+Ressourcen-IDs werden serverseitig ermittelt. Das Umbuchungsformular erwartet
+manuell eingegebene UTC-Werte statt einer freien Terminwahl; vollständige
+Anbietersynchronisierung bleibt offen.
 
 Feed-Token-Betreiberbausteine geben ressourcengebundene Tokens mit
 Hashspeicherung, 15 Minuten Ablauf für einzelne Abrufe und auditiertem Widerruf
@@ -2998,4 +3001,5 @@ Die direkte authentifizierte Kalendernavigation akzeptiert eng geprüfte Fetch
 Metadata für Aufrufe auf oberster Ebene; fremde und schreibende Anfragen bleiben
 geschützt. Chromium prüft Ansichten, Druck und Mandantentrennung ohne JavaScript
 auf beiden Datenbanken und öffentliche Buchungs-, Umbuchungs-, Stornierungs-
-und Feed-Anfragen in einem echten Browser.
+und Feed-Anfragen in einem echten Browser. Zusätzlich übermittelt Chromium alle
+drei öffentlichen Aktionsformulare auf beiden Datenbanken.

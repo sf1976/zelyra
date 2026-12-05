@@ -150,7 +150,11 @@ absent. Cross-site requests remain subject to origin checks. Browsers without
 those headers still need a same-origin Referer. Chromium acceptance covers
 month, week, day, list, print and tenant isolation with JavaScript disabled on
 both databases. Public booking, rescheduling, cancellation and feed requests
-also run in Chromium on both databases; the interactive public UI remains open.
+also run in Chromium on both databases. A server-rendered public action page
+provides booking, cancellation and rescheduling forms; Chromium submits all
+three forms on both databases. Users enter explicit UTC intervals rather than
+browsing selectable free slots. Schedule administration and authenticated
+operator token management remain open.
 
 ## Optional public booking endpoint
 
@@ -174,8 +178,10 @@ These commands are operator-only; the application must control operating-system
 and database access. The example audit records tenant, token hash, room, action
 and booking ID, but does not establish a verified operator identity.
 
-Send the bearer token in the HTTPS JSON request body, never as a URL or command
-argument. The body contains `token` (string), `starts_at` and `ends_at` (UTC
+For the JSON endpoint, send the bearer token in the HTTPS request body, never
+in a query, path, or command argument. The browser action page below instead
+accepts a private token link in the URL fragment. The body contains `token`
+(string), `starts_at` and `ends_at` (UTC
 epoch milliseconds), `request_key` (string), `customer_email` (string), and
 `units` (positive integer). Unknown fields, including a supplied tenant ID,
 are rejected. On success the response is `201` with `booking_id`; a well-formed
@@ -208,14 +214,15 @@ to 30 per minute per connecting IP in each server process; use an operator
 managed proxy for shared limits and TLS, and disable request-body logging.
 
 The operator issues a token with `issue_cancel_token`; deliver its bearer value
-privately and never put it in a URL, command argument, or log. The token is
+privately. Never put it in a query, path, command argument, or log. For browser
+use, share only the private fragment link described below. The token is
 valid for 15 minutes and is single-use. The token, cancellation, outbox, and
 audit commit together; failures roll them back. The owner must review the
 example handler and permission boundaries: matching the checked schema and
 signature does not prove arbitrary application code. The local operator CLI is
 not authentication, and the audit does not identify an operator. Live tests
 cover tenant forgery, simultaneous redemption and audit failure on MariaDB and
-PostgreSQL. A public cancellation interface remains open.
+PostgreSQL. The public action page below provides the cancellation form.
 
 The example also exposes trusted-tenant `issue_reschedule_token`,
 `reschedule_with_token`, and `revoke_reschedule_token` functions. Each token is
@@ -249,7 +256,8 @@ Success returns `200` and `{"rescheduled":true}`; an unavailable token returns
 `no-store` and `no-referrer`; the per-process connecting-IP rate limit is 30 per
 minute. Use TLS and shared limits at an operator-managed proxy and disable
 request-body logs. Tokens are confidential, valid 15 minutes and single-use;
-transmit them privately, never in URLs, arguments or logs.
+transmit them privately. Never put them in query parameters, paths, command
+arguments or logs; for browser use, share only the private fragment link below.
 
 Token consumption, rescheduling, outbox and audit commit together; failures
 roll them back. The project owner must review the handler and permission
@@ -257,11 +265,39 @@ boundaries: schema/signature validation is not a behavior proof. Operator CLI
 commands do not authenticate the operator, and the audit does not identify one.
 MariaDB/PostgreSQL dispatch tests cover forged resource IDs, parallel use and
 audit rollback; real-server tests cover operator issuance and redemption.
-The live integration test additionally exercises booking, rescheduling,
-cancellation and both feed transports from Chromium with JavaScript enabled;
-CI runs it on both MariaDB and PostgreSQL. This verifies the browser HTTP path,
-not a public booking interface. The public booking UI and complete provider
+The live integration test exercises booking, rescheduling, cancellation and
+both feed transports from Chromium with JavaScript enabled; CI runs it on both
+MariaDB and PostgreSQL. The public action page covers its current manual UTC
+form flow; a free-slot calendar, schedule administration and a complete provider
 worker remain open.
+
+## Optional public action page
+
+When any of `public_booking`, `public_cancellation`, or
+`public_rescheduling` is enabled, the server also serves
+`GET /__zelyra/calendar/public`. It includes only forms for enabled actions.
+The form submits to the existing JSON endpoint after the user enters an
+explicit UTC start/end value ending in `Z`; the booking form also asks for an
+email address and capacity units. The page does not load customer records or
+offer a free-slot picker. JavaScript is required.
+
+Create a private action link by appending the issued single-use token as a URL
+fragment: `/__zelyra/calendar/public#booking=TOKEN`,
+`/__zelyra/calendar/public#cancellation=TOKEN`, or
+`/__zelyra/calendar/public#rescheduling=TOKEN`. Send the link only through a
+private channel. The fragment is not sent in the HTTP request or a Referer;
+the page removes it from the current browser history entry after reading it.
+The token is sent in the JSON request body only when the matching form is
+submitted, then cleared from the page after success. The page uses a strict CSP,
+`no-store`, and `no-referrer`. The JSON endpoints retain their rate limits and
+must be served over TLS; disable request-body logging at the proxy.
+
+Chromium exercises successful booking, rescheduling and cancellation through
+these forms on MariaDB and PostgreSQL. These checks cover the present UTC form
+flow; they do not establish schedule administration, a free-slot calendar, or
+authenticated operator token management. The action page is not enabled by
+default and appears only when at least one corresponding public endpoint is
+enabled.
 
 The example also provides `issue_feed_token`, `issue_feed_subscription_token`,
 `list_feed_tokens` and `revoke_feed_token` operator tasks. They issue
@@ -331,8 +367,10 @@ tokens bind one booking, expire after 15 minutes, store only a SHA-256 hash,
 and are consumed atomically with the cancellation, outbox, and audit. Failed
 cancellation or audit rolls back the transaction. The caller must enforce
 operator authorization and provide a verified tenant; the audit does not
-identify the operator. Separate rescheduling tokens are described above. Raw tokens are secrets and must not be put in
-command arguments, URLs, or logs. Operator commands `issue_cancel_token`
+identify the operator. Separate rescheduling tokens are described above. Raw
+tokens are secrets and must not be put in command arguments, URL queries,
+paths, or logs. For the browser action page, use only a private fragment link.
+Operator commands `issue_cancel_token`
 with `[tenant_id, booking_id]`, `list_cancel_tokens` with `[tenant_id]`, and
 `revoke_cancel_token` with `[tenant_id, token_id]` support issuance and
 revocation on the example database. Issuance prints `[token_id, bearer_token]`;

@@ -261,17 +261,18 @@ iCalendar export are available. Opt-in public token endpoints cover booking,
 cancellation, rescheduling and bounded feeds. Feed tokens are hashed,
 revocable, and available as short-lived request tokens or 30-day subscription
 tokens. The direct GET feed uses opaque event UIDs, no-store/no-referrer headers,
-and omits customer data. Chromium exercises the public HTTP routes on both
-databases, including direct feed download. These are endpoint tests, not
-acceptance of an interactive public booking interface.
+and omits customer data. A server-rendered, opt-in action page now provides
+public booking, cancellation and rescheduling forms. Chromium exercises those
+forms and the public HTTP routes on both databases, including direct feed
+download. The current forms accept UTC times and do not provide a free-slot
+picker.
 
 The calendar release gate remains open for schedule/rule administration UI/API,
-interactive public booking/cancellation/rescheduling, authenticated operator
-token management, custom notification templates, complete provider
-synchronization/retry/reconciliation, and browser acceptance of those user
-interfaces. The runtime has bounded provider-write adapters, but no provider
-worker. The example's local token-management tasks do not authenticate an
-operator. See the [calendar plan](release-plans/1.9.7-calendar.en.md).
+authenticated operator token management, custom notification templates,
+complete provider synchronization/retry/reconciliation, and acceptance of those
+management interfaces. The runtime has bounded provider-write adapters, but no
+provider worker. The example's local token-management tasks do not authenticate
+an operator. See the [calendar plan](release-plans/1.9.7-calendar.en.md).
 
 ### Additional Binding 2.0.0 Gate: Project Initialization & Database Configuration
 
@@ -2817,9 +2818,10 @@ TLS SMTP sink with `.ics` attachments, graphical delivery admin UI
 **1.9.7 calendar corrections:** The booking example binds customer email to
 its idempotency hash. Month counts use the declared occupying states, and
 cross-day event labels include dates. Existing example hashes require upgrade
-consideration; public calendar UI and provider synchronization remain open.
-Chromium checks authenticated views without JavaScript and public JSON routes
-on both databases; acceptance of an interactive public interface remains open.
+consideration; provider synchronization remains open. Chromium checks
+authenticated views without JavaScript, the public JSON routes, and the public
+booking/cancellation/rescheduling forms on both databases. The action page
+accepts manually entered UTC intervals and does not provide free-slot browsing.
 
 The calendar example also accepts caller-provided reminder subject and body via
 `queue_booking_reminders_with_message`; this does not add a template editor.
@@ -2841,7 +2843,9 @@ checks token consumption, booking and audit in one transaction on MariaDB and
 PostgreSQL. Separate trusted-tenant cancellation-token building blocks bind one
 booking and atomically consume the token with cancellation, audit and outbox.
 Operators can issue, list and revoke cancellation tokens locally by ID; local
-commands do not authenticate the operator. Public booking UI remains open.
+commands do not authenticate the operator. A server-rendered action page now
+provides public booking, cancellation and rescheduling forms; operators still
+need authenticated token management, and users cannot browse free slots there.
 Direct feed subscriptions use a GET URL with a separately issued, revocable
 30-day token.
 The [provider adapter](calendar-provider.en.md) offers embedding callers
@@ -2849,21 +2853,21 @@ bounded Google/Microsoft event creation and conditional Google updates with
 mock-host coverage. It is not yet a complete synchronized, audited worker.
 
 An independently enabled public cancellation endpoint resolves one booking from a
-single-use token and commits cancellation, token use and audit together. Public
-cancellation UI remains open; direct feed subscriptions are available through
-the GET feed endpoint.
+single-use token and commits cancellation, token use and audit together. The
+public action page now provides the cancellation form; direct feed subscriptions
+are available through the GET feed endpoint.
 
 Trusted-tenant rescheduling tokens bind one booking and commit token consumption
 with the checked reschedule, audit and outbox. Local operator commands can issue,
-list and revoke tokens; a public rescheduling UI remains open.
+list and revoke tokens; the public action page now provides a rescheduling form.
 
 Rescheduling tokens now bind the resource at issuance and reject a different
 resource at redemption; older unreleased example schemas require a reviewed migration.
 
 An independently enabled public endpoint permits time-only rescheduling on the
 resource bound to the single-use token; tenant, booking and resource IDs are
-resolved server-side. Public rescheduling UI and full provider synchronization
-remain open.
+resolved server-side. The rescheduling form accepts manual UTC values rather
+than providing a free-slot calendar; full provider synchronization remains open.
 
 Feed-token operator primitives issue resource-bound hash-only tokens with
 15-minute request-token expiry and audited revocation. A separate operator task
@@ -2879,4 +2883,4 @@ Direct authenticated calendar navigation accepts narrowly checked top-level
 Fetch Metadata; cross-site and mutating requests remain protected. Chromium
 checks views, print and tenant isolation without JavaScript on both databases,
 and checks public booking, rescheduling, cancellation and feed requests in a
-real browser.
+real browser. Chromium also submits each public action form on both databases.

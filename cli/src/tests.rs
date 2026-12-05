@@ -4371,6 +4371,41 @@ fn project_forms_cannot_shadow_public_calendar_booking() {
 }
 
 #[test]
+fn project_routes_cannot_shadow_public_calendar_action_page() {
+    let direct = parse(
+        &lex(r#"page "/__zelyra/calendar/public" { html { <main>Project page</main> } }"#).unwrap(),
+    )
+    .unwrap();
+    let direct_script = parse(
+        &lex(r#"page "/__zelyra/calendar/public.js" { html { <main>Project page</main> } }"#)
+            .unwrap(),
+    )
+    .unwrap();
+    let wildcard =
+        parse(&lex(r#"api GET "/__zelyra/calendar/{resource}" { output String }"#).unwrap())
+            .unwrap();
+    let unrelated =
+        parse(&lex(r#"page "/calendar/public" { html { <main>Calendar</main> } }"#).unwrap())
+            .unwrap();
+
+    assert!(project_uses_reserved_route(
+        &direct,
+        calendar_public_booking::PUBLIC_UI_PATH
+    ));
+    assert!(project_uses_reserved_route(
+        &direct_script,
+        calendar_public_booking::PUBLIC_UI_SCRIPT_PATH
+    ));
+    for path in [
+        calendar_public_booking::PUBLIC_UI_PATH,
+        calendar_public_booking::PUBLIC_UI_SCRIPT_PATH,
+    ] {
+        assert!(project_uses_reserved_route(&wildcard, path));
+        assert!(!project_uses_reserved_route(&unrelated, path));
+    }
+}
+
+#[test]
 fn project_routes_cannot_shadow_builtin_health_or_metrics_endpoints() {
     let direct = parse(
         &lex(r#"page "/__zelyra/health/live" { html { <main>Project page</main> } }"#).unwrap(),

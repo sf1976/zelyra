@@ -20,7 +20,134 @@ pub(super) const PATH: &str = "/__zelyra/calendar/book";
 pub(super) const CANCEL_PATH: &str = "/__zelyra/calendar/cancel";
 pub(super) const RESCHEDULE_PATH: &str = "/__zelyra/calendar/reschedule";
 pub(super) const FEED_PATH: &str = "/__zelyra/calendar/feed";
+pub(super) const PUBLIC_UI_PATH: &str = "/__zelyra/calendar/public";
+pub(super) const PUBLIC_UI_SCRIPT_PATH: &str = "/__zelyra/calendar/public.js";
 const MAX_BODY_BYTES: usize = 4096;
+
+const PUBLIC_UI_SCRIPT: &str = r#"(() => {
+  const statusNodes = document.querySelectorAll("[data-calendar-result]");
+  const fragment = new URLSearchParams(location.hash.slice(1));
+  const entries = [...fragment.entries()];
+  const tokenKinds = new Set(["booking", "cancellation", "rescheduling"]);
+  let tokenKind = null;
+  let token = null;
+  if (entries.length === 1 && tokenKinds.has(entries[0][0]) && /^[A-Za-z0-9-]{72}$/.test(entries[0][1])) {
+    [tokenKind, token] = entries[0];
+  }
+  if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+
+  function show(node, message) {
+    node.textContent = message;
+  }
+
+  function utcMillis(value) {
+    const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?Z$/.exec(value);
+    if (!match) {
+      throw new Error("Enter a complete UTC date and time ending in Z.");
+    }
+    const [, yearText, monthText, dayText, hourText, minuteText, secondText, fraction = ""] = match;
+    const year = Number(yearText);
+    const month = Number(monthText);
+    const day = Number(dayText);
+    const hour = Number(hourText);
+    const minute = Number(minuteText);
+    const second = Number(secondText);
+    const millisecond = Number(fraction.padEnd(3, "0"));
+    const date = new Date(0);
+    date.setUTCFullYear(year, month - 1, day);
+    date.setUTCHours(hour, minute, second, millisecond);
+    if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 ||
+        date.getUTCDate() !== day || date.getUTCHours() !== hour ||
+        date.getUTCMinutes() !== minute || date.getUTCSeconds() !== second ||
+        date.getUTCMilliseconds() !== millisecond) {
+      throw new Error("Enter a valid UTC date and time.");
+    }
+    const millis = date.getTime();
+    if (!Number.isSafeInteger(millis)) throw new Error("Enter a valid UTC date and time.");
+    return millis;
+  }
+
+  function requestKey() {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+
+  for (const form of document.querySelectorAll("form[data-calendar-action]")) {
+    const result = form.parentElement.querySelector("[data-calendar-result]");
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const action = form.dataset.calendarAction;
+      if (!token || tokenKind !== action) {
+        show(result, "Open the private link for this action to continue.");
+        return;
+      }
+      const button = form.querySelector("button[type=submit]");
+      button.disabled = true;
+      show(result, "Submitting securely…");
+      try {
+        const values = new FormData(form);
+        let endpoint;
+        let payload;
+        if (action === "booking") {
+          endpoint = "book";
+          payload = {
+            token,
+            starts_at: utcMillis(String(values.get("starts_at"))),
+            ends_at: utcMillis(String(values.get("ends_at"))),
+            request_key: requestKey(),
+            customer_email: String(values.get("customer_email")),
+            units: Number(values.get("units")),
+          };
+        } else if (action === "cancellation") {
+          endpoint = "cancel";
+          payload = { token };
+        } else {
+          endpoint = "reschedule";
+          payload = {
+            token,
+            starts_at: utcMillis(String(values.get("starts_at"))),
+            ends_at: utcMillis(String(values.get("ends_at"))),
+          };
+        }
+        const response = await fetch(`/__zelyra/calendar/${endpoint}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(payload),
+          cache: "no-store",
+          credentials: "omit",
+          redirect: "error",
+        });
+        if (!response.ok) {
+          show(result, `This action could not be completed (HTTP ${response.status}). Contact the calendar operator if the issue continues.`);
+          return;
+        }
+        const responseBody = await response.json();
+        if (action === "booking") {
+          if (!Number.isSafeInteger(responseBody.booking_id) || responseBody.booking_id <= 0) {
+            throw new Error("The request could not be completed.");
+          }
+          show(result, "Booking confirmed.");
+        } else if (action === "cancellation") {
+          if (responseBody.cancelled !== true) throw new Error("The request could not be completed.");
+          show(result, "Booking cancelled.");
+        } else {
+          if (responseBody.rescheduled !== true) throw new Error("The request could not be completed.");
+          show(result, "Booking time updated.");
+        }
+        token = null;
+        form.reset();
+      } catch (error) {
+        show(result, error instanceof Error ? error.message : "The action could not be completed.");
+      } finally {
+        button.disabled = false;
+      }
+    });
+  }
+
+  if (!token) {
+    for (const node of statusNodes) show(node, "Open the private action link provided by the calendar operator.");
+  }
+})();"#;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,6 +196,117 @@ fn config_enabled(path: &str, name: &str) -> Result<bool, String> {
             .as_bool()
             .ok_or_else(|| format!("calendar.{name} must be a boolean")),
     }
+}
+
+/// A public action page keeps the bearer token in the URL fragment. Browsers
+/// do not send fragments in HTTP requests or referrers; the page script moves
+/// the value into a same-origin JSON request body only after an explicit form
+/// submission.
+pub(super) fn public_ui_route(
+    booking_enabled: bool,
+    cancellation_enabled: bool,
+    rescheduling_enabled: bool,
+) -> ApiRoute {
+    ApiRoute::new("GET", PUBLIC_UI_PATH, move |request, _| {
+        if request.target != PUBLIC_UI_PATH || !request.body.is_empty() {
+            return no_store(Response::html(404, "<h1>Page not found</h1>"));
+        }
+        let body = public_ui_html(
+            booking_enabled,
+            cancellation_enabled,
+            rescheduling_enabled,
+        );
+        let mut response = Response::html(200, body);
+        response.headers.extend([
+            (
+                "Content-Security-Policy".into(),
+                "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".into(),
+            ),
+            ("Referrer-Policy".into(), "no-referrer".into()),
+            ("X-Content-Type-Options".into(), "nosniff".into()),
+            ("X-Frame-Options".into(), "DENY".into()),
+        ]);
+        no_store(response)
+    })
+    .with_top_level_navigation()
+    .with_metadata(
+        Some("v1".into()),
+        false,
+        Some(zelyra_ast::ApiRateLimit {
+            requests: 60,
+            window_seconds: 60,
+        }),
+    )
+}
+
+pub(super) fn public_ui_script_route() -> ApiRoute {
+    ApiRoute::new("GET", PUBLIC_UI_SCRIPT_PATH, |request, _| {
+        if request.target != PUBLIC_UI_SCRIPT_PATH || !request.body.is_empty() {
+            return no_store(Response::empty(404));
+        }
+        let mut response = Response::javascript(200, PUBLIC_UI_SCRIPT);
+        response.headers.extend([
+            (
+                "Content-Security-Policy".into(),
+                "default-src 'none'".into(),
+            ),
+            ("Referrer-Policy".into(), "no-referrer".into()),
+            ("X-Content-Type-Options".into(), "nosniff".into()),
+        ]);
+        no_store(response)
+    })
+    .with_metadata(
+        Some("v1".into()),
+        false,
+        Some(zelyra_ast::ApiRateLimit {
+            requests: 120,
+            window_seconds: 60,
+        }),
+    )
+}
+
+fn public_ui_html(booking: bool, cancellation: bool, rescheduling: bool) -> String {
+    let mut actions = String::new();
+    if booking {
+        actions.push_str(
+            r#"<section aria-labelledby="booking-heading">
+<h2 id="booking-heading">Book an appointment</h2>
+<p>Enter the requested start and end as UTC timestamps ending in Z. The request is accepted only if the calendar has capacity.</p>
+<form data-calendar-action="booking">
+<label>Start (UTC) <input name="starts_at" required autocomplete="off" placeholder="2026-12-10T09:00:00Z" pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,3})?Z"></label>
+<label>End (UTC) <input name="ends_at" required autocomplete="off" placeholder="2026-12-10T10:00:00Z" pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,3})?Z"></label>
+<label>Email <input name="customer_email" type="email" maxlength="320" autocomplete="email" required></label>
+<label>Capacity units <input name="units" type="number" min="1" step="1" value="1" required></label>
+<button type="submit">Request booking</button>
+</form><p data-calendar-result aria-live="polite"></p>
+</section>"#,
+        );
+    }
+    if cancellation {
+        actions.push_str(
+            r#"<section aria-labelledby="cancellation-heading">
+<h2 id="cancellation-heading">Cancel an appointment</h2>
+<form data-calendar-action="cancellation"><button type="submit">Confirm cancellation</button></form>
+<p data-calendar-result aria-live="polite"></p>
+</section>"#,
+        );
+    }
+    if rescheduling {
+        actions.push_str(
+            r#"<section aria-labelledby="rescheduling-heading">
+<h2 id="rescheduling-heading">Change appointment time</h2>
+<p>Enter the new start and end as UTC timestamps ending in Z. The calendar checks availability before applying the change.</p>
+<form data-calendar-action="rescheduling">
+<label>New start (UTC) <input name="starts_at" required autocomplete="off" placeholder="2026-12-10T09:00:00Z" pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,3})?Z"></label>
+<label>New end (UTC) <input name="ends_at" required autocomplete="off" placeholder="2026-12-10T10:00:00Z" pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,3})?Z"></label>
+<button type="submit">Request time change</button>
+</form><p data-calendar-result aria-live="polite"></p>
+</section>"#,
+        );
+    }
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Calendar request</title><script src=\"{PUBLIC_UI_SCRIPT_PATH}\" defer></script></head><body><main><h1>Calendar request</h1><p>Your private action link authorizes one operation. Times are entered in UTC. No customer information is loaded into this page.</p><noscript><p>JavaScript must be enabled to submit this request.</p></noscript>{actions}</main></body></html>"
+    )
 }
 
 pub(super) fn compatible_program(program: &Program) -> bool {
@@ -898,6 +1136,7 @@ pub(super) fn api_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     fn rows_for_booking(url: &str, tenant: i64) -> i64 {
         zelyra_database::execute_query(url, "SELECT id FROM booking_events WHERE tenant_id = :tenant AND status = 'Confirmed' ORDER BY id LIMIT 1", vec![("tenant".into(), QueryValue::Int(tenant))]).unwrap().rows[0][0].parse().unwrap()
@@ -965,6 +1204,79 @@ mod tests {
             "a".repeat(72)
         ))
         .is_none());
+    }
+
+    #[test]
+    fn public_calendar_ui_keeps_secrets_out_of_the_response_and_shows_only_enabled_actions() {
+        let app = zelyra_web::WebApp::new(Vec::new(), Vec::new()).with_apis(vec![
+            public_ui_route(true, false, true),
+            public_ui_script_route(),
+        ]);
+        let request = |target: &str, headers: HashMap<String, String>| zelyra_web::Request {
+            method: "GET".into(),
+            target: target.into(),
+            path: target.split('?').next().unwrap_or(target).into(),
+            headers,
+            body: String::new(),
+            remote_addr: None,
+        };
+        let page = app.dispatch(&request(
+            PUBLIC_UI_PATH,
+            HashMap::from([
+                ("host".into(), "localhost".into()),
+                ("sec-fetch-site".into(), "none".into()),
+                ("sec-fetch-mode".into(), "navigate".into()),
+                ("sec-fetch-dest".into(), "document".into()),
+            ]),
+        ));
+        assert_eq!(page.status, 200);
+        assert!(page.body.contains("data-calendar-action=\"booking\""));
+        assert!(!page.body.contains("data-calendar-action=\"cancellation\""));
+        assert!(page.body.contains("data-calendar-action=\"rescheduling\""));
+        assert!(page
+            .body
+            .contains(&format!("src=\"{PUBLIC_UI_SCRIPT_PATH}\"")));
+        assert!(!page.body.contains("token"));
+        assert!(page.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("content-security-policy")
+                && value.contains("script-src 'self'")
+                && value.contains("form-action 'none'")
+        }));
+        assert!(page.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("referrer-policy") && value == "no-referrer"
+        }));
+        assert!(page.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("cache-control") && value.contains("no-store")
+        }));
+
+        let script = app.dispatch(&request(
+            PUBLIC_UI_SCRIPT_PATH,
+            HashMap::from([
+                ("host".into(), "localhost".into()),
+                ("origin".into(), "http://localhost".into()),
+                ("sec-fetch-site".into(), "same-origin".into()),
+                ("sec-fetch-mode".into(), "no-cors".into()),
+                ("sec-fetch-dest".into(), "script".into()),
+                (
+                    "referer".into(),
+                    format!("http://localhost{PUBLIC_UI_PATH}"),
+                ),
+            ]),
+        ));
+        assert_eq!(script.status, 200);
+        assert!(script.body.contains("history.replaceState"));
+        assert!(script.body.contains("credentials: \"omit\""));
+        assert!(script.body.contains("textContent = message"));
+        let query = app.dispatch(&request(
+            &format!("{PUBLIC_UI_PATH}?token={}", "a".repeat(72)),
+            HashMap::from([
+                ("host".into(), "localhost".into()),
+                ("sec-fetch-site".into(), "none".into()),
+                ("sec-fetch-mode".into(), "navigate".into()),
+                ("sec-fetch-dest".into(), "document".into()),
+            ]),
+        ));
+        assert_eq!(query.status, 404);
     }
 
     #[test]

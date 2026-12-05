@@ -147,7 +147,11 @@ Browser ohne diese Header benötigen weiterhin einen gleichursprünglichen
 Referer. Die Chromium-Abnahme prüft Monat, Woche, Tag, Liste, Druck und
 Mandantentrennung ohne JavaScript auf beiden Datenbanken. Öffentliche Buchungs-,
 Umbuchungs-, Stornierungs- und Feed-Anfragen laufen ebenfalls in Chromium auf
-beiden Datenbanken; die öffentliche Bedienoberfläche bleibt offen.
+beiden Datenbanken. Eine öffentliche Aktionsseite bietet Buchungs-, Storno- und
+Umbuchungsformulare; Chromium übermittelt alle drei Formulare auf beiden
+Datenbanken. Nutzer geben explizite UTC-Zeitfenster ein, statt freie Zeiten
+auswählen zu können. Verwaltungsoberfläche für Pläne und authentifizierte
+Betreiberverwaltung für Tokens bleiben offen.
 
 ## Optionaler öffentlicher Buchungsendpunkt
 
@@ -172,8 +176,10 @@ Befehle sind nur für Betreiber bestimmt; die Anwendung muss Betriebssystem- und
 Datenbankzugriff schützen. Das Beispiel-Audit protokolliert Mandant, Token-Hash,
 Raum, Aktion und Buchungs-ID, aber keine verifizierte Betreiberidentität.
 
-Das Bearer-Token gehört ausschließlich in den JSON-Request-Body über HTTPS,
-nicht in URLs oder Kommandoargumente. Der Body enthält `token` (String),
+Für den JSON-Endpunkt gehört das Bearer-Token ausschließlich in den HTTPS-
+Request-Body, nicht in Query, Pfad oder Kommandoargumente. Die unten
+beschriebene Browser-Aktionsseite verwendet stattdessen einen privaten Link mit
+Token im URL-Fragment. Der Body enthält `token` (String),
 `starts_at` und `ends_at` (UTC-Epoch-Millisekunden), `request_key` (String),
 `customer_email` (String) und `units` (positive Ganzzahl). Unbekannte Felder,
 darunter eine übergebene Mandanten-ID, werden abgewiesen. Erfolg liefert `201`
@@ -209,14 +215,16 @@ Limits und TLS ist ein betreiberverwalteter Proxy nötig. Request-Bodies dürfen
 nicht protokolliert werden.
 
 Betreiber geben Tokens mit `issue_cancel_token` aus und übermitteln den
-Bearer-Wert vertraulich, niemals in URL, Kommandoargument oder Log. Tokens
+Bearer-Wert vertraulich. Nie in Query, Pfad, Kommandoargument oder Log ablegen.
+Für Browsernutzung nur den unten beschriebenen privaten Fragment-Link teilen.
+Tokens
 gelten 15 Minuten und sind einmal nutzbar. Tokenverbrauch, Stornierung, Outbox
 und Audit committen gemeinsam; Fehler rollen sie zurück. Der Projekteigentümer
 muss Handler und Berechtigungsgrenzen prüfen: Schema- und Signaturprüfung
 beweisen kein beliebiges Anwendungsverhalten. Die lokale CLI authentifiziert
 den Betreiber nicht und das Audit nennt ihn nicht. Live-Tests prüfen
 Mandantenfälschung, parallele Einlösung und Auditfehler auf MariaDB und
-PostgreSQL. Eine öffentliche Stornierungsoberfläche bleibt offen.
+PostgreSQL. Die öffentliche Aktionsseite unten bietet das Stornoformular.
 
 Das Beispiel bietet zusätzlich die Funktionen `issue_reschedule_token`,
 `reschedule_with_token` und `revoke_reschedule_token` für geprüfte Mandanten.
@@ -253,7 +261,8 @@ eine abgelehnte Änderung `409`, interne Fehler `503`. Antworten verwenden
 verbindender IP gilt je Prozess. Ein betreiberverwalteter Proxy muss TLS und
 gemeinsame Limits bereitstellen; Request-Bodies dürfen nicht geloggt werden.
 Tokens gelten 15 Minuten, sind einmalig und dürfen nur vertraulich übertragen
-werden, niemals in URL, Argument oder Log.
+werden. Nie in Query, Pfad, Kommandoargument oder Log ablegen; zur
+Browsernutzung nur den privaten Fragment-Link unten teilen.
 
 Tokenverbrauch, Umbuchung, Outbox und Audit committen gemeinsam; Fehler rollen
 sie zurück. Der Projekteigentümer muss Handler und Berechtigungen prüfen:
@@ -263,9 +272,39 @@ MariaDB/PostgreSQL prüfen gefälschte Ressourcen-IDs, parallele Einlösung und
 Audit-Rollback; Server-Tests prüfen Ausgabe und Einlösung.
 Der Live-Integrationstest prüft Buchung, Umbuchung, Stornierung und beide
 Feed-Transporte zusätzlich in Chromium mit aktiviertem JavaScript; die CI
-führt ihn auf MariaDB und PostgreSQL aus. Das prüft den Browser-HTTP-Pfad,
-aber keine öffentliche Buchungsoberfläche. Öffentliche Buchungs-UI und
-vollständiger Provider-Worker bleiben offen.
+führt ihn auf MariaDB und PostgreSQL aus. Die öffentliche Aktionsseite deckt
+den aktuellen manuellen UTC-Formularablauf ab; freie Terminwahl,
+Planverwaltungsoberfläche und vollständiger Provider-Worker bleiben offen.
+
+## Optionale öffentliche Aktionsseite
+
+Wenn mindestens eine der Einstellungen `public_booking`,
+`public_cancellation` oder `public_rescheduling` aktiviert ist, stellt der
+Server zusätzlich `GET /__zelyra/calendar/public` bereit. Die Seite zeigt nur
+Formulare für aktivierte Aktionen. Das Formular ruft den bestehenden
+JSON-Endpunkt auf, nachdem der Nutzer Start und Ende ausdrücklich als UTC-Wert
+mit abschließendem `Z` eingibt. Das Buchungsformular fragt außerdem E-Mail und
+Kapazitätseinheiten ab. Die Seite lädt keine Kundendatensätze und bietet keine
+Auswahl freier Termine. JavaScript ist erforderlich.
+
+Für einen privaten Aktionslink das ausgegebene Einmal-Token als URL-Fragment
+anhängen: `/__zelyra/calendar/public#booking=TOKEN`,
+`/__zelyra/calendar/public#cancellation=TOKEN` oder
+`/__zelyra/calendar/public#rescheduling=TOKEN`. Den Link nur vertraulich
+übermitteln. Das Fragment wird weder mit der HTTP-Anfrage noch als Referer
+gesendet; die Seite entfernt es nach dem Lesen aus dem aktuellen
+Browser-Verlaufseintrag. Das Token wird erst nach Formularabsendung im JSON-
+Request-Body gesendet und nach Erfolg aus der Seite entfernt. Die Seite nutzt
+eine strikte CSP, `no-store` und `no-referrer`. Die JSON-Endpunkte behalten ihre
+Ratenbegrenzung und müssen über TLS erreichbar sein; der Proxy darf keine
+Request-Bodies protokollieren.
+
+Chromium prüft erfolgreiche Buchung, Umbuchung und Stornierung über diese
+Formulare auf MariaDB und PostgreSQL. Die Abnahme gilt für den manuellen
+UTC-Formularablauf; sie umfasst keine Planverwaltung, freie Terminwahl oder
+authentifizierte Betreiberverwaltung für Tokens. Die Aktionsseite ist nicht
+standardmäßig aktiv und erscheint nur, wenn mindestens ein zugehöriger
+öffentlicher Endpunkt aktiviert ist.
 
 Das Beispiel bietet zusätzlich die Betreiberbefehle `issue_feed_token`,
 `issue_feed_subscription_token`, `list_feed_tokens` und `revoke_feed_token`.
@@ -338,8 +377,10 @@ Stornotoken bindet genau eine Buchung, läuft nach 15 Minuten ab und wird nur al
 SHA-256-Hash gespeichert. Verbrauch, Stornierung, Outbox und Audit erfolgen
 atomar; ein Fehler rollt die Transaktion zurück. Der Aufrufer muss
 Betreiberrechte und einen geprüften Mandanten durchsetzen; das Audit nennt
-keinen Betreiber. Separate Umbuchungstokens sind oben beschrieben. Rohe Tokens sind geheim und gehören weder in
-Kommandoargumente noch in URLs oder Logs. Betreiberbefehle `issue_cancel_token`
+keinen Betreiber. Separate Umbuchungstokens sind oben beschrieben. Rohe Tokens
+sind geheim und gehören weder in Kommandoargumente noch in Query, Pfad oder
+Logs. Für die Browseroberfläche nur den privaten Fragment-Link oben verwenden.
+Betreiberbefehle `issue_cancel_token`
 mit `[tenant_id, booking_id]`, `list_cancel_tokens` mit `[tenant_id]` und
 `revoke_cancel_token` mit `[tenant_id, token_id]` unterstützen Ausgabe und
 Widerruf auf der Beispieldatenbank. Die Ausgabe enthält `[token_id, bearer_token]`;

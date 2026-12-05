@@ -125,6 +125,52 @@ fn run_public_calendar_browser(
     )
 }
 
+fn run_public_calendar_ui_browser(
+    address: std::net::SocketAddr,
+    action: &str,
+    token: &str,
+    starts_at: i64,
+    ends_at: i64,
+) -> Option<serde_json::Value> {
+    if std::env::var("ZELYRA_CALENDAR_PUBLIC_BROWSER_E2E").as_deref() != Ok("1") {
+        return None;
+    }
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../editor/tests/calendar-public-ui-browser-e2e.mjs");
+    let mut child = Command::new("node")
+        .arg(script)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start Chromium public calendar UI acceptance");
+    serde_json::to_writer(
+        child.stdin.as_mut().expect("calendar UI test stdin"),
+        &serde_json::json!({
+            "base_url": format!("http://{address}"),
+            "action": action,
+            "token": token,
+            "starts_at": starts_at,
+            "ends_at": ends_at,
+        }),
+    )
+    .expect("write calendar UI acceptance input");
+    child.stdin.take();
+    let output = child
+        .wait_with_output()
+        .expect("wait for Chromium public calendar UI acceptance");
+    assert!(
+        output.status.success(),
+        "public calendar UI acceptance failed (action {action}): {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some(
+        serde_json::from_slice(&output.stdout)
+            .expect("calendar UI acceptance emits only a result summary"),
+    )
+}
+
 #[test]
 fn native_calendar_builtins_reach_the_cli_and_pure_backends() {
     let example = concat!(
@@ -2308,6 +2354,37 @@ fn public_booking_runs_through_cli_server_and_project_env() {
         )
         .unwrap();
         assert_eq!(cancelled["cancelled"], true);
+
+        let (_, ui_booking_token) = issue_token("issue_token", "[7,11]");
+        let ui_booking = run_public_calendar_ui_browser(
+            address,
+            "booking",
+            &ui_booking_token,
+            START + 2 * HOUR,
+            START + 3 * HOUR,
+        )
+        .expect("public calendar UI booking acceptance is enabled");
+        let ui_booking_id = ui_booking["booking_id"]
+            .as_i64()
+            .filter(|id| *id > 0)
+            .expect("UI-created booking has an ID");
+        let (_, ui_reschedule_token) =
+            issue_token("issue_reschedule_token", &format!("[7,{ui_booking_id}]"));
+        let ui_rescheduled = run_public_calendar_ui_browser(
+            address,
+            "rescheduling",
+            &ui_reschedule_token,
+            START + 3 * HOUR,
+            START + 4 * HOUR,
+        )
+        .unwrap();
+        assert_eq!(ui_rescheduled["rescheduled"], true);
+        let (_, ui_cancel_token) =
+            issue_token("issue_cancel_token", &format!("[7,{ui_booking_id}]"));
+        let ui_cancelled =
+            run_public_calendar_ui_browser(address, "cancellation", &ui_cancel_token, 0, 0)
+                .unwrap();
+        assert_eq!(ui_cancelled["cancelled"], true);
     }
     drop(server);
     fs::remove_dir_all(directory).unwrap();
