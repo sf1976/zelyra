@@ -2130,9 +2130,9 @@ mod tests {
         assert_eq!(feed_app.dispatch(&too_wide).status, 400);
         let rows = (0..1001).map(|id| {
             let key = format!("{:x}", Sha256::digest(format!("feed-limit-{id}").as_bytes()));
-            format!("(7,11,'2024-01-01 03:00:00','2024-01-01 03:30:00',1,'private@example.test','Confirmed','{key}','feed-limit')")
+            format!("(7,11,'2024-01-01 03:00:00','2024-01-01 03:30:00',1,'private@example.test','calendar@example.test','Confirmed','{key}','feed-limit')")
         }).collect::<Vec<_>>().join(",");
-        apply(&format!("INSERT INTO booking_events (tenant_id, room_id, starts_at, ends_at, units, customer_email, status, request_key_hash, request_hash) VALUES {rows}"));
+        apply(&format!("INSERT INTO booking_events (tenant_id, room_id, starts_at, ends_at, units, customer_email, organizer_email, status, request_key_hash, request_hash) VALUES {rows}"));
         assert_eq!(feed_app.dispatch(&make_feed(&feed_token)).status, 503);
         apply("DELETE FROM booking_events WHERE tenant_id = 7 AND request_hash = 'feed-limit'");
         let denied = zelyra_runtime::execute_api_function_with_capabilities_and_policies(
