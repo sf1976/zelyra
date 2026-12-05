@@ -71,6 +71,13 @@ Er enthält kein Secret, ändert keine Produktionsbefehle und benötigt die
 Wegwerfdatenbank und die festgelegten Playwright-Abhängigkeiten unter `editor`.
 Die CI setzt ihn für beide Datenbank-Backends.
 
+`ZELYRA_CALENDAR_PUBLIC_BROWSER_E2E` ist ein separater Testschalter in der
+Prozessumgebung. Standardmäßig ist er deaktiviert; genau `1` aktiviert
+Chromium-Aufrufe der öffentlichen Buchungs-, Umbuchungs-, Feed- und
+Stornierungsrouten im ignorierten Live-Kalenderintegrationstest. Tokens
+werden dem Testprozess über eine Pipe übergeben und nur in JSON-Request-Bodies
+gesendet. Die CI setzt den Schalter für beide Datenbank-Backends.
+
 ## Projektweite `.env`-Unterstützung der CLI
 
 `zelyra init` legt eine geschützte, zunächst leere `.env`, eine

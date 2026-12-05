@@ -255,6 +255,10 @@ boundaries: schema/signature validation is not a behavior proof. Operator CLI
 commands do not authenticate the operator, and the audit does not identify one.
 MariaDB/PostgreSQL dispatch tests cover forged resource IDs, parallel use and
 audit rollback; real-server tests cover operator issuance and redemption.
+The live integration test additionally exercises booking, rescheduling,
+cancellation and the feed from Chromium with JavaScript enabled; CI runs it on
+both MariaDB and PostgreSQL. This verifies the browser HTTP path, not a public
+booking interface. The public UI and complete provider worker remain open.
 
 The example also provides `issue_feed_token`, `list_feed_tokens` and
 `revoke_feed_token` operator tasks. They issue resource-bound, reusable bearer

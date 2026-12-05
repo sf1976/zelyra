@@ -2,7 +2,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::{Arc, Barrier},
     thread,
 };
@@ -81,6 +81,48 @@ fn run(arguments: &[&str]) -> Output {
 }
 fn temporary_directory(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("zelyra-calendar-{}-{name}", std::process::id()))
+}
+
+fn run_public_calendar_browser(
+    address: std::net::SocketAddr,
+    action: &str,
+    body: serde_json::Value,
+) -> Option<serde_json::Value> {
+    if std::env::var("ZELYRA_CALENDAR_PUBLIC_BROWSER_E2E").as_deref() != Ok("1") {
+        return None;
+    }
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../editor/tests/calendar-public-api-browser-e2e.mjs");
+    let mut child = Command::new("node")
+        .arg(script)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start Chromium public calendar acceptance");
+    serde_json::to_writer(
+        child.stdin.as_mut().expect("browser test stdin"),
+        &serde_json::json!({
+            "base_url": format!("http://{address}"),
+            "action": action,
+            "body": body,
+        }),
+    )
+    .expect("write browser acceptance input");
+    child.stdin.take();
+    let output = child
+        .wait_with_output()
+        .expect("wait for Chromium public calendar acceptance");
+    assert!(
+        output.status.success(),
+        "public calendar browser acceptance failed (action {action}): {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some(
+        serde_json::from_slice(&output.stdout)
+            .expect("browser acceptance emits only a result summary"),
+    )
 }
 
 #[test]
@@ -2187,6 +2229,86 @@ fn public_booking_runs_through_cli_server_and_project_env() {
         .read_to_string(&mut revoked_response)
         .unwrap();
     assert!(revoked_response.starts_with("HTTP/1.1 404 "));
+
+    if std::env::var("ZELYRA_CALENDAR_PUBLIC_BROWSER_E2E").as_deref() == Ok("1") {
+        let issue_token = |task: &str, args: &str| {
+            let output = Command::new(binary())
+                .args(["task", "run", entry.to_str().unwrap(), task, "--args", args])
+                .env_remove("ZELYRA_DATABASE_MAIN_URL")
+                .env_remove("DATABASE_URL")
+                .env_remove("ZELYRA_FEATURE_API")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "issue {task} for browser acceptance: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| serde_json::from_str::<(i64, String)>(line).ok())
+                .find(|(id, value)| *id > 0 && value.len() == 72)
+                .unwrap_or_else(|| panic!("issue {task} did not return a bearer token"))
+        };
+
+        let (_, browser_booking_token) = issue_token("issue_token", "[7,11]");
+        let browser_booking = run_public_calendar_browser(
+            address,
+            "book",
+            serde_json::json!({
+                "token": browser_booking_token,
+                "starts_at": START,
+                "ends_at": START + HOUR,
+                "request_key": "public-browser-acceptance",
+                "customer_email": "browser-private@example.test",
+                "units": 1,
+            }),
+        )
+        .expect("public calendar browser acceptance is enabled");
+        let browser_booking_id = browser_booking["booking_id"]
+            .as_i64()
+            .filter(|id| *id > 0)
+            .expect("browser-created booking has an ID");
+        let (_, browser_reschedule_token) = issue_token(
+            "issue_reschedule_token",
+            &format!("[7,{browser_booking_id}]"),
+        );
+        let (_, browser_feed_token) = issue_token("issue_feed_token", "[7,11]");
+        let (_, browser_cancel_token) =
+            issue_token("issue_cancel_token", &format!("[7,{browser_booking_id}]"));
+
+        let rescheduled = run_public_calendar_browser(
+            address,
+            "reschedule",
+            serde_json::json!({
+                "token": browser_reschedule_token,
+                "starts_at": START + HOUR,
+                "ends_at": START + 2 * HOUR,
+            }),
+        )
+        .unwrap();
+        assert_eq!(rescheduled["rescheduled"], true);
+
+        let feed = run_public_calendar_browser(
+            address,
+            "feed",
+            serde_json::json!({
+                "token": browser_feed_token,
+                "starts_at": START,
+                "ends_at": START + 4 * HOUR,
+            }),
+        )
+        .unwrap();
+        assert_eq!(feed["event_count"].as_u64(), Some(1));
+
+        let cancelled = run_public_calendar_browser(
+            address,
+            "cancel",
+            serde_json::json!({ "token": browser_cancel_token }),
+        )
+        .unwrap();
+        assert_eq!(cancelled["cancelled"], true);
+    }
     drop(server);
     fs::remove_dir_all(directory).unwrap();
 }

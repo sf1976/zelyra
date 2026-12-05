@@ -64,6 +64,12 @@ the ignored live calendar-view test. It contains no secret, does not alter
 production commands, and requires the disposable test database and the locked
 `editor` Playwright dependencies. CI sets it for both database backends.
 
+`ZELYRA_CALENDAR_PUBLIC_BROWSER_E2E` is a separate test-only process flag. It
+defaults to disabled; exactly `1` enables Chromium requests to the public
+booking, rescheduling, feed, and cancellation routes in the ignored live
+calendar integration test. Tokens are piped to the test process and sent only
+in JSON request bodies. CI sets it for both database backends.
+
 ## Project-wide CLI `.env` support
 
 `zelyra init` creates a protected, initially empty `.env`, a placeholder-only

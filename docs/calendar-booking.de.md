@@ -259,6 +259,10 @@ Schema- und Signaturprüfung beweisen kein Verhalten. Lokale Betreiberbefehle
 authentifizieren niemanden; das Audit nennt keinen Betreiber. Dispatch-Tests auf
 MariaDB/PostgreSQL prüfen gefälschte Ressourcen-IDs, parallele Einlösung und
 Audit-Rollback; Server-Tests prüfen Ausgabe und Einlösung.
+Der Live-Integrationstest prüft Buchung, Umbuchung, Stornierung und Feed
+zusätzlich in Chromium mit aktiviertem JavaScript; die CI führt ihn auf
+MariaDB und PostgreSQL aus. Das prüft den Browser-HTTP-Pfad, aber keine
+öffentliche Buchungsoberfläche. Öffentliche UI und vollständiger Provider-Worker bleiben offen.
 
 Das Beispiel bietet zusätzlich die Betreiberbefehle `issue_feed_token`,
 `list_feed_tokens` und `revoke_feed_token`. Sie geben ressourcengebundene,
