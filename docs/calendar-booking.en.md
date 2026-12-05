@@ -99,8 +99,12 @@ booking link is shown once, while list responses contain no bearer values.
 Issuance and revocation commit with both booking-token and verified-operator
 audit rows; missing audit evidence rolls the operation back. Browser/server
 acceptance covers authorization, tenant scope, one-time display, revocation,
-and audit-failure rollback on both databases. Cancellation, rescheduling and
-feed-token operations still use the example's local operator tasks.
+and audit-failure rollback on both databases. The same manager issues and
+revokes cancellation, rescheduling and feed tokens, including 15-minute feed
+request tokens and 30-day subscriptions. All four token families are tenant-
+scoped, audited with the verified operator, and covered by live Chromium
+acceptance on both databases. Existing local operator tasks remain available
+for trusted embedding callers.
 
 All code paths that create reservations must use the same resource-row lock.
 Writers that bypass this application and issue direct SQL are outside this
@@ -186,8 +190,9 @@ also run in Chromium on both databases. A server-rendered public action page
 provides a resource-local date and duration picker for booking plus cancellation
 and rescheduling forms. Chromium checks the slot picker and submits all three
 forms on both databases. Rescheduling still uses explicit UTC intervals.
-Schedule administration and booking-token issuance/revocation are authenticated.
-Cancellation, rescheduling and feed-token operations remain local to the example.
+Schedule administration and issue/revoke operations for booking, cancellation,
+rescheduling and feed tokens are authenticated and audited with the verified
+operator. Local operator tasks remain available for embedding callers.
 
 ## Optional public booking endpoint
 
@@ -264,8 +269,8 @@ use, share only the private fragment link described below. The token is
 valid for 15 minutes and is single-use. The token, cancellation, outbox, and
 audit commit together; failures roll them back. The owner must review the
 example handler and permission boundaries: matching the checked schema and
-signature does not prove arbitrary application code. The local operator CLI is
-not authentication, and the audit does not identify an operator. Live tests
+signature does not prove arbitrary application code. The authenticated manager records issue/revoke actions with the verified
+operator. Separate local operator CLI tasks do not authenticate their caller. Live tests
 cover tenant forgery, simultaneous redemption and audit failure on MariaDB and
 PostgreSQL. The public action page below provides the cancellation form.
 
@@ -280,9 +285,11 @@ Existing databases from earlier unreleased example revisions need a reviewed
 migration for the new required `booking_reschedule_tokens.room_id` column;
 previous unbound tokens must not be silently upgraded. The caller must enforce
 operator permissions and provide the verified tenant; the audit does not
-identify an operator. The operator commands `issue_reschedule_token [tenant_id, booking_id]`,
-`list_reschedule_tokens [tenant_id]` and `revoke_reschedule_token [tenant_id,
-token_id]` use the same `task run ... --args` syntax as cancellation. Issuance
+identify an operator. The authenticated manager also issues and revokes rescheduling tokens with
+verified-operator audit. The operator commands `issue_reschedule_token
+[tenant_id, booking_id]`, `list_reschedule_tokens [tenant_id]` and
+`revoke_reschedule_token [tenant_id, token_id]` remain available to trusted
+embedding callers. Issuance
 prints `[token_id, bearer_token]`; protect stdout and transmit the bearer only
 privately. Listing returns at most 200 recent entries without bearer values or
 hashes, and revocation uses the ID. Local commands do not authenticate the
@@ -306,18 +313,19 @@ arguments or logs; for browser use, share only the private fragment link below.
 
 Token consumption, rescheduling, outbox and audit commit together; failures
 roll them back. The project owner must review the handler and permission
-boundaries: schema/signature validation is not a behavior proof. Operator CLI
-commands do not authenticate the operator, and the audit does not identify one.
+boundaries: schema/signature validation is not a behavior proof. The authenticated manager uses the verified operator ID for issue/revoke audit
+across all token families. Separate local operator CLI tasks do not authenticate
+their caller.
 MariaDB/PostgreSQL dispatch tests cover forged resource IDs, parallel use and
 audit rollback; real-server tests cover operator issuance and redemption.
 The live integration test exercises booking, rescheduling, cancellation and
 both feed transports from Chromium with JavaScript enabled; CI runs it on both
 MariaDB and PostgreSQL. The slot API and browser picker are also accepted on
 both databases, including local time-zone schedules, date exceptions, consumed
-tokens, and stale-suggestion invalidation. Authenticated management now covers
-booking-token issuance and revocation. Cancellation, rescheduling and feed-token
-administration remain local; custom notification templates and a complete
-provider worker remain open.
+tokens, and stale-suggestion invalidation. Authenticated management covers
+issue/revoke for booking, cancellation, rescheduling and feed tokens, with
+verified-operator audit on both databases. Custom notification templates and a
+complete provider worker remain open.
 
 ## Optional public action page
 
@@ -361,8 +369,8 @@ that poll a GET subscription URL. Both can be revoked early. Use the same
 `[tenant_id, token_id]` task arguments as booking tokens. Issuance prints
 `[token_id, bearer_token]`; protect stdout and transmit the bearer privately.
 Listing returns at most 200 recent entries without bearer values or hashes;
-revocation uses the ID. The local CLI does not authenticate the operator and
-the audit does not identify one. Audit failure rolls back issuance or
+revocation uses the ID. The authenticated manager records feed-token issue/revoke with the verified
+operator. Local CLI tasks remain available to trusted embedding callers. Audit failure rolls back issuance or
 revocation. The token table grants no booking or management access by itself;
 the optional public feed endpoint is described below.
 
@@ -417,9 +425,9 @@ token hash. The example also provides trusted-tenant `issue_cancel_token`,
 `cancel_with_token`, and `revoke_cancel_token` building blocks. Cancellation
 tokens bind one booking, expire after 15 minutes, store only a SHA-256 hash,
 and are consumed atomically with the cancellation, outbox, and audit. Failed
-cancellation or audit rolls back the transaction. The caller must enforce
-operator authorization and provide a verified tenant; the audit does not
-identify the operator. Separate rescheduling tokens are described above. Raw
+cancellation or audit rolls back the transaction. The authenticated manager wraps issue/revoke with verified-operator audit.
+Direct calls and local CLI tasks still require caller-enforced permissions and
+a verified tenant; their audit does not identify the operator. Separate rescheduling tokens are described above. Raw
 tokens are secrets and must not be put in command arguments, URL queries,
 paths, or logs. For the browser action page, use only a private fragment link.
 Operator commands `issue_cancel_token`
@@ -457,7 +465,7 @@ generic default message and requires an external scheduler.
 The platform has a tenant-authorized native calendar view and authenticated
 weekly/date schedule management. Optional routes provide public booking with
 token-scoped free-slot suggestions, cancellation, time-only rescheduling, and a
-bounded iCalendar feed. Authenticated management covers booking-token issuance
-and revocation; cancellation, rescheduling and feed-token administration remain
-local. Custom templates, complete provider synchronization, broader browser
+bounded iCalendar feed. Authenticated management covers issue/revoke for
+booking, cancellation, rescheduling and feed tokens, with verified-operator
+audit. Custom templates, complete provider synchronization, broader browser
 acceptance, and upgrade review remain release-gate requirements.

@@ -297,11 +297,10 @@ jetzt `calendar.manage`, verifizierten Sitzungsmandanten und Betreiber-ID sowie
 transaktionales Plan-Audit. Chromium-/Serverabnahme deckt die Oberfläche auf
 MariaDB und PostgreSQL ab, einschließlich verweigerter Berechtigungen,
 Mandantenisolation, Konfliktregeln und Audit-Rollback. Das Kalender-Release-Gate
-bleibt wegen authentifizierter Verwaltung von Storno-/Umbuchungs-/Feed-Tokens,
-eigener Nachrichtenvorlagen, vollständiger Providersynchronisierung mit
-Retry/Abgleich sowie breiterer Abnahme offen. Ausgabe und Widerruf von
-Buchungstokens verwenden jetzt eine authentifizierte Verwaltung mit
-transaktionalem Betreiber-Audit. Die Laufzeit enthält begrenzte
+bleibt wegen eigener Nachrichtenvorlagen, vollständiger Providersynchronisierung
+mit Retry/Abgleich sowie breiterer Abnahme offen. Eine authentifizierte
+Verwaltung gibt Buchungs-, Storno-, Umbuchungs- und Feed-Tokens aus und widerruft
+sie mit transaktionalem Betreiber-Audit. Die Laufzeit enthält begrenzte
 Provider-Schreibadapter, aber keinen Provider-Worker. Die übrigen lokalen
 Tokenverwaltungsaufgaben des Beispiels authentifizieren keinen Betreiber. Siehe
 den [Kalenderplan](release-plans/1.9.7-calendar.de.md).
@@ -2969,9 +2968,8 @@ eine Buchung und verbrauchen das Token atomar mit Stornierung, Audit und Outbox.
 Betreiber können Stornotokens lokal ausgeben, auflisten und per ID widerrufen;
 die lokalen Befehle authentifizieren den Betreiber nicht. Eine serverseitige
 Aktionsseite bietet nun eine tokengebundene Terminauswahl für Buchungen sowie
-Storno- und Umbuchungsformulare. Ausgabe und Widerruf von Buchungstokens sind
-jetzt authentifiziert und auditiert; Storno-, Umbuchungs- und Feed-Tokens
-benötigen weiterhin eine solche Verwaltungsoberfläche. Umbuchungen verwenden
+Storno- und Umbuchungsformulare. Ausgabe und Widerruf aller Tokenfamilien sind
+authentifiziert und auditiert. Umbuchungen verwenden
 weiter manuelle UTC-Eingaben. Direkte
 Feed-Abonnements nutzen eine GET-URL
 mit einem separat ausgegebenen, widerrufbaren 30-Tage-Token.

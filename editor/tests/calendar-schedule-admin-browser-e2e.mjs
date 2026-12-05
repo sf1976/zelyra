@@ -4,7 +4,7 @@ import { chromium } from "playwright";
 
 const input = JSON.parse(readFileSync(0, "utf8"));
 assert.match(input.base_url, /^http:\/\/127\.0\.0\.1:\d+$/);
-assert.ok(["acceptance", "denied", "audit_failure", "tokens", "token_audit_failure"].includes(input.mode));
+assert.ok(["acceptance", "denied", "audit_failure", "tokens", "token_audit_failure", "cancel_token_audit_failure"].includes(input.mode));
 
 const bundled = chromium.executablePath();
 const browser = await chromium.launch({
@@ -46,6 +46,7 @@ try {
     assert.equal(response.status(), 200, "the permitted token manager should load");
     assert.match(response.headers()["cache-control"] ?? "", /no-store/i);
     await page.waitForFunction(() => document.querySelectorAll("#token-room-id option").length > 0);
+    await page.waitForFunction(() => document.querySelectorAll("#token-booking-id option").length > 0);
     await page.selectOption("#token-room-id", "11");
     const initial = await page.evaluate(async () => {
       const response = await fetch("/__zelyra/calendar/manage/tokens/data?tenant_id=7", {
@@ -54,31 +55,52 @@ try {
       return { status: response.status, text: await response.text() };
     });
     assert.equal(initial.status, 200, `token list failed: ${initial.text}`);
-    await page.getByRole("button", { name: "Issue booking link" }).click();
-    await page.getByText(/Booking token \d+ issued/).waitFor();
-    const issuedStatus = (await page.locator("#token-status").textContent()).trim();
-    const tokenId = Number(/^Booking token (\d+) issued/.exec(issuedStatus)?.[1]);
-    assert.ok(Number.isSafeInteger(tokenId) && tokenId > 0);
-    const privateLink = await page.locator("#issued-token-link").inputValue();
-    const token = /#booking=([A-Za-z0-9-]{72})$/.exec(privateLink)?.[1];
-    assert.ok(token, "the bearer should be returned once in a private URL fragment");
-    assert.ok(!page.url().includes(token), "the bearer must stay out of the page URL");
-    assert.ok(seenUrls.every((url) => !url.includes(token)), "the bearer must stay out of request URLs");
-    const listed = await page.evaluate(async () => {
-      const response = await fetch("/__zelyra/calendar/manage/tokens/data?tenant_id=7", {
-        cache: "no-store", credentials: "same-origin",
+    const data = JSON.parse(initial.text);
+    const bookingId = String(data.bookings[0]?.id ?? "");
+    assert.match(bookingId, /^[1-9]\d*$/, "the manager must list a tenant-confirmed booking for action tokens");
+
+    const issued = [];
+    const bearerValues = [];
+    async function issueAndRevoke(selection, family) {
+      await page.selectOption("#token-kind", selection);
+      if (family === "booking" || family === "feed") await page.selectOption("#token-room-id", "11");
+      else await page.selectOption("#token-booking-id", bookingId);
+      await page.getByRole("button", { name: "Issue token" }).click();
+      await page.waitForFunction(() => /token \d+ issued\./i.test(document.querySelector("#token-status").textContent));
+      const issuedStatus = (await page.locator("#token-status").textContent()).trim();
+      const tokenId = Number(/token (\d+) issued\./i.exec(issuedStatus)?.[1]);
+      assert.ok(Number.isSafeInteger(tokenId) && tokenId > 0, `unexpected issue status: ${issuedStatus}`);
+      const privateValue = await page.locator("#issued-token-link").inputValue();
+      const token = family === "feed"
+        ? (/^[A-Za-z0-9-]{72}$/.test(privateValue) ? privateValue : null)
+        : (new RegExp(`#${selection}=([A-Za-z0-9-]{72})$`).exec(privateValue)?.[1] ?? null);
+      assert.ok(token, `${selection} bearer should be returned once in a private value`);
+      assert.ok(!page.url().includes(token), "the bearer must stay out of the page URL");
+      assert.ok(seenUrls.every((url) => !url.includes(token)), "the bearer must stay out of request URLs");
+      const listed = await page.evaluate(async () => {
+        const response = await fetch("/__zelyra/calendar/manage/tokens/data?tenant_id=7", {
+          cache: "no-store", credentials: "same-origin",
+        });
+        return { status: response.status, text: await response.text() };
       });
-      return { status: response.status, text: await response.text() };
-    });
-    assert.equal(listed.status, 200);
-    assert.ok(!listed.text.includes(token), "token listings must never return bearer values");
-    const row = page.locator("#booking-tokens tr").first();
-    await page.waitForFunction(() => document.querySelectorAll("#booking-tokens tr").length > 0);
-    assert.equal((await row.locator("td").nth(0).textContent()).trim(), String(tokenId), `unexpected token row: ${await row.innerText()}`);
-    await row.getByRole("button", { name: "Revoke" }).click();
-    await page.getByText(`Booking token ${tokenId} revoked.`).waitFor();
-    await row.getByText("Revoked").waitFor();
-    assert.equal(await page.locator("#issued-token-link").inputValue(), "", "revocation should clear the one-time secret");
+      assert.equal(listed.status, 200);
+      assert.ok(!listed.text.includes(token), "token listings must never return bearer values");
+      const row = page.locator(`#managed-tokens tr[data-token-kind="${family}"][data-token-id="${tokenId}"]`);
+      await row.waitFor();
+      await row.getByRole("button", { name: "Revoke" }).click();
+      await page.getByText(new RegExp(`${family} token ${tokenId} revoked\.`, "i")).waitFor();
+      await row.getByText("Revoked").waitFor();
+      assert.equal(await page.locator("#issued-token-link").inputValue(), "", "revocation should clear the one-time secret");
+      issued.push({ kind: family, id: tokenId });
+      bearerValues.push(token);
+      return tokenId;
+    }
+
+    await issueAndRevoke("booking", "booking");
+    await issueAndRevoke("cancellation", "cancellation");
+    await issueAndRevoke("rescheduling", "rescheduling");
+    await issueAndRevoke("feed_request", "feed");
+    await issueAndRevoke("feed_subscription", "feed");
     const finalList = await page.evaluate(async () => {
       const response = await fetch("/__zelyra/calendar/manage/tokens/data?tenant_id=7", {
         cache: "no-store", credentials: "same-origin",
@@ -86,23 +108,29 @@ try {
       return { status: response.status, text: await response.text() };
     });
     assert.equal(finalList.status, 200);
-    assert.ok(!finalList.text.includes(token));
+    for (const token of bearerValues) assert.ok(!finalList.text.includes(token));
     await context.close();
-    console.log(JSON.stringify({ status: "accepted", token_id: tokenId }));
-  } else if (input.mode === "token_audit_failure") {
+    console.log(JSON.stringify({ status: "accepted", issued }));
+  } else if (input.mode === "token_audit_failure" || input.mode === "cancel_token_audit_failure") {
     const { context, page } = await authenticatedPage(input.session);
     const response = await page.goto(`${input.base_url}/__zelyra/calendar/manage/tokens?tenant_id=7`);
     assert.equal(response.status(), 200);
-    const failed = await page.evaluate(async () => {
+    let payload = { action: "issue", token_kind: "booking", room_id: 11 };
+    if (input.mode === "cancel_token_audit_failure") {
+      await page.waitForFunction(() => document.querySelectorAll("#token-booking-id option").length > 0);
+      const bookingId = await page.locator("#token-booking-id option").first().getAttribute("value");
+      payload = { action: "issue", token_kind: "cancellation", booking_id: Number(bookingId) };
+    }
+    const failed = await page.evaluate(async (body) => {
       const response = await fetch("/__zelyra/calendar/manage/tokens/data?tenant_id=7", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ action: "issue", room_id: 11 }),
+        body: JSON.stringify(body),
         credentials: "same-origin",
         cache: "no-store",
       });
       return response.status;
-    });
+    }, payload);
     assert.equal(failed, 503, "a failed actor-audit write must roll back token issuance");
     await context.close();
     console.log(JSON.stringify({ status: failed }));

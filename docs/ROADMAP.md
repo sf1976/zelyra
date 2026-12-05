@@ -274,13 +274,12 @@ An authenticated weekly-rule/date-exception manager now uses `calendar.manage`,
 the verified session tenant and operator ID, and transactional schedule audit.
 Chromium/server acceptance covers the manager on MariaDB and PostgreSQL,
 including permission denial, tenant isolation, overlap rejection and audit
-rollback. Booking-token issuance and revocation now use a separate authenticated
-manager with transactional operator audit. The calendar release gate remains
-open for authenticated cancellation/rescheduling/feed-token management, custom
-notification templates, complete provider synchronization/retry/reconciliation,
-and broader acceptance. The runtime has bounded provider-write adapters, but no
-provider worker. Other example token-management tasks remain local and do not
-authenticate an operator. See the
+rollback. The authenticated manager issues and revokes booking, cancellation,
+rescheduling and feed tokens with transactional operator audit. The calendar
+release gate remains open for custom notification templates, complete provider
+synchronization/retry/reconciliation, and broader acceptance. The runtime has
+bounded provider-write adapters, but no provider worker. Existing local token
+tasks remain available to trusted embedding callers. See the
 [calendar plan](release-plans/1.9.7-calendar.en.md).
 
 ### Additional Binding 2.0.0 Gate: Project Initialization & Database Configuration
@@ -2855,9 +2854,9 @@ booking and atomically consume the token with cancellation, audit and outbox.
 Operators can issue, list and revoke cancellation tokens locally by ID; local
 commands do not authenticate the operator. A server-rendered action page now
 provides a token-bound slot picker for public booking plus cancellation and
-rescheduling forms. Booking-token issue/revoke is now authenticated and audited;
-cancellation, rescheduling and feed-token administration still need the same
-management surface.
+rescheduling forms. Authenticated, audited issue/revoke now covers booking,
+cancellation, rescheduling and feed tokens; local operator commands remain for
+trusted embedding callers.
 Rescheduling retains manual UTC input.
 Direct feed subscriptions use a GET URL with a separately issued, revocable
 30-day token.

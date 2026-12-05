@@ -115,6 +115,16 @@ table booking_feed_token_audit scoped by tenant_id: TenantId {
     created_at: Timestamp required default now
 }
 
+table booking_feed_token_admin_audit scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    actor_user_id: Id required
+    token: booking_feed_tokens required
+    room_id: Id required
+    action: String(24) required
+    created_at: Timestamp required default now
+}
+
 table booking_events scoped by tenant_id: TenantId {
     id: Id primary auto
     tenant_id: TenantId required
@@ -162,6 +172,16 @@ table booking_cancel_token_audit scoped by tenant_id: TenantId {
     created_at: Timestamp required default now
 }
 
+table booking_cancel_token_admin_audit scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    actor_user_id: Id required
+    token: booking_cancel_tokens required
+    booking_id: Id required
+    action: String(24) required
+    created_at: Timestamp required default now
+}
+
 // Management tokens authorize a single rescheduling of one confirmed booking.
 // This table is deliberately separate from resource-scoped booking tokens.
 table booking_reschedule_tokens scoped by tenant_id: TenantId {
@@ -180,6 +200,17 @@ table booking_reschedule_token_audit scoped by tenant_id: TenantId {
     tenant_id: TenantId required
     token_hash: String(64) required
     booking_id: Id required
+    action: String(24) required
+    created_at: Timestamp required default now
+}
+
+table booking_reschedule_token_admin_audit scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    actor_user_id: Id required
+    token: booking_reschedule_tokens required
+    booking_id: Id required
+    room_id: Id required
     action: String(24) required
     created_at: Timestamp required default now
 }
@@ -361,6 +392,203 @@ fn revoke_booking_token_by_id_for_actor(tenant_id: TenantId, actor_user_id: Id, 
         sql {
             INSERT INTO booking_token_admin_audit (tenant_id, actor_user_id, token_id, room_id, action)
             VALUES (:tenant_id, :actor_user_id, :token_id, :room_id, 'revoked')
+        }
+        return Ok(true)
+    }
+}
+
+fn issue_feed_token_for_actor(tenant_id: TenantId, actor_user_id: Id, room_id: Id, lifetime_ms: Int) -> Result<String, String>
+    uses Random, Clock, Database(read: [booking_rooms, booking_feed_tokens]),
+         Database(write: [booking_feed_tokens, booking_feed_token_audit, booking_feed_token_admin_audit])
+{
+    if lifetime_ms != 900000 && lifetime_ms != 2592000000 {
+        return Err("Feed token lifetime is not supported")
+    }
+    token = uuid_v4() + uuid_v4()
+    token_hash = hash_sha256(token)
+    issued_at = now()
+    mutable expires_at = issued_at
+    match timestamp_add_result(issued_at, duration_ms(lifetime_ms)) {
+        Err(message) => { return Err(message) }
+        Ok(deadline) => { expires_at = deadline }
+    }
+    transaction {
+        rooms = sql_decode<Id[]>(sql<Int[]> {
+            SELECT id FROM booking_rooms WHERE tenant_id = :tenant_id AND id = :room_id AND enabled = true FOR UPDATE
+        })
+        if len(rooms) != 1 { return Err("The resource is unavailable") }
+        sql {
+            INSERT INTO booking_feed_tokens (tenant_id, room_id, token_hash, expires_at, revoked)
+            VALUES (:tenant_id, :room_id, :token_hash, :expires_at, false)
+        }
+        sql {
+            INSERT INTO booking_feed_token_audit (tenant_id, token_hash, room_id, action)
+            VALUES (:tenant_id, :token_hash, :room_id, 'issued')
+        }
+        token_id = issued_feed_token_id(tenant_id, token_hash)
+        sql {
+            INSERT INTO booking_feed_token_admin_audit (tenant_id, actor_user_id, token_id, room_id, action)
+            VALUES (:tenant_id, :actor_user_id, :token_id, :room_id, 'issued')
+        }
+        return Ok(token)
+    }
+}
+
+fn revoke_feed_token_by_id_for_actor(tenant_id: TenantId, actor_user_id: Id, token_id: Id) -> Result<Bool, String>
+    uses Database(read: [booking_feed_tokens]),
+         Database(write: [booking_feed_tokens, booking_feed_token_audit, booking_feed_token_admin_audit])
+{
+    transaction {
+        rows = sql_decode<BookingFeedTokenSummary[]>(sql<Int[]> {
+            SELECT id, room_id, expires_at, revoked FROM booking_feed_tokens
+            WHERE tenant_id = :tenant_id AND id = :token_id FOR UPDATE
+        })
+        if len(rows) == 0 || rows[0].revoked { return Ok(false) }
+        token_hash = sql_decode<String>(sql<Int> {
+            SELECT token_hash FROM booking_feed_tokens WHERE tenant_id = :tenant_id AND id = :token_id
+        })
+        sql {
+            UPDATE booking_feed_tokens SET revoked = true
+            WHERE tenant_id = :tenant_id AND id = :token_id AND revoked = false
+        }
+        room_id = rows[0].room_id
+        sql {
+            INSERT INTO booking_feed_token_audit (tenant_id, token_hash, room_id, action)
+            VALUES (:tenant_id, :token_hash, :room_id, 'revoked')
+        }
+        sql {
+            INSERT INTO booking_feed_token_admin_audit (tenant_id, actor_user_id, token_id, room_id, action)
+            VALUES (:tenant_id, :actor_user_id, :token_id, :room_id, 'revoked')
+        }
+        return Ok(true)
+    }
+}
+
+fn issue_cancel_token_for_actor(tenant_id: TenantId, actor_user_id: Id, booking_id: Id) -> Result<String, String>
+    uses Random, Clock, Database(read: [booking_events, booking_cancel_tokens]),
+         Database(write: [booking_cancel_tokens, booking_cancel_token_audit, booking_cancel_token_admin_audit])
+{
+    token = uuid_v4() + uuid_v4()
+    token_hash = hash_sha256(token)
+    mutable expires_at = now()
+    match timestamp_add_result(expires_at, duration_ms(900000)) {
+        Err(message) => { return Err(message) }
+        Ok(deadline) => { expires_at = deadline }
+    }
+    transaction {
+        rows = sql_decode<BookingStatus[]>(sql<Int[]> {
+            SELECT status FROM booking_events WHERE tenant_id = :tenant_id AND id = :booking_id FOR UPDATE
+        })
+        if len(rows) != 1 || rows[0].status != "Confirmed" { return Err("The booking is unavailable") }
+        sql {
+            INSERT INTO booking_cancel_tokens (tenant_id, booking_id, token_hash, expires_at, consumed, revoked)
+            VALUES (:tenant_id, :booking_id, :token_hash, :expires_at, false, false)
+        }
+        sql {
+            INSERT INTO booking_cancel_token_audit (tenant_id, booking_id, token_hash, action)
+            VALUES (:tenant_id, :booking_id, :token_hash, 'issued')
+        }
+        token_id = issued_cancel_token_id(tenant_id, token_hash)
+        sql {
+            INSERT INTO booking_cancel_token_admin_audit (tenant_id, actor_user_id, token_id, booking_id, action)
+            VALUES (:tenant_id, :actor_user_id, :token_id, :booking_id, 'issued')
+        }
+        return Ok(token)
+    }
+}
+
+fn revoke_cancel_token_by_id_for_actor(tenant_id: TenantId, actor_user_id: Id, token_id: Id) -> Result<Bool, String>
+    uses Database(read: [booking_cancel_tokens]),
+         Database(write: [booking_cancel_tokens, booking_cancel_token_audit, booking_cancel_token_admin_audit])
+{
+    transaction {
+        rows = sql_decode<BookingCancelTokenSummary[]>(sql<Int[]> {
+            SELECT id, booking_id, expires_at, consumed, revoked FROM booking_cancel_tokens
+            WHERE tenant_id = :tenant_id AND id = :token_id FOR UPDATE
+        })
+        if len(rows) == 0 || rows[0].consumed || rows[0].revoked { return Ok(false) }
+        token_hash = sql_decode<String>(sql<Int> {
+            SELECT token_hash FROM booking_cancel_tokens WHERE tenant_id = :tenant_id AND id = :token_id
+        })
+        booking_id = rows[0].booking_id
+        sql {
+            UPDATE booking_cancel_tokens SET revoked = true
+            WHERE tenant_id = :tenant_id AND id = :token_id AND consumed = false AND revoked = false
+        }
+        sql {
+            INSERT INTO booking_cancel_token_audit (tenant_id, booking_id, token_hash, action)
+            VALUES (:tenant_id, :booking_id, :token_hash, 'revoked')
+        }
+        sql {
+            INSERT INTO booking_cancel_token_admin_audit (tenant_id, actor_user_id, token_id, booking_id, action)
+            VALUES (:tenant_id, :actor_user_id, :token_id, :booking_id, 'revoked')
+        }
+        return Ok(true)
+    }
+}
+
+fn issue_reschedule_token_for_actor(tenant_id: TenantId, actor_user_id: Id, booking_id: Id) -> Result<String, String>
+    uses Random, Clock, Database(read: [booking_events, booking_reschedule_tokens]),
+         Database(write: [booking_reschedule_tokens, booking_reschedule_token_audit, booking_reschedule_token_admin_audit])
+{
+    token = uuid_v4() + uuid_v4()
+    token_hash = hash_sha256(token)
+    mutable expires_at = now()
+    match timestamp_add_result(expires_at, duration_ms(900000)) {
+        Err(message) => { return Err(message) }
+        Ok(deadline) => { expires_at = deadline }
+    }
+    transaction {
+        rows = sql_decode<BookingResourceStatus[]>(sql<Int[]> {
+            SELECT room_id, status FROM booking_events WHERE tenant_id = :tenant_id AND id = :booking_id FOR UPDATE
+        })
+        if len(rows) != 1 || rows[0].status != "Confirmed" { return Err("The booking is unavailable") }
+        room_id = rows[0].room_id
+        sql {
+            INSERT INTO booking_reschedule_tokens (tenant_id, booking_id, room_id, token_hash, expires_at, consumed, revoked)
+            VALUES (:tenant_id, :booking_id, :room_id, :token_hash, :expires_at, false, false)
+        }
+        sql {
+            INSERT INTO booking_reschedule_token_audit (tenant_id, booking_id, token_hash, action)
+            VALUES (:tenant_id, :booking_id, :token_hash, 'issued')
+        }
+        token_id = issued_reschedule_token_id(tenant_id, token_hash)
+        sql {
+            INSERT INTO booking_reschedule_token_admin_audit (tenant_id, actor_user_id, token_id, booking_id, room_id, action)
+            VALUES (:tenant_id, :actor_user_id, :token_id, :booking_id, :room_id, 'issued')
+        }
+        return Ok(token)
+    }
+}
+
+fn revoke_reschedule_token_by_id_for_actor(tenant_id: TenantId, actor_user_id: Id, token_id: Id) -> Result<Bool, String>
+    uses Database(read: [booking_reschedule_tokens]),
+         Database(write: [booking_reschedule_tokens, booking_reschedule_token_audit, booking_reschedule_token_admin_audit])
+{
+    transaction {
+        rows = sql_decode<BookingRescheduleTokenSummary[]>(sql<Int[]> {
+            SELECT id, booking_id, expires_at, consumed, revoked FROM booking_reschedule_tokens
+            WHERE tenant_id = :tenant_id AND id = :token_id FOR UPDATE
+        })
+        if len(rows) == 0 || rows[0].consumed || rows[0].revoked { return Ok(false) }
+        token_hash = sql_decode<String>(sql<Int> {
+            SELECT token_hash FROM booking_reschedule_tokens WHERE tenant_id = :tenant_id AND id = :token_id
+        })
+        booking_id = rows[0].booking_id
+        room_id = sql_decode<Id>(sql<Int> {
+            SELECT room_id FROM booking_reschedule_tokens WHERE tenant_id = :tenant_id AND id = :token_id
+        })
+        sql {
+            UPDATE booking_reschedule_tokens SET revoked = true
+            WHERE tenant_id = :tenant_id AND id = :token_id AND consumed = false AND revoked = false
+        }
+        sql {
+            INSERT INTO booking_reschedule_token_audit (tenant_id, booking_id, token_hash, action)
+            VALUES (:tenant_id, :booking_id, :token_hash, 'revoked')
+        }
+        sql {
+            INSERT INTO booking_reschedule_token_admin_audit (tenant_id, actor_user_id, token_id, booking_id, room_id, action)
+            VALUES (:tenant_id, :actor_user_id, :token_id, :booking_id, :room_id, 'revoked')
         }
         return Ok(true)
     }

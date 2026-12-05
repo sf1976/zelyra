@@ -94,16 +94,16 @@ und schreibt verifizierten Betreiber, Mandant, Ressource und Änderung in
 Nachweis, wird auch die Planänderung zurückgerollt. Anfragen sind begrenzt und
 rate-limitiert. Die Browser-/Serverabnahme prüft Berechtigungsverweigerung,
 Mandantenisolation, Konfliktregeln, Audit und Rollback bei Auditfehlern auf
-MariaDB und PostgreSQL. Die verlinkte Buchungstoken-Verwaltung unter
-`GET /__zelyra/calendar/manage/tokens` gibt Buchungstokens ausschließlich für
-den verifizierten Mandanten aus und widerruft sie; sie erfordert
-`calendar.manage`. Den rohen Buchungslink zeigt sie nur einmal, Listen enthalten
-keine Bearer-Werte. Ausgabe und Widerruf werden gemeinsam mit dem Buchungs-
-Token-Audit und dem Audit des verifizierten Betreibers gespeichert; fehlt ein
-Auditnachweis, wird der Vorgang zurückgerollt. Browser-/Serverabnahme prüft
-Berechtigung, Mandantentrennung, einmalige Anzeige, Widerruf und Audit-Rollback
-auf beiden Datenbanken. Storno-, Umbuchungs- und Feed-Tokens verwenden weiterhin
-die lokalen Betreiberaufgaben des Beispiels.
+MariaDB und PostgreSQL. Die verlinkte Tokenverwaltung unter
+`GET /__zelyra/calendar/manage/tokens` gibt Buchungs-, Storno-, Umbuchungs- und
+Feed-Tokens ausschließlich für den verifizierten Mandanten aus und widerruft
+sie; sie erfordert `calendar.manage`. Den rohen Aktionslink oder Feed-Bearer
+zeigt sie nur einmal, Listen enthalten keine Bearer-Werte. Ausgabe und Widerruf
+werden gemeinsam mit dem jeweiligen Token-Audit und dem Audit des verifizierten
+Betreibers gespeichert; fehlt ein Auditnachweis, wird der Vorgang
+zurückgerollt. Browser-/Serverabnahme prüft Berechtigung, Mandantentrennung,
+einmalige Anzeige, Widerruf und Audit-Rollback auf beiden Datenbanken. Lokale
+Betreiberaufgaben bleiben für vertrauenswürdige Embedding-Aufrufer verfügbar.
 
 ## Mit einer Wegwerfdatenbank ausführen
 
@@ -186,8 +186,10 @@ beiden Datenbanken. Eine öffentliche Aktionsseite bietet für Buchungen eine
 Auswahl aus lokalem Datum und Dauer sowie Formulare für Storno und Umbuchung.
 Chromium prüft die Terminauswahl und übermittelt alle drei Formulare auf beiden
 Datenbanken. Umbuchungen verwenden weiterhin ausdrückliche UTC-Zeitfenster.
-Die Planverwaltung ist authentifiziert; Betreiber verwalten Aktionstokens
-weiterhin nur über lokale Beispielaufgaben.
+Die Planverwaltung und Ausgabe/Widerruf von Buchungs-, Storno-, Umbuchungs-
+und Feed-Tokens sind authentifiziert und werden mit der verifizierten
+Betreiber-ID auditiert. Lokale Betreiberaufgaben bleiben für vertrauenswürdige
+Embedding-Aufrufer verfügbar.
 
 ## Optionaler öffentlicher Buchungsendpunkt
 
@@ -270,8 +272,9 @@ Tokens
 gelten 15 Minuten und sind einmal nutzbar. Tokenverbrauch, Stornierung, Outbox
 und Audit committen gemeinsam; Fehler rollen sie zurück. Der Projekteigentümer
 muss Handler und Berechtigungsgrenzen prüfen: Schema- und Signaturprüfung
-beweisen kein beliebiges Anwendungsverhalten. Die lokale CLI authentifiziert
-den Betreiber nicht und das Audit nennt ihn nicht. Live-Tests prüfen
+beweisen kein beliebiges Anwendungsverhalten. Die authentifizierte Verwaltung auditiert Token-Ausgabe und -Widerruf mit der
+verifizierten Betreiber-ID. Getrennte lokale CLI-Aufgaben authentifizieren
+ihren Aufrufer nicht. Live-Tests prüfen
 Mandantenfälschung, parallele Einlösung und Auditfehler auf MariaDB und
 PostgreSQL. Die öffentliche Aktionsseite unten bietet das Stornoformular.
 
@@ -286,8 +289,10 @@ auf dieser Ressource liegt; ein Ressourcenwechsel erfordert einen berechtigten
 Betreiber und ein neues Token. Datenbanken älterer unveröffentlichter
 Beispielrevisionen benötigen eine geprüfte Migration der neuen Pflichtspalte
 `booking_reschedule_tokens.room_id`; alte ungebundene Tokens dürfen nicht still
-übernommen werden. Der Aufrufer muss Betreiberrechte und geprüften
-Mandanten erzwingen; das Audit nennt keinen Betreiber. Die Betreiberbefehle `issue_reschedule_token [tenant_id, booking_id]`,
+übernommen werden. Die authentifizierte Tokenverwaltung auditiert Ausgabe und Widerruf mit der
+verifizierten Betreiber-ID. Direkte Funktionsaufrufe und lokale CLI-Befehle
+benötigen weiterhin eine Berechtigungsprüfung und einen geprüften Mandanten.
+Die Betreiberbefehle `issue_reschedule_token [tenant_id, booking_id]`,
 `list_reschedule_tokens [tenant_id]` und `revoke_reschedule_token [tenant_id,
 token_id]` verwenden dieselbe `task run ... --args`-Syntax wie bei der
 Stornierung. Die Ausgabe enthält `[token_id, bearer_token]`; stdout ist zu
@@ -324,8 +329,8 @@ Feed-Transporte zusätzlich in Chromium mit aktiviertem JavaScript; die CI
 führt ihn auf MariaDB und PostgreSQL aus. Slot-API und Terminauswahl im Browser
 sind ebenfalls auf beiden Datenbanken abgenommen, einschließlich lokaler
 Zeitzonenpläne, Datums-Ausnahmen, verbrauchter Tokens und verworfener veralteter
-Vorschläge. Authentifizierte Verwaltung umfasst jetzt Ausgabe und Widerruf von
-Buchungstokens. Storno-, Umbuchungs- und Feed-Tokens bleiben lokal; eigene
+Vorschläge. Authentifizierte Verwaltung umfasst Ausgabe und Widerruf aller vier
+Tokenfamilien mit verifiziertem Betreiber-Audit auf beiden Datenbanken. Eigene
 Benachrichtigungsvorlagen und ein vollständiger Provider-Worker bleiben offen.
 
 ## Optionale öffentliche Aktionsseite
@@ -373,8 +378,9 @@ Task-Argumente entsprechen mit
 Buchungstokens. Die Ausgabe enthält `[token_id, bearer_token]`; stdout ist zu
 schützen und der Bearer vertraulich zu übertragen. Die Liste zeigt maximal 200
 aktuelle Einträge ohne Bearer-Werte oder Hashes; der Widerruf nutzt die ID.
-Die lokale CLI authentifiziert den Betreiber nicht, und das Audit nennt ihn
-nicht. Auditfehler rollen Ausgabe oder Widerruf zurück. Die Token-Tabelle
+Die authentifizierte Verwaltung auditiert Feed-Token-Ausgabe und -Widerruf mit
+der verifizierten Betreiber-ID; lokale CLI-Aufgaben authentifizieren ihren
+Aufrufer nicht. Auditfehler rollen Ausgabe oder Widerruf zurück. Die Token-Tabelle
 verleiht selbst keine Buchungs- oder Verwaltungsrechte; der optionale öffentliche Feed-Endpunkt ist unten beschrieben.
 
 ## Optionaler öffentlicher Feed
@@ -409,8 +415,9 @@ wie ein Passwort und deaktiviere das Logging des Request-Ziels. `no-store` und
 nicht Server-Logs. `issue_feed_token` läuft nach 15 Minuten ab;
 `issue_feed_subscription_token` gilt 30 Tage für Kalenderabonnements.
 Chromium prüft den direkten Aufruf und den Feed-Download auf
-MariaDB und PostgreSQL. Lokale Betreiberbefehle authentifizieren niemanden;
-das Audit nennt keinen Betreiber. Der Projekteigentümer muss Schema,
+MariaDB und PostgreSQL. Die authentifizierte Verwaltung speichert Token-Ausgabe und -Widerruf mit der
+verifizierten Betreiber-ID. Lokale Betreiberbefehle authentifizieren ihren
+Aufrufer weiterhin nicht. Der Projekteigentümer muss Schema,
 Berechtigungen und Transport prüfen.
 
 ## Grenzen

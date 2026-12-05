@@ -432,7 +432,7 @@ impl CalendarFixture {
         zelyra_database::execute_query(&self.url, sql, params).unwrap()
     }
     fn cleanup(&self) {
-        self.apply("DROP TABLE IF EXISTS calendar_admin_memberships; DROP TABLE IF EXISTS calendar_admin_permissions; DROP TABLE IF EXISTS calendar_admin_sessions; DROP TABLE IF EXISTS calendar_admin_users; DROP TABLE IF EXISTS booking_schedule_audit; DROP TABLE IF EXISTS booking_date_exception_windows; DROP TABLE IF EXISTS booking_date_exceptions; DROP TABLE IF EXISTS booking_weekly_rules; DROP TABLE IF EXISTS booking_token_admin_audit; DROP TABLE IF EXISTS booking_token_audit; DROP TABLE IF EXISTS booking_tokens; DROP TABLE IF EXISTS booking_cancel_token_audit; DROP TABLE IF EXISTS booking_cancel_tokens; DROP TABLE IF EXISTS booking_reschedule_token_audit; DROP TABLE IF EXISTS booking_reschedule_tokens; DROP TABLE IF EXISTS booking_feed_token_audit; DROP TABLE IF EXISTS booking_feed_tokens; DROP TABLE IF EXISTS booking_events; DROP TABLE IF EXISTS booking_windows; DROP TABLE IF EXISTS booking_rooms;");
+        self.apply("DROP TABLE IF EXISTS calendar_admin_memberships; DROP TABLE IF EXISTS calendar_admin_permissions; DROP TABLE IF EXISTS calendar_admin_sessions; DROP TABLE IF EXISTS calendar_admin_users; DROP TABLE IF EXISTS booking_schedule_audit; DROP TABLE IF EXISTS booking_date_exception_windows; DROP TABLE IF EXISTS booking_date_exceptions; DROP TABLE IF EXISTS booking_weekly_rules; DROP TABLE IF EXISTS booking_token_admin_audit; DROP TABLE IF EXISTS booking_feed_token_admin_audit; DROP TABLE IF EXISTS booking_cancel_token_admin_audit; DROP TABLE IF EXISTS booking_reschedule_token_admin_audit; DROP TABLE IF EXISTS booking_token_audit; DROP TABLE IF EXISTS booking_tokens; DROP TABLE IF EXISTS booking_cancel_token_audit; DROP TABLE IF EXISTS booking_cancel_tokens; DROP TABLE IF EXISTS booking_reschedule_token_audit; DROP TABLE IF EXISTS booking_reschedule_tokens; DROP TABLE IF EXISTS booking_feed_token_audit; DROP TABLE IF EXISTS booking_feed_tokens; DROP TABLE IF EXISTS booking_events; DROP TABLE IF EXISTS booking_windows; DROP TABLE IF EXISTS booking_rooms;");
     }
     fn count(&self, room: i64) -> i64 {
         self.query(
@@ -2654,6 +2654,8 @@ fn calendar_schedule_admin_is_authenticated_audited_and_transactional() {
         "enable the Chromium calendar admin E2E for acceptance"
     );
     let fixture = CalendarFixture::open_with_admin_auth();
+    let admin_booking_id = booking_id(&fixture.reserve(11, "admin-token-management"))
+        .expect("seed a confirmed tenant booking for cancellation and rescheduling tokens");
     let allowed_session = "calendar-admin-allowed-session";
     let denied_session = "calendar-admin-denied-session";
     let seed_identity = |user_id: i64, session: &str, grant: bool| {
@@ -2784,16 +2786,28 @@ fn calendar_schedule_admin_is_authenticated_audited_and_transactional() {
         run_calendar_admin_browser(address, allowed_session, denied_session, "tokens")
             .expect("calendar token admin Chromium browser test is enabled");
     assert_eq!(token_admin["status"], "accepted");
-    let token_id = token_admin["token_id"].as_i64().unwrap();
-    assert_eq!(
-        fixture.query(
-            "SELECT COUNT(*) FROM booking_token_admin_audit WHERE tenant_id = 7 AND actor_user_id = 501 AND token_id = :token_id AND action IN ('issued', 'revoked')",
-            vec![("token_id".into(), QueryValue::Int(token_id))],
-        )
-        .rows[0][0],
-        "2",
-        "token issue and revoke must be audited with the verified actor"
-    );
+    for item in token_admin["issued"].as_array().unwrap() {
+        let kind = item["kind"].as_str().unwrap();
+        let token_id = item["id"].as_i64().unwrap();
+        let audit_table = match kind {
+            "booking" => "booking_token_admin_audit",
+            "cancellation" => "booking_cancel_token_admin_audit",
+            "rescheduling" => "booking_reschedule_token_admin_audit",
+            "feed" => "booking_feed_token_admin_audit",
+            _ => panic!("unexpected managed token kind: {kind}"),
+        };
+        let count = fixture
+            .query(
+                &format!("SELECT COUNT(*) FROM {audit_table} WHERE tenant_id = 7 AND actor_user_id = 501 AND token_id = :token_id AND action IN ('issued', 'revoked')"),
+                vec![("token_id".into(), QueryValue::Int(token_id))],
+            )
+            .rows[0][0]
+            .clone();
+        assert_eq!(
+            count, "2",
+            "{kind} issue and revoke must record the verified actor"
+        );
+    }
     let denied = run_calendar_admin_browser(address, allowed_session, denied_session, "denied")
         .expect("calendar admin Chromium browser test is enabled");
     assert_eq!(denied["status"], 403);
@@ -2846,6 +2860,59 @@ fn calendar_schedule_admin_is_authenticated_audited_and_transactional() {
             .rows[0][0],
         token_audit_count_before,
         "token audit must roll back with failed actor audit"
+    );
+
+    fixture.apply("UPDATE booking_cancel_token_admin_audit SET action = 'x'");
+    if fixture.postgres {
+        fixture.apply(
+            "ALTER TABLE booking_cancel_token_admin_audit ALTER COLUMN action TYPE VARCHAR(1)",
+        );
+    } else {
+        fixture.apply(
+            "ALTER TABLE booking_cancel_token_admin_audit MODIFY action VARCHAR(1) NOT NULL",
+        );
+    }
+    let cancel_token_count_before = fixture
+        .query(
+            "SELECT COUNT(*) FROM booking_cancel_tokens WHERE tenant_id = 7 AND booking_id = :booking_id",
+            vec![("booking_id".into(), QueryValue::Int(admin_booking_id))],
+        )
+        .rows[0][0]
+        .clone();
+    let cancel_audit_count_before = fixture
+        .query(
+            "SELECT COUNT(*) FROM booking_cancel_token_audit WHERE tenant_id = 7 AND booking_id = :booking_id",
+            vec![("booking_id".into(), QueryValue::Int(admin_booking_id))],
+        )
+        .rows[0][0]
+        .clone();
+    let cancel_token_failure = run_calendar_admin_browser(
+        address,
+        allowed_session,
+        denied_session,
+        "cancel_token_audit_failure",
+    )
+    .expect("calendar cancellation-token audit failure browser test is enabled");
+    assert_eq!(cancel_token_failure["status"], 503);
+    assert_eq!(
+        fixture
+            .query(
+                "SELECT COUNT(*) FROM booking_cancel_tokens WHERE tenant_id = 7 AND booking_id = :booking_id",
+                vec![("booking_id".into(), QueryValue::Int(admin_booking_id))],
+            )
+            .rows[0][0],
+        cancel_token_count_before,
+        "cancellation-token issue must roll back if verified-operator audit fails"
+    );
+    assert_eq!(
+        fixture
+            .query(
+                "SELECT COUNT(*) FROM booking_cancel_token_audit WHERE tenant_id = 7 AND booking_id = :booking_id",
+                vec![("booking_id".into(), QueryValue::Int(admin_booking_id))],
+            )
+            .rows[0][0],
+        cancel_audit_count_before,
+        "cancellation-token audit must roll back with failed actor audit"
     );
 
     fixture.apply("UPDATE booking_schedule_audit SET action = 'x'");
