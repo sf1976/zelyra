@@ -266,57 +266,36 @@ Versandübersicht-API und der berechtigungsgeschützte Retry erschöpfter
 Mail-Ereignisse sind umgesetzt. Signierte Anbieterereignisse und eine grafische
 Verwaltungsoberfläche bleiben offen.
 
-**1.9.7 Kalenderbindung:** Der Zweig parst und typprüft jetzt einen
-verschachtelten `calendar`-Block in mandantengebundenen Termintabellen. Geprüft
-werden Mandantenidentität der Ressource, erforderliche UTC-Zeitstempel und
-belegende Zustände aus der Tabellen-Zustandsmaschine. `zelyra reflect`
-exportiert Bindung und Quellorte; auch der lokale Zeit-/DST-Resolver ist
-umgesetzt. `calendar_occupied_intervals` lädt bis zu 100.000 Ereignisse über
-die statisch geprüfte Bindung für Mandant, Ressource, Status und UTC-Zeitraum,
-verlangt eine exakte Tabellen-Leseberechtigung, erzwingt den verifizierten
-API-Mandanten und unterstützt MariaDB/PostgreSQL. Eine reine
-Freifensterberechnung führt die gelieferten Intervalle mit expliziten
-nichtnegativen Puffern zusammen und begrenzt sie. `calendar_weekly_windows_result`
-expandiert übergebene Wochenpläne und Datums-Ausnahmen mit expliziter
-Zeitzone/DST-Strategie zu UTC-Fenstern, lädt oder autorisiert aber keine
-gespeicherten Pläne. `calendar_reserve_lock_intervals` sperrt innerhalb einer
-aktiven Transaktion zuerst eine mandanteneigene Ressourcenzeile und liest dann
-Terminintervalle mit `FOR UPDATE`; außerhalb einer Transaktion wird es
-abgewiesen. Erforderlich sind Lesezugriffe auf Termin- und Ressourcentabelle
-sowie Schreibzugriff auf die Termintabelle. Der Aufrufer muss Konflikte prüfen
-und den Termin in derselben Transaktion einfügen. PostgreSQL erfordert
-`READ COMMITTED`; höhere Isolationsstufen werden wegen möglicher alter
-Transaktionssnapshots abgewiesen. `calendar_capacity_available_result` prüft
-übergebene Intervalle gegen eine Kapazität, wobei jedes Ereignis eine Einheit
-zählt. Das gewichtete Pendant verarbeitet `(start, ende, units)`-Tupel. Das
-ausführbare Buchungsbeispiel speichert `units` und prüft das Gewicht bei
-Reservierung und Umbuchung derselben Ressource; Live-Fälle auf MariaDB und
-PostgreSQL decken gewichtete Kapazität und Umbuchung ab. Persistente
-Wochenpläne/Ausnahmen, vollständige atomare Buchung mit Idempotenz, Ansichten,
-öffentliche Tokens und Provideradapter bleiben offen. Das ausführbare
-typisierte Beispiel verbindet nun persistierte, aktivierte UTC-Zeitfenster,
-positive Raumkapazität, diese Sperre, Mandantenprüfung und gehashte Idempotenz
-in einer Transaktion. Live-Fälle zu Nebenläufigkeit, gleichem Retry-Schlüssel,
-Stornierung und Rollback bestehen auf MariaDB/PostgreSQL. `cancel_booking`
-sperrt einen Termin im Mandantenkontext, ändert nur `Confirmed` zu `Cancelled`
-und liefert bei Retry `false`; Fremdmandant und fehlende Sitzung werden
-abgewiesen. Die Funktion versendet keine Stornomail, da das Beispiel keine
-verifizierte Empfängeradresse speichert. Der Kalender ist noch nicht
-vollständig. `reschedule_booking` verschiebt bestätigte Termine unter der
-Ressourcensperre innerhalb derselben Ressource und prüft persistierte
-Verfügbarkeit und Kapazität in einer Transaktion; ein Retry auf dieselbe
-Zielzeit ändert nichts. Live-Tests prüfen Konflikt, Zeitfenster, stornierten
-Termin sowie Mandanten-/Sitzungsisolation auf beiden Backends. Bei gleichzeitiger
-Umbuchung und neuer Reservierung desselben letzten Platzes gewinnt genau einer
-der beiden Vorgänge. Umbuchungen auf andere Ressourcen und
-Umbuchungsbenachrichtigungen bleiben offen. Außerdem
-fehlen persistente Wiederholungen/Ausnahmen, Ressourcenwechsel bei Umbuchungen,
-Ansichten, öffentliche Tokens, Storno-/Erinnerungsbenachrichtigungen, Provideradapter und
-Browserabnahme.
-`calendar_icalendar_result`
-rendert autorisierte UTC-Ereignistupel als begrenzten RFC-5545-Text mit
-escaped TEXT-Werten und UTF-8-sicherer 75-Oktett-Faltung; API-Autorisierung und
-Feed-Token-Lebenszyklus fehlen weiterhin.
+**1.9.7 Kalender:** Der Compiler prüft verschachtelte `calendar`-Bindungen,
+Mandanten- und Ressourcenidentität, UTC-Zeitfelder und belegende Zustände.
+Typisierte Hilfen lösen lokale Zeiten mit expliziter IANA-Zeitzone/DST-Strategie
+auf, expandieren wiederkehrende Wochenregeln und Datums-Ausnahmen, berechnen
+Freifenster und gewichtete Kapazitäten, sperren Ressourcen/Ereignisse und
+rendern begrenztes iCalendar. Das ausführbare Buchungsbeispiel speichert Pläne
+und Kapazitäten und verbindet Buchung, Idempotenz, Stornierung,
+ressourcenübergreifende Umbuchung, Bestätigungs-/Storno-/Änderungsmails sowie
+eine Erinnerungsaufgabe in MariaDB-/PostgreSQL-Transaktionen. Live-Tests prüfen
+Nebenläufigkeit, Rollback, Retry, Mandantenisolation, gewichtete Kapazität,
+Wiederholungen, Ausnahmen und DST-Verhalten auf beiden Backends.
+
+Authentifizierte serverseitige Monats-/Wochen-/Tages-/Listen-/Druckansichten und
+ein mandantenauditierter iCalendar-Export sind vorhanden. Optionale öffentliche
+Token-Endpunkte bieten Buchung, Stornierung, Umbuchung und begrenzte Feeds.
+Feed-Tokens sind gehasht, widerrufbar und als kurze Abruf-Tokens oder
+30-Tage-Abonnement-Tokens verfügbar. Der direkte GET-Feed nutzt opake Event-UIDs,
+`no-store`/`no-referrer` und enthält keine Kundendaten. Chromium prüft die
+öffentlichen HTTP-Routen auf beiden Datenbanken, einschließlich direktem
+Feed-Download. Das sind Endpunkttests, keine Abnahme einer interaktiven
+öffentlichen Buchungsoberfläche.
+
+Das Kalender-Release-Gate bleibt offen: Verwaltung von Plänen/Regeln per UI/API,
+interaktive öffentliche Buchung/Stornierung/Umbuchung, authentifizierte
+Betreiberverwaltung der Tokens, eigene Nachrichtenvorlagen, vollständige
+Providersynchronisierung mit Retry/Abgleich sowie Browserabnahme dieser
+Oberflächen fehlen. Die Laufzeit enthält begrenzte Provider-Schreibadapter,
+aber keinen Provider-Worker. Die lokalen Tokenverwaltungsaufgaben des Beispiels
+authentifizieren keinen Betreiber. Siehe den
+[Kalenderplan](release-plans/1.9.7-calendar.de.md).
 
 ### Zusätzliche verbindliche 2.0.0-Gate: Projektinitialisierung & Datenbankkonfiguration
 
@@ -2978,16 +2957,17 @@ auf und prüft Verbrauch, Buchung und Audit in einer Transaktion auf MariaDB
 und PostgreSQL. Separate Stornotoken-Bausteine für geprüfte Mandanten binden
 eine Buchung und verbrauchen das Token atomar mit Stornierung, Audit und Outbox.
 Betreiber können Stornotokens lokal ausgeben, auflisten und per ID widerrufen;
-die lokalen Befehle authentifizieren den Betreiber nicht. Öffentliche
-Buchungsoberfläche und direkte Feed-Abonnement-URLs bleiben offen.
+die lokalen Befehle authentifizieren den Betreiber nicht. Die öffentliche
+Buchungsoberfläche bleibt offen. Direkte Feed-Abonnements nutzen eine GET-URL
+mit einem separat ausgegebenen, widerrufbaren 30-Tage-Token.
 Der [Anbieteradapter](calendar-provider.de.md) bietet Embedding-Aufrufern
 begrenzte Google-/Microsoft-Terminanlage und bedingte Google-Änderungen mit
 Mock-Host-Abnahme. Ein vollständiger synchronisierender, auditierter Worker fehlt.
 
 Ein unabhängig aktivierbarer öffentlicher Stornierungsendpunkt löst eine Buchung
 aus einem einmaligen Token auf und committet Stornierung, Tokenverbrauch und
-Audit gemeinsam. Öffentliche Buchungsoberfläche und direkte
-Feed-Abonnement-URLs bleiben offen.
+Audit gemeinsam. Eine öffentliche Stornierungsoberfläche bleibt offen; direkte
+Feed-Abonnements sind über den GET-Feed-Endpunkt verfügbar.
 
 Umbuchungstokens für geprüfte Mandanten binden eine Buchung und verbrauchen das
 Token gemeinsam mit geprüfter Umbuchung, Audit und Outbox. Lokale Befehle
@@ -3000,16 +2980,19 @@ Migration.
 
 Ein unabhängig aktivierbarer öffentlicher Endpunkt erlaubt zeitliche Umbuchung
 auf die im Einmal-Token gebundene Ressource; Mandanten-, Buchungs- und
-Ressourcen-IDs werden serverseitig ermittelt. Direkte Feed-Abonnement-URLs und
-die vollständige Anbietersynchronisierung bleiben offen.
+Ressourcen-IDs werden serverseitig ermittelt. Öffentliche Umbuchungsoberfläche
+und vollständige Anbietersynchronisierung bleiben offen.
 
 Feed-Token-Betreiberbausteine geben ressourcengebundene Tokens mit
-Hashspeicherung, 15 Minuten Ablauf und auditiertem Widerruf aus; direkte
-Abonnement-URLs bleiben offen.
+Hashspeicherung, 15 Minuten Ablauf für einzelne Abrufe und auditiertem Widerruf
+aus. Eine separate Betreiberaufgabe gibt 30-Tage-Abonnement-Tokens aus. Die
+GET-URL wird auditiert, ist widerrufbar und begrenzt; sie enthält keine
+Kundendaten. Bearer in Query-URLs müssen geschützt und Request-Ziel-Logs
+deaktiviert werden.
 
-Ein optionaler token-authentifizierter POST liefert einen begrenzten,
-auditierten iCalendar-Feed einer Ressource ohne Kundendaten. Der 15 Minuten
-gültige Bearer ist keine direkte Abonnement-URL.
+Optionale token-authentifizierte POST- und GET-Routen liefern einen begrenzten,
+auditierten iCalendar-Feed einer Ressource ohne Kundendaten. Das 15-Minuten-
+Token gilt für Einzelabrufe; das separate 30-Tage-Token für Abonnements.
 
 Die direkte authentifizierte Kalendernavigation akzeptiert eng geprüfte Fetch
 Metadata für Aufrufe auf oberster Ebene; fremde und schreibende Anfragen bleiben

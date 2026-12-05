@@ -245,49 +245,33 @@ tenant-authorized, audited delivery overview API and permission-checked retry
 for exhausted mail events are implemented. Signed provider events and a
 graphical administration surface remain open.
 
-**1.9.7 calendar binding:** The branch now parses and type-checks a nested
-`calendar` mapping on tenant-scoped event tables, validating resource tenant
-identity, required UTC timestamps and occupying states from the table state
-machine. `zelyra reflect` exports the binding and source locations. The
-local-time/DST resolver is also implemented. The effectful
-`calendar_occupied_intervals` operation reads up to 100,000 events through the
-statically checked tenant, resource, state, and UTC-range binding, requires an
-exact table read capability, enforces the verified API tenant, and supports
-MariaDB/PostgreSQL. A pure checked free-window calculation merges and clips
-the returned intervals with explicit non-negative buffers. The transactional
-`calendar_reserve_lock_intervals` operation locks a tenant-owned resource row
-and then reads event intervals with `FOR UPDATE`; it fails closed outside an
-active transaction and requires event/resource read scopes plus event write
-scope. Callers still need to check conflicts and insert within that same
-transaction. PostgreSQL transactions must use `READ COMMITTED`; higher
-isolation levels are rejected to prevent a stale snapshot. A pure
-`calendar_capacity_available_result` checks caller-supplied intervals against
-capacity, with each event counting as one unit. The weighted companion accepts
-`(start, end, units)` tuples. The runnable booking example persists `units` and
-uses the weighted check in reservation and same-resource rescheduling; live
-MariaDB/PostgreSQL cases cover weighted capacity and rescheduling. Persistent
-schedules, complete atomic booking with idempotency, views, public tokens, and provider adapters remain
-open. The runnable typed example now composes persisted enabled UTC windows,
-positive room capacity, that lock, tenant checks and hashed idempotency into
-one transactional reservation. Live concurrency, same-key retry, cancellation
-and rollback cases pass on MariaDB/PostgreSQL. Its tenant-bound `cancel_booking`
-locks one event, changes only `Confirmed` to `Cancelled`, and returns false on
-a retry; foreign-tenant and missing-session requests fail. It sends no
-cancellation mail because the sample does not retain a verified recipient.
-Its `reschedule_booking` path moves confirmed events within the same resource,
-under the resource lock, after checking persisted availability and capacity in
-one transaction; retries to the same target are no-ops. Live tests verify
-conflict, outside-window, canceled-event and tenant/session rejection on both
-backends. A concurrent reschedule and new reservation for the same last slot
-have exactly one winner on each backend. Resource-changing rescheduling and
-reschedule notifications remain open. This example does not complete the
-calendar feature: persistent
-recurrence/exceptions, resource-changing rescheduling, native views, public tokens,
-cancellation/reminder notifications, provider adapters and browser acceptance
-remain open. `calendar_icalendar_result`
-renders caller-authorized UTC event tuples
-into bounded RFC 5545 text with escaped TEXT values and 75-octet UTF-8-safe
-folding; endpoint authorization and feed-token lifecycle remain open.
+**1.9.7 calendar:** The compiler checks nested `calendar` bindings, tenant and
+resource identity, UTC time fields, and occupying states. Typed helpers resolve
+local time with explicit IANA zone/DST policy, expand recurring weekly rules
+and date exceptions, calculate free windows and weighted capacity, lock
+resources/events, and render bounded iCalendar. The runnable booking example
+persists schedules and capacities and composes booking, idempotency,
+cancellation, cross-resource rescheduling, confirmation/cancellation/update
+mail, and a reminder task within MariaDB/PostgreSQL transactions. Live tests
+cover concurrency, rollback, retries, tenant isolation, weighted capacity,
+recurrence, exceptions and DST behavior on both backends.
+
+Authenticated server-rendered month/week/day/list/print views and a tenant-audited
+iCalendar export are available. Opt-in public token endpoints cover booking,
+cancellation, rescheduling and bounded feeds. Feed tokens are hashed,
+revocable, and available as short-lived request tokens or 30-day subscription
+tokens. The direct GET feed uses opaque event UIDs, no-store/no-referrer headers,
+and omits customer data. Chromium exercises the public HTTP routes on both
+databases, including direct feed download. These are endpoint tests, not
+acceptance of an interactive public booking interface.
+
+The calendar release gate remains open for schedule/rule administration UI/API,
+interactive public booking/cancellation/rescheduling, authenticated operator
+token management, custom notification templates, complete provider
+synchronization/retry/reconciliation, and browser acceptance of those user
+interfaces. The runtime has bounded provider-write adapters, but no provider
+worker. The example's local token-management tasks do not authenticate an
+operator. See the [calendar plan](release-plans/1.9.7-calendar.en.md).
 
 ### Additional Binding 2.0.0 Gate: Project Initialization & Database Configuration
 
@@ -2857,15 +2841,17 @@ checks token consumption, booking and audit in one transaction on MariaDB and
 PostgreSQL. Separate trusted-tenant cancellation-token building blocks bind one
 booking and atomically consume the token with cancellation, audit and outbox.
 Operators can issue, list and revoke cancellation tokens locally by ID; local
-commands do not authenticate the operator. Public booking UI and direct feed
-subscription URLs remain open.
+commands do not authenticate the operator. Public booking UI remains open.
+Direct feed subscriptions use a GET URL with a separately issued, revocable
+30-day token.
 The [provider adapter](calendar-provider.en.md) offers embedding callers
 bounded Google/Microsoft event creation and conditional Google updates with
 mock-host coverage. It is not yet a complete synchronized, audited worker.
 
 An independently enabled public cancellation endpoint resolves one booking from a
 single-use token and commits cancellation, token use and audit together. Public
-booking UI and direct feed subscription URLs remain open.
+cancellation UI remains open; direct feed subscriptions are available through
+the GET feed endpoint.
 
 Trusted-tenant rescheduling tokens bind one booking and commit token consumption
 with the checked reschedule, audit and outbox. Local operator commands can issue,
@@ -2876,15 +2862,18 @@ resource at redemption; older unreleased example schemas require a reviewed migr
 
 An independently enabled public endpoint permits time-only rescheduling on the
 resource bound to the single-use token; tenant, booking and resource IDs are
-resolved server-side. Direct feed subscription URLs and full provider synchronization remain
-open.
+resolved server-side. Public rescheduling UI and full provider synchronization
+remain open.
 
 Feed-token operator primitives issue resource-bound hash-only tokens with
-15-minute expiry and audited revocation; direct subscription URLs remain open.
+15-minute request-token expiry and audited revocation. A separate operator task
+issues 30-day subscription tokens. The GET URL is audited, revocable, bounded,
+and omits customer data; query bearers require protection and request-target
+logging must be disabled.
 
-An optional token-authenticated POST returns a bounded, audited iCalendar feed
-for one resource without customer details. The 15-minute bearer is not a
-direct subscription URL.
+Optional token-authenticated POST and GET routes return a bounded, audited
+iCalendar feed for one resource without customer details. The 15-minute token
+supports individual requests; the separate 30-day token supports subscriptions.
 
 Direct authenticated calendar navigation accepts narrowly checked top-level
 Fetch Metadata; cross-site and mutating requests remain protected. Chromium
