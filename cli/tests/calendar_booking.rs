@@ -2803,5 +2803,38 @@ fn feed_token_operator_commands_are_tenant_bound_and_audited() {
         vec![("id".into(), QueryValue::Int(other_id))],
     );
     assert!(matches!(state.rows[0][0].as_str(), "0" | "false" | "f"));
+
+    let subscription = command("issue_feed_subscription_token", "[7,11]");
+    assert!(
+        subscription.status.success(),
+        "{}",
+        String::from_utf8_lossy(&subscription.stderr)
+    );
+    let (subscription_id, subscription_secret) = String::from_utf8_lossy(&subscription.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<(i64, String)>(line).ok())
+        .find(|(id, secret)| *id > 0 && secret.len() == 72)
+        .unwrap();
+    assert!(!command("issue_feed_subscription_token", "[7,99]")
+        .status
+        .success());
+    let lifetime_sql = if fixture.postgres {
+        "SELECT EXTRACT(EPOCH FROM (expires_at - CURRENT_TIMESTAMP))::bigint FROM booking_feed_tokens WHERE tenant_id = 7 AND id = :id"
+    } else {
+        "SELECT TIMESTAMPDIFF(SECOND, CURRENT_TIMESTAMP, expires_at) FROM booking_feed_tokens WHERE tenant_id = 7 AND id = :id"
+    };
+    let lifetime_seconds = fixture
+        .query(
+            lifetime_sql,
+            vec![("id".into(), QueryValue::Int(subscription_id))],
+        )
+        .rows[0][0]
+        .parse::<i64>()
+        .unwrap();
+    assert!((29 * 86_400..=30 * 86_400).contains(&lifetime_seconds));
+    let listed = command("list_feed_tokens", "[7]");
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    assert!(listed.contains(&subscription_id.to_string()));
+    assert!(!listed.contains(&subscription_secret));
     fs::remove_dir_all(directory).unwrap();
 }

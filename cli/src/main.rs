@@ -13785,6 +13785,17 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
                 return ExitCode::from(1);
             }
         }
+        match calendar_public_booking::feed_subscription_route(
+            &program,
+            database_url.clone(),
+            capability_grants.as_ref(),
+        ) {
+            Ok(route) => api_routes.push(route),
+            Err(error) => {
+                diagnostic(&path, "E-CALENDAR-005", &error, 1, 1);
+                return ExitCode::from(1);
+            }
+        }
     }
     match task_cli::setup_declared_schedules(std::path::Path::new(&path), false) {
         Ok(messages) => {

@@ -13,7 +13,7 @@ const browser = await chromium.launch({
 });
 
 try {
-  const context = await browser.newContext();
+  const context = await browser.newContext({ acceptDownloads: true });
   const page = await context.newPage();
   page.setDefaultTimeout(10_000);
   await page.goto(`${input.base_url}/__zelyra/calendar/book`, {
@@ -33,6 +33,37 @@ try {
       text: await response.text(),
     };
   }, { action: input.action, body: input.body });
+
+  if (input.action === "feed") {
+    const query = new URLSearchParams({
+      token: input.body.token,
+      starts_at: String(input.body.starts_at),
+      ends_at: String(input.body.ends_at),
+    });
+    const subscriptionUrl = `${input.base_url}/__zelyra/calendar/feed?${query}`;
+    const directResponse = await context.request.get(subscriptionUrl);
+    assert.equal(directResponse.status(), 200, "direct feed subscription URL must load");
+    assert.match(directResponse.headers()["content-type"] ?? "", /^text\/calendar/i);
+    assert.match(directResponse.headers()["cache-control"] ?? "", /no-store/i);
+    assert.equal(directResponse.headers()["referrer-policy"], "no-referrer");
+    const directText = await directResponse.text();
+    assert.match(directText, /BEGIN:VCALENDAR/);
+    assert.match(directText, /SUMMARY:Busy/);
+    assert.doesNotMatch(directText, /browser-private@example\.test/);
+
+    await page.goto("about:blank");
+    const downloadReady = page.waitForEvent("download");
+    await page.goto(subscriptionUrl).catch((error) => {
+      if (!String(error).includes("Download is starting")) throw error;
+    });
+    const download = await downloadReady;
+    const downloadPath = await download.path();
+    assert.ok(downloadPath, "Chromium should save the iCalendar response");
+    const subscriptionText = readFileSync(downloadPath, "utf8");
+    assert.match(subscriptionText, /BEGIN:VCALENDAR/);
+    assert.match(subscriptionText, /SUMMARY:Busy/);
+    assert.doesNotMatch(subscriptionText, /browser-private@example\.test/);
+  }
 
   const expectedStatus = input.action === "book" ? 201 : 200;
   assert.equal(response.status, expectedStatus, `unexpected ${input.action} status`);

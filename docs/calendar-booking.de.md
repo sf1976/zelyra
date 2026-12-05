@@ -216,7 +216,7 @@ muss Handler und Berechtigungsgrenzen prüfen: Schema- und Signaturprüfung
 beweisen kein beliebiges Anwendungsverhalten. Die lokale CLI authentifiziert
 den Betreiber nicht und das Audit nennt ihn nicht. Live-Tests prüfen
 Mandantenfälschung, parallele Einlösung und Auditfehler auf MariaDB und
-PostgreSQL. Direkte Abonnement-URLs fehlen weiterhin.
+PostgreSQL. Eine öffentliche Stornierungsoberfläche bleibt offen.
 
 Das Beispiel bietet zusätzlich die Funktionen `issue_reschedule_token`,
 `reschedule_with_token` und `revoke_reschedule_token` für geprüfte Mandanten.
@@ -261,15 +261,19 @@ Schema- und Signaturprüfung beweisen kein Verhalten. Lokale Betreiberbefehle
 authentifizieren niemanden; das Audit nennt keinen Betreiber. Dispatch-Tests auf
 MariaDB/PostgreSQL prüfen gefälschte Ressourcen-IDs, parallele Einlösung und
 Audit-Rollback; Server-Tests prüfen Ausgabe und Einlösung.
-Der Live-Integrationstest prüft Buchung, Umbuchung, Stornierung und Feed
-zusätzlich in Chromium mit aktiviertem JavaScript; die CI führt ihn auf
-MariaDB und PostgreSQL aus. Das prüft den Browser-HTTP-Pfad, aber keine
-öffentliche Buchungsoberfläche. Öffentliche UI und vollständiger Provider-Worker bleiben offen.
+Der Live-Integrationstest prüft Buchung, Umbuchung, Stornierung und beide
+Feed-Transporte zusätzlich in Chromium mit aktiviertem JavaScript; die CI
+führt ihn auf MariaDB und PostgreSQL aus. Das prüft den Browser-HTTP-Pfad,
+aber keine öffentliche Buchungsoberfläche. Öffentliche Buchungs-UI und
+vollständiger Provider-Worker bleiben offen.
 
 Das Beispiel bietet zusätzlich die Betreiberbefehle `issue_feed_token`,
-`list_feed_tokens` und `revoke_feed_token`. Sie geben ressourcengebundene,
-wiederverwendbare Bearer-Tokens aus, die nach 15 Minuten oder Widerruf ablaufen;
-gespeichert wird nur ein SHA-256-Hash. Die Task-Argumente entsprechen mit
+`issue_feed_subscription_token`, `list_feed_tokens` und `revoke_feed_token`.
+Sie geben ressourcengebundene, wiederverwendbare Bearer-Tokens aus; gespeichert
+wird nur ein SHA-256-Hash. `issue_feed_token` läuft nach 15 Minuten ab,
+`issue_feed_subscription_token` nach 30 Tagen für Kalenderprogramme mit
+GET-Abonnement-URL. Beide Tokens lassen sich vorher widerrufen. Die
+Task-Argumente entsprechen mit
 `[tenant_id, room_id]`, `[tenant_id]` und `[tenant_id, token_id]` den
 Buchungstokens. Die Ausgabe enthält `[token_id, bearer_token]`; stdout ist zu
 schützen und der Bearer vertraulich zu übertragen. Die Liste zeigt maximal 200
@@ -280,28 +284,39 @@ verleiht selbst keine Buchungs- oder Verwaltungsrechte; der optionale öffentlic
 
 ## Optionaler öffentlicher Feed
 
-`[calendar] public_feed = true` aktiviert `POST /__zelyra/calendar/feed`. Der
-`application/json`-Body enthält `{"token":"<bearer>","starts_at":1704067200000,
-"ends_at":1704153600000}`; Zeitstempel sind Unix-Millisekunden. Der Server
-ermittelt Mandant und Ressource aus dem Token; übergebene IDs werden abgelehnt.
+`[calendar] public_feed = true` aktiviert `POST` und `GET`
+`/__zelyra/calendar/feed`. Für POST enthält der `application/json`-Body
+`{"token":"<bearer>","starts_at":1704067200000,
+"ends_at":1704153600000}`. Für GET-Abonnements stehen dieselben Werte in den
+Query-Parametern `token`, `starts_at` und `ends_at`. Zeitstempel sind
+Unix-Millisekunden. Der Server ermittelt Mandant und Ressource aus dem Token;
+übergebene IDs werden abgelehnt.
 Das halboffene Zeitfenster muss nicht leer und höchstens 366 Tage lang sein.
 Die Antwort ist `text/calendar` und enthält höchstens 1.000 überlappende
 bestätigte Termine mit generischem Titel `Busy` und ohne Kundendaten. Jeder
 Termin wird mit seinem vollständigen Zeitraum auf Sekundengenauigkeit
-ausgegeben. Mehr als 1.000 Termine oder ein Auditfehler liefern `503`,
+ausgegeben. Event-UIDs sind opak, für dasselbe Token stabil und geben keine
+fortlaufenden Buchungs-IDs preis. Mehr als 1.000 Termine oder ein Auditfehler
+liefern `503`,
 abgelaufene oder widerrufene Tokens `404`. Antworten verwenden `no-store` und
 `no-referrer`. Jeder erfolgreiche Abruf wird auditiert; Widerruf und Ablauf
 werden vor dem Commit erneut geprüft. Das Limit von 30 Anfragen pro Minute und
 verbindender IP gilt je Prozess. Ein betreiberverwalteter Proxy muss TLS und
-gemeinsame Limits bereitstellen; Request-Bodies dürfen nicht geloggt werden.
-Tokens sind 15 Minuten bis zum Widerruf wiederverwendbar und vertraulich zu
-übertragen.
+gemeinsame Limits bereitstellen; Request-Bodies und Request-Ziele dürfen nicht
+geloggt werden. Tokens sind vertraulich zu übertragen; das Abonnement-Token
+läuft nach 30 Tagen ab und kann vorher widerrufen werden.
 
-Diese POST-Schnittstelle hält den Bearer aus URLs heraus. Übliche
-Kalenderprogramme, die eine Abonnement-URL verlangen, können sie nicht direkt
-nutzen; die kurze Laufzeit ist kein dauerhaftes Abonnement. Lokale
-Betreiberbefehle authentifizieren niemanden; das Audit nennt keinen Betreiber.
-Der Projekteigentümer muss Schema, Berechtigungen und Transport prüfen.
+Die POST-Schnittstelle hält den Bearer aus URLs heraus. Für Kalenderprogramme
+gibt es zusätzlich eine GET-Abonnement-URL; darin ist der Bearer sichtbar und
+er kann in Clients oder Infrastruktur-Logs gespeichert werden. Schütze ihn
+wie ein Passwort und deaktiviere das Logging des Request-Ziels. `no-store` und
+`no-referrer` verringern Browser-Caching und Referrer-Lecks, schützen aber
+nicht Server-Logs. `issue_feed_token` läuft nach 15 Minuten ab;
+`issue_feed_subscription_token` gilt 30 Tage für Kalenderabonnements.
+Chromium prüft den direkten Aufruf und den Feed-Download auf
+MariaDB und PostgreSQL. Lokale Betreiberbefehle authentifizieren niemanden;
+das Audit nennt keinen Betreiber. Der Projekteigentümer muss Schema,
+Berechtigungen und Transport prüfen.
 
 ## Grenzen
 

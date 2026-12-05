@@ -538,39 +538,234 @@ pub(super) fn feed_route(
     }
     let postgres = is_postgres_url(&database_url);
     Ok(ApiRoute::new("POST", FEED_PATH, move |request, _| {
-        if request.body.len() > MAX_BODY_BYTES { return response(413, "RequestTooLarge"); }
-        if !request.headers.get("content-type").is_some_and(|v| v.split(';').next().is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))) { return response(415, "UnsupportedMediaType"); }
-        let Ok(input) = serde_json::from_str::<FeedRequest>(&request.body) else { return response(400, "InvalidRequest"); };
-        let valid_interval = zelyra_ast::temporal::timestamp_bounds_millis().is_some_and(|(min, max)| input.starts_at >= min && input.ends_at <= max && input.ends_at.checked_sub(input.starts_at).is_some_and(|d| d > 0 && d <= 366 * 86_400_000));
-        if !valid_interval || input.token.len() != 72 || !input.token.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') { return response(400, "InvalidRequest"); }
-        let digest = format!("{:x}", Sha256::digest(input.token.as_bytes()));
-        let now = if postgres { "clock_timestamp()" } else { "UTC_TIMESTAMP(6)" };
-        let error = |message: &str| DatabaseError { message: message.into() };
-        let result = with_advisory_decision_transaction(&database_url, &format!("calendar-feed:{digest}"), |transaction| {
+        if request.body.len() > MAX_BODY_BYTES {
+            return response(413, "RequestTooLarge");
+        }
+        if !request.headers.get("content-type").is_some_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
+        }) {
+            return response(415, "UnsupportedMediaType");
+        }
+        let Ok(input) = serde_json::from_str::<FeedRequest>(&request.body) else {
+            return response(400, "InvalidRequest");
+        };
+        if !valid_feed_input(&input) {
+            return response(400, "InvalidRequest");
+        }
+        feed_response(&database_url, postgres, &input)
+    })
+    .with_metadata(
+        Some("v1".into()),
+        false,
+        Some(zelyra_ast::ApiRateLimit {
+            requests: 30,
+            window_seconds: 60,
+        }),
+    ))
+}
+
+/// A GET subscription URL is required by calendar clients. The reusable token
+/// is a bearer secret, so the response never caches or refers to another URL;
+/// callers should treat the subscription URL like a password and revoke it
+/// when it is no longer needed.
+pub(super) fn feed_subscription_route(
+    program: &Program,
+    database_url: Option<String>,
+    grants: Option<&HashSet<String>>,
+) -> Result<ApiRoute, String> {
+    if !compatible_feed(program) {
+        return Err("public feed requires the native feed token and booking contract".into());
+    }
+    let database_url = database_url.ok_or("public feed requires a configured database")?;
+    if grants.is_some_and(|g| {
+        !g.contains("Database") && (!g.contains("Database(read)") || !g.contains("Database(write)"))
+    }) {
+        return Err("public feed requires database read and write capabilities".into());
+    }
+    let postgres = is_postgres_url(&database_url);
+    Ok(ApiRoute::new("GET", FEED_PATH, move |request, _| {
+        if !request.body.is_empty() {
+            return response(400, "InvalidRequest");
+        }
+        let Some(input) = parse_feed_subscription_target(&request.target) else {
+            return response(400, "InvalidRequest");
+        };
+        if !valid_feed_input(&input) {
+            return response(400, "InvalidRequest");
+        }
+        feed_response(&database_url, postgres, &input)
+    })
+    .with_metadata(
+        Some("v1".into()),
+        false,
+        Some(zelyra_ast::ApiRateLimit {
+            requests: 30,
+            window_seconds: 60,
+        }),
+    )
+    .with_top_level_navigation())
+}
+
+fn parse_feed_subscription_target(target: &str) -> Option<FeedRequest> {
+    if target.len() > MAX_BODY_BYTES {
+        return None;
+    }
+    let (path, query) = target.split_once('?')?;
+    if path != FEED_PATH || query.contains('#') {
+        return None;
+    }
+    let mut token = None;
+    let mut starts_at = None;
+    let mut ends_at = None;
+    let mut seen = HashSet::new();
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        let key = key.into_owned();
+        if !seen.insert(key.clone()) {
+            return None;
+        }
+        match key.as_str() {
+            "token" => token = Some(value.into_owned()),
+            "starts_at" => starts_at = value.parse::<i64>().ok(),
+            "ends_at" => ends_at = value.parse::<i64>().ok(),
+            _ => return None,
+        }
+    }
+    Some(FeedRequest {
+        token: token?,
+        starts_at: starts_at?,
+        ends_at: ends_at?,
+    })
+}
+
+fn valid_feed_input(input: &FeedRequest) -> bool {
+    let valid_interval =
+        zelyra_ast::temporal::timestamp_bounds_millis().is_some_and(|(min, max)| {
+            input.starts_at >= min
+                && input.ends_at <= max
+                && input
+                    .ends_at
+                    .checked_sub(input.starts_at)
+                    .is_some_and(|d| d > 0 && d <= 366 * 86_400_000)
+        });
+    valid_interval
+        && input.token.len() == 72
+        && input
+            .token
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'-')
+}
+
+fn feed_response(database_url: &str, postgres: bool, input: &FeedRequest) -> Response {
+    let digest = format!("{:x}", Sha256::digest(input.token.as_bytes()));
+    let now = if postgres {
+        "clock_timestamp()"
+    } else {
+        "UTC_TIMESTAMP(6)"
+    };
+    let error = |message: &str| DatabaseError {
+        message: message.into(),
+    };
+    let result = with_advisory_decision_transaction(
+        database_url,
+        &format!("calendar-feed:{digest}"),
+        |transaction| {
             let rows = transaction.execute(&Query { sql: format!("SELECT tenant_id, room_id FROM booking_feed_tokens WHERE token_hash = :hash AND revoked = false AND expires_at > {now} LIMIT 2 FOR UPDATE"), params: vec![("hash".into(), QueryValue::String(digest.clone()))] })?;
-            let [row] = rows.rows.as_slice() else { return Err(error("invalid-token")); };
-            let tenant_id = row.first().and_then(|v| v.parse::<i64>().ok()).filter(|v| *v > 0).ok_or_else(|| error("invalid-token"))?;
-            let room_id = row.get(1).and_then(|v| v.parse::<i64>().ok()).filter(|v| *v > 0).ok_or_else(|| error("invalid-token"))?;
-            let times = if postgres { "TO_CHAR(starts_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), TO_CHAR(ends_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')" } else { "DATE_FORMAT(starts_at, '%Y-%m-%d %H:%i:%s'), DATE_FORMAT(ends_at, '%Y-%m-%d %H:%i:%s')" };
+            let [row] = rows.rows.as_slice() else {
+                return Err(error("invalid-token"));
+            };
+            let tenant_id = row
+                .first()
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|v| *v > 0)
+                .ok_or_else(|| error("invalid-token"))?;
+            let room_id = row
+                .get(1)
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|v| *v > 0)
+                .ok_or_else(|| error("invalid-token"))?;
+            let times = if postgres {
+                "TO_CHAR(starts_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), TO_CHAR(ends_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+            } else {
+                "DATE_FORMAT(starts_at, '%Y-%m-%d %H:%i:%s'), DATE_FORMAT(ends_at, '%Y-%m-%d %H:%i:%s')"
+            };
             let events = transaction.execute(&Query { sql: format!("SELECT id, {times} FROM booking_events WHERE tenant_id = :tenant AND room_id = :room AND status = 'Confirmed' AND starts_at < :ends AND ends_at > :starts ORDER BY starts_at, id LIMIT 1001"), params: vec![("tenant".into(), QueryValue::Int(tenant_id)), ("room".into(), QueryValue::Int(room_id)), ("starts".into(), QueryValue::Timestamp(input.starts_at)), ("ends".into(), QueryValue::Timestamp(input.ends_at))] })?;
-            if events.rows.len() > 1000 { return Err(error("too-many-events")); }
+            if events.rows.len() > 1000 {
+                return Err(error("too-many-events"));
+            }
             let mut entries = Vec::with_capacity(events.rows.len());
             for row in events.rows {
-                if row.len() != 3 { return Err(error("invalid-event")); }
-                let id = row[0].parse::<i64>().ok().filter(|v| *v > 0).ok_or_else(|| error("invalid-event"))?;
-                let parse = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").ok().map(|d| d.and_utc().timestamp_millis()).ok_or_else(|| error("invalid-event"));
-                entries.push(Value::Tuple(vec![Value::String(format!("booking-{id}@zelyra")), Value::Timestamp(parse(&row[1])?), Value::Timestamp(parse(&row[2])?), Value::String("Busy".into()), Value::String(String::new())]));
+                if row.len() != 3 {
+                    return Err(error("invalid-event"));
+                }
+                let id = row[0]
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|v| *v > 0)
+                    .ok_or_else(|| error("invalid-event"))?;
+                let uid = format!(
+                    "{:x}",
+                    Sha256::digest(
+                        format!("calendar-feed:{digest}:{tenant_id}:{room_id}:{id}").as_bytes()
+                    )
+                );
+                let parse = |s: &str| {
+                    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+                        .ok()
+                        .map(|d| d.and_utc().timestamp_millis())
+                        .ok_or_else(|| error("invalid-event"))
+                };
+                entries.push(Value::Tuple(vec![
+                    Value::String(format!("booking-{uid}@zelyra")),
+                    Value::Timestamp(parse(&row[1])?),
+                    Value::Timestamp(parse(&row[2])?),
+                    Value::String("Busy".into()),
+                    Value::String(String::new()),
+                ]));
             }
-            let feed = zelyra_runtime::execute_pure_builtin("calendar_icalendar_result", vec![Value::Array(entries), Value::Timestamp(chrono::Utc::now().timestamp_millis())], zelyra_ast::Span::default()).map_err(|_| error("render-failed"))?;
-            let Value::Result(Ok(feed)) = feed else { return Err(error("render-failed")); };
-            let Value::String(feed) = *feed else { return Err(error("render-failed")); };
+            let feed = zelyra_runtime::execute_pure_builtin(
+                "calendar_icalendar_result",
+                vec![
+                    Value::Array(entries),
+                    Value::Timestamp(chrono::Utc::now().timestamp_millis()),
+                ],
+                zelyra_ast::Span::default(),
+            )
+            .map_err(|_| error("render-failed"))?;
+            let Value::Result(Ok(feed)) = feed else {
+                return Err(error("render-failed"));
+            };
+            let Value::String(feed) = *feed else {
+                return Err(error("render-failed"));
+            };
             transaction.execute(&Query { sql: "INSERT INTO booking_feed_token_audit (tenant_id, token_hash, room_id, action) VALUES (:tenant, :hash, :room, 'accessed')".into(), params: vec![("tenant".into(), QueryValue::Int(tenant_id)), ("hash".into(), QueryValue::String(digest.clone())), ("room".into(), QueryValue::Int(room_id))] })?;
             let checked = transaction.execute(&Query { sql: format!("SELECT COUNT(*) FROM booking_feed_tokens WHERE tenant_id = :tenant AND room_id = :room AND token_hash = :hash AND revoked = false AND expires_at > {now}"), params: vec![("tenant".into(), QueryValue::Int(tenant_id)), ("room".into(), QueryValue::Int(room_id)), ("hash".into(), QueryValue::String(digest.clone()))] })?;
-            if checked.rows.first().and_then(|r| r.first()).map(String::as_str) != Some("1") { return Err(error("invalid-token")); }
+            if checked
+                .rows
+                .first()
+                .and_then(|r| r.first())
+                .map(String::as_str)
+                != Some("1")
+            {
+                return Err(error("invalid-token"));
+            }
             Ok(feed)
-        });
-        match result { Ok(feed) => { let mut r = Response::html(200, feed); r.content_type = "text/calendar; charset=utf-8".into(); r.headers.push(("Referrer-Policy".into(), "no-referrer".into())); r.headers.push(("X-Content-Type-Options".into(), "nosniff".into())); no_store(r) }, Err(e) if e.message == "invalid-token" => response(404, "FeedUnavailable"), Err(_) => response(503, "FeedUnavailable") }
-    }).with_metadata(Some("v1".into()), false, Some(zelyra_ast::ApiRateLimit { requests: 30, window_seconds: 60 })))
+        },
+    );
+    match result {
+        Ok(feed) => {
+            let mut r = Response::html(200, feed);
+            r.content_type = "text/calendar; charset=utf-8".into();
+            r.headers
+                .push(("Referrer-Policy".into(), "no-referrer".into()));
+            r.headers
+                .push(("X-Content-Type-Options".into(), "nosniff".into()));
+            no_store(r)
+        }
+        Err(e) if e.message == "invalid-token" => response(404, "FeedUnavailable"),
+        Err(_) => response(503, "FeedUnavailable"),
+    }
 }
 
 fn response(status: u16, code: &str) -> Response {
@@ -755,6 +950,21 @@ mod tests {
             "request_key_hash: String(64) required unique within tenant",
             "request_key_hash: Int required"
         ))));
+        assert!(parse_feed_subscription_target(&format!(
+            "{FEED_PATH}?token={}&starts_at=1704067200000&ends_at=1704081600000",
+            "a".repeat(72)
+        ))
+        .is_some());
+        assert!(parse_feed_subscription_target(&format!(
+            "{FEED_PATH}?token={}&starts_at=1704067200000&starts_at=1704067200000&ends_at=1704081600000",
+            "a".repeat(72)
+        ))
+        .is_none());
+        assert!(parse_feed_subscription_target(&format!(
+            "{FEED_PATH}?token={}&starts_at=1704067200000&ends_at=1704081600000&tenant_id=9",
+            "a".repeat(72)
+        ))
+        .is_none());
     }
 
     #[test]
@@ -1179,7 +1389,10 @@ mod tests {
 
         let feed_app =
             zelyra_web::WebApp::with_database_url(Vec::new(), Vec::new(), Some(url.clone()))
-                .with_apis(vec![feed_route(&program, Some(url.clone()), None).unwrap()])
+                .with_apis(vec![
+                    feed_route(&program, Some(url.clone()), None).unwrap(),
+                    feed_subscription_route(&program, Some(url.clone()), None).unwrap(),
+                ])
                 .with_database_capability(true);
         let issue_feed = |tenant: i64, room: i64| {
             match zelyra_runtime::execute_api_function_with_capabilities_and_policies(
@@ -1203,6 +1416,23 @@ mod tests {
         let make_feed = |token: &str| {
             zelyra_web::Request { method: "POST".into(), target: FEED_PATH.into(), path: FEED_PATH.into(), headers: HashMap::from([("host".into(), "localhost".into()), ("content-type".into(), "application/json".into())]), body: serde_json::json!({"token":token,"starts_at":1_704_067_200_000_i64,"ends_at":1_704_081_600_000_i64}).to_string(), remote_addr: None }
         };
+        let make_feed_subscription = |token: &str| {
+            let target =
+                format!("{FEED_PATH}?token={token}&starts_at=1704067200000&ends_at=1704081600000");
+            zelyra_web::Request {
+                method: "GET".into(),
+                path: FEED_PATH.into(),
+                target,
+                headers: HashMap::from([
+                    ("host".into(), "localhost".into()),
+                    ("sec-fetch-site".into(), "none".into()),
+                    ("sec-fetch-mode".into(), "navigate".into()),
+                    ("sec-fetch-dest".into(), "document".into()),
+                ]),
+                body: String::new(),
+                remote_addr: None,
+            }
+        };
         let feed_token = issue_feed(7, 11);
         let feed = feed_app.dispatch(&make_feed(&feed_token));
         assert_eq!(feed.status, 200, "{}", feed.body);
@@ -1215,6 +1445,36 @@ mod tests {
             !feed.body.contains(&format!("booking-{booking}@zelyra")),
             "same-tenant events for other resources must remain private"
         );
+        assert!(
+            !feed.body.contains(&format!("UID:booking-{booking}@zelyra")),
+            "public feed UIDs must not disclose sequential booking IDs"
+        );
+        let subscription = feed_app.dispatch(&make_feed_subscription(&feed_token));
+        assert_eq!(subscription.status, 200, "{}", subscription.body);
+        assert!(subscription.content_type.starts_with("text/calendar"));
+        assert!(
+            subscription.body.contains("BEGIN:VCALENDAR")
+                && subscription.body.contains("BEGIN:VEVENT")
+        );
+        assert!(
+            !subscription.body.contains("calendar@example.test")
+                && !subscription.body.contains(&feed_token)
+        );
+        assert!(subscription
+            .headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("referrer-policy")
+                && value == "no-referrer"));
+        assert!(subscription
+            .headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("cache-control")
+                && value.to_ascii_lowercase().contains("no-store")));
+        let mut duplicate_parameter = make_feed_subscription(&feed_token);
+        duplicate_parameter
+            .target
+            .push_str("&starts_at=1704067200000");
+        assert_eq!(feed_app.dispatch(&duplicate_parameter).status, 400);
         assert_eq!(
             feed_app.dispatch(&make_feed(&feed_token)).status,
             200,
@@ -1245,6 +1505,12 @@ mod tests {
         .unwrap();
         assert!(matches!(denied, Value::Result(Ok(value)) if matches!(*value, Value::Bool(true))));
         assert_eq!(feed_app.dispatch(&make_feed(&feed_token)).status, 404);
+        assert_eq!(
+            feed_app
+                .dispatch(&make_feed_subscription(&feed_token))
+                .status,
+            404
+        );
         let expired = issue_feed(9, 99);
         let hash = format!("{:x}", Sha256::digest(expired.as_bytes()));
         zelyra_database::execute_query(&url, "UPDATE booking_feed_tokens SET expires_at = '2000-01-01 00:00:00' WHERE token_hash = :hash", vec![("hash".into(), QueryValue::String(hash))]).unwrap();

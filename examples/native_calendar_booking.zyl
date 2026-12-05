@@ -280,11 +280,26 @@ fn revoke_booking_token_by_id(tenant_id: TenantId, token_id: Id) -> Result<Bool,
 fn issue_feed_token(tenant_id: TenantId, room_id: Id) -> Result<String, String>
     uses Random, Clock, Database(read: [booking_rooms]), Database(write: [booking_feed_tokens, booking_feed_token_audit])
 {
+    return issue_feed_token_with_lifetime(tenant_id, room_id, 900000)
+}
+
+fn issue_feed_subscription_token(tenant_id: TenantId, room_id: Id) -> Result<String, String>
+    uses Random, Clock, Database(read: [booking_rooms]), Database(write: [booking_feed_tokens, booking_feed_token_audit])
+{
+    return issue_feed_token_with_lifetime(tenant_id, room_id, 2592000000)
+}
+
+fn issue_feed_token_with_lifetime(tenant_id: TenantId, room_id: Id, lifetime_ms: Int) -> Result<String, String>
+    uses Random, Clock, Database(read: [booking_rooms]), Database(write: [booking_feed_tokens, booking_feed_token_audit])
+{
+    if lifetime_ms <= 0 || lifetime_ms > 2592000000 {
+        return Err("Feed token lifetime must be between 1 ms and 30 days")
+    }
     token = uuid_v4() + uuid_v4()
     token_hash = hash_sha256(token)
     issued_at = now()
     mutable expires_at = issued_at
-    match timestamp_add_result(issued_at, duration_ms(900000)) {
+    match timestamp_add_result(issued_at, duration_ms(lifetime_ms)) {
         Err(message) => { return Err(message) }
         Ok(deadline) => { expires_at = deadline }
     }
@@ -1189,6 +1204,7 @@ command issue_token { handler: issue_booking_token_cli }
 command list_tokens { handler: list_booking_tokens_cli }
 command revoke_token { handler: revoke_booking_token_cli }
 command issue_feed_token { handler: issue_feed_token_cli }
+command issue_feed_subscription_token { handler: issue_feed_subscription_token_cli }
 command list_feed_tokens { handler: list_feed_tokens_cli }
 command revoke_feed_token { handler: revoke_feed_token_cli }
 command issue_cancel_token { handler: issue_cancel_token_cli }
@@ -1269,6 +1285,23 @@ fn issue_feed_token_cli(tenant_number: Int, room_number: Int)
     tenant_id = json_decode<TenantId>(json_encode(tenant_number))
     room_id = json_decode<Id>(json_encode(room_number))
     result = issue_feed_token(tenant_id, room_id)
+    match result {
+        Err(message) => { assert(false, message) }
+        Ok(token) => {
+            token_hash = hash_sha256(token)
+            token_id = issued_feed_token_id(tenant_id, token_hash)
+            print(json_encode((token_id, token)))
+        }
+    }
+}
+
+// Stdout contains a bearer secret; protect it like a password and do not log it.
+fn issue_feed_subscription_token_cli(tenant_number: Int, room_number: Int)
+    uses Random, Clock, Database(read: [booking_rooms, booking_feed_tokens]), Database(write: [booking_feed_tokens, booking_feed_token_audit])
+{
+    tenant_id = json_decode<TenantId>(json_encode(tenant_number))
+    room_id = json_decode<Id>(json_encode(room_number))
+    result = issue_feed_subscription_token(tenant_id, room_id)
     match result {
         Err(message) => { assert(false, message) }
         Ok(token) => {

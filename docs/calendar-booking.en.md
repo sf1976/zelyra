@@ -215,7 +215,7 @@ example handler and permission boundaries: matching the checked schema and
 signature does not prove arbitrary application code. The local operator CLI is
 not authentication, and the audit does not identify an operator. Live tests
 cover tenant forgery, simultaneous redemption and audit failure on MariaDB and
-PostgreSQL. Direct subscription URLs remain unavailable.
+PostgreSQL. A public cancellation interface remains open.
 
 The example also exposes trusted-tenant `issue_reschedule_token`,
 `reschedule_with_token`, and `revoke_reschedule_token` functions. Each token is
@@ -258,14 +258,18 @@ commands do not authenticate the operator, and the audit does not identify one.
 MariaDB/PostgreSQL dispatch tests cover forged resource IDs, parallel use and
 audit rollback; real-server tests cover operator issuance and redemption.
 The live integration test additionally exercises booking, rescheduling,
-cancellation and the feed from Chromium with JavaScript enabled; CI runs it on
-both MariaDB and PostgreSQL. This verifies the browser HTTP path, not a public
-booking interface. The public UI and complete provider worker remain open.
+cancellation and both feed transports from Chromium with JavaScript enabled;
+CI runs it on both MariaDB and PostgreSQL. This verifies the browser HTTP path,
+not a public booking interface. The public booking UI and complete provider
+worker remain open.
 
-The example also provides `issue_feed_token`, `list_feed_tokens` and
-`revoke_feed_token` operator tasks. They issue resource-bound, reusable bearer
-tokens that expire after 15 minutes or revocation; storage contains only a
-SHA-256 hash. Use the same `[tenant_id, room_id]`, `[tenant_id]` and
+The example also provides `issue_feed_token`, `issue_feed_subscription_token`,
+`list_feed_tokens` and `revoke_feed_token` operator tasks. They issue
+resource-bound, reusable bearer tokens; storage contains only a SHA-256 hash.
+`issue_feed_token` expires after 15 minutes, while
+`issue_feed_subscription_token` expires after 30 days for calendar clients
+that poll a GET subscription URL. Both can be revoked early. Use the same
+`[tenant_id, room_id]`, `[tenant_id]` and
 `[tenant_id, token_id]` task arguments as booking tokens. Issuance prints
 `[token_id, bearer_token]`; protect stdout and transmit the bearer privately.
 Listing returns at most 200 recent entries without bearer values or hashes;
@@ -276,26 +280,37 @@ the optional public feed endpoint is described below.
 
 ## Optional public feed
 
-`[calendar] public_feed = true` enables `POST /__zelyra/calendar/feed`. Send
-`application/json` with `{"token":"<bearer>","starts_at":1704067200000,
-"ends_at":1704153600000}`; timestamps are Unix milliseconds. The server
-resolves tenant and resource from the token; caller-supplied IDs are rejected.
+`[calendar] public_feed = true` enables `POST` and `GET`
+`/__zelyra/calendar/feed`. For POST, send `application/json` with
+`{"token":"<bearer>","starts_at":1704067200000,
+"ends_at":1704153600000}`. For GET subscriptions, pass the same values as
+`token`, `starts_at` and `ends_at` query parameters. Timestamps are Unix
+milliseconds. The server resolves tenant and resource from the token;
+caller-supplied IDs are rejected.
 The requested half-open interval must be nonempty and at most 366 days. The
 response is `text/calendar`, includes up to 1,000 confirmed overlapping events
 with generic `Busy` summaries and no customer details, and returns each event's
-whole interval at second precision. More than 1,000 events or an audit failure
-returns `503`; expired or revoked tokens return `404`. Responses use
-`no-store` and `no-referrer`. Each successful request records an audit event;
+whole interval at second precision. Event UIDs are opaque and stable for the
+same token; they do not expose sequential booking IDs. More than 1,000 events
+or an audit failure returns `503`; expired or revoked tokens return `404`.
+Responses use `no-store` and `no-referrer`. Each successful request records an audit event;
 revocation and expiry are checked again before commit. Rate limiting is 30 per
 minute per connecting IP in each server process. Use TLS and shared limits at
-an operator-managed proxy and disable request-body logs. Tokens are reusable
-for 15 minutes until revoked and must be transmitted privately.
+an operator-managed proxy and disable request-body and request-target logs.
+Tokens must be transmitted privately; the subscription token expires after 30
+days and can be revoked earlier.
 
-This POST interface deliberately keeps the bearer out of URLs. Ordinary
-calendar clients that require a subscription URL cannot use it directly, and
-the short token lifetime is not a long-lived subscription. Local operator
-commands do not authenticate the operator, and the audit does not identify one.
-The project owner must review the example schema, permissions and transport.
+The POST interface keeps the bearer out of URLs. A GET subscription URL is
+available for calendar clients, but the bearer is visible in that URL and may
+be retained by clients or infrastructure logs; protect it like a password and
+disable request-target logging. `no-store` and `no-referrer` reduce browser
+caching and referrer leakage but do not protect server logs. The
+`issue_feed_token` bearer expires after 15 minutes; use the 30-day
+`issue_feed_subscription_token` for calendar subscriptions. Chromium checks
+direct navigation and the downloaded feed on MariaDB and PostgreSQL. Local
+operator commands do not authenticate the operator, and the audit does not
+identify one. The project owner must review the example schema, permissions
+and transport.
 
 ## Boundaries
 
