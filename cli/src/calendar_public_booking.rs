@@ -809,8 +809,8 @@ mod tests {
                 .with_database_capability(true),
         );
         let booking_id = rows_for_booking(&url, 7);
-        let cancel_token =
-            match zelyra_runtime::execute_api_function_with_capabilities_and_policies(
+        let issue_cancel =
+            || match zelyra_runtime::execute_api_function_with_capabilities_and_policies(
                 &program,
                 "issue_cancel_token",
                 vec![Value::Int(7), Value::Int(booking_id)],
@@ -838,6 +838,26 @@ mod tests {
             body: serde_json::json!({"token":token}).to_string(),
             remote_addr: None,
         };
+        let expired_token = issue_cancel();
+        let expired_hash = format!("{:x}", Sha256::digest(expired_token.as_bytes()));
+        zelyra_database::execute_query(&url, "UPDATE booking_cancel_tokens SET expires_at = '2000-01-01 00:00:00' WHERE token_hash = :hash", vec![("hash".into(), QueryValue::String(expired_hash))]).unwrap();
+        assert_eq!(
+            cancel_app.dispatch(&make_cancel(&expired_token)).status,
+            404
+        );
+        let revoked_token = issue_cancel();
+        let revoked_hash = format!("{:x}", Sha256::digest(revoked_token.as_bytes()));
+        zelyra_database::execute_query(
+            &url,
+            "UPDATE booking_cancel_tokens SET revoked = true WHERE token_hash = :hash",
+            vec![("hash".into(), QueryValue::String(revoked_hash))],
+        )
+        .unwrap();
+        assert_eq!(
+            cancel_app.dispatch(&make_cancel(&revoked_token)).status,
+            404
+        );
+        let cancel_token = issue_cancel();
         let mut forged = make_cancel(&cancel_token);
         forged.body = serde_json::json!({"token":cancel_token, "tenant_id":9}).to_string();
         assert_eq!(cancel_app.dispatch(&forged).status, 400);
