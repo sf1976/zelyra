@@ -37,33 +37,41 @@ use zelyra_runtime::{
     execute_api_function_with_capabilities_and_policies,
     execute_function_captured_with_capabilities_and_policies,
     execute_function_streaming_captured_with_host_services_and_capabilities_and_policies,
-    execute_function_with_capabilities_and_policies, verify as verify_program, FileSystemPolicy,
-    HostFileMetadata, HostHttpResponse, HostServices, MailPolicy, NetworkPolicy, ProcessPolicy,
-    RuntimePolicy, SystemHostServices, Value as RuntimeValue, VerificationResult,
-    VerificationStatus, KNOWN_CAPABILITIES, MAX_CONFIGURED_FUNCTION_CALL_DEPTH,
+    execute_function_with_capabilities_and_policies,
+    execute_outbox_function_with_capabilities_and_policies, verify as verify_program,
+    FileSystemPolicy, HostFileMetadata, HostHttpResponse, HostServices, MailAccount, MailPolicy,
+    NetworkPolicy, ProcessPolicy, RuntimePolicy, SystemHostServices, Value as RuntimeValue,
+    VerificationResult, VerificationStatus, KNOWN_CAPABILITIES, MAX_CONFIGURED_FUNCTION_CALL_DEPTH,
 };
 use zelyra_web::{
-    audit_insert_queries, html_escape, parse_urlencoded, serve_app, serve_app_listener, ApiRoute,
-    AuthRoute, CorsPolicy, CrudActionRoute, CrudRoute, CsrfProtection, FormRoute,
-    ProjectUiCatalogs, Response, Route, RouteData, RouteQuery, TableViewFilter,
-    TableViewFilterKind, TableViewRoute, UiLanguage, UiLevel, WebApp, PROJECT_THEME_CSS_PATH,
+    html_escape, parse_urlencoded, serve_app, serve_app_listener, ApiRoute, AuthRoute, CorsPolicy,
+    CrudActionRoute, CrudRoute, CsrfProtection, FormRoute, ProjectUiCatalogs, Response, Route,
+    RouteData, RouteQuery, TableViewFilter, TableViewFilterKind, TableViewRoute, UiLanguage,
+    UiLevel, WebApp, PROJECT_THEME_CSS_PATH,
 };
+use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(test)]
 static TEST_ENVIRONMENT_LOCK: Mutex<()> = Mutex::new(());
 
 mod account_cli;
 mod architecture;
+mod auth_permission_schema;
 mod auth_reset_limits;
+mod calendar_admin;
+mod calendar_public_booking;
+mod calendar_views;
 mod canonical_templates;
 mod command_dispatch;
 mod console;
 mod database_cli;
 mod decision_cli;
+mod diagnostic_language;
 mod diff_verify;
 mod docs;
 mod edit;
 mod editor;
+mod file_retention_admin;
 mod formatter;
 mod help;
 mod holes;
@@ -71,11 +79,14 @@ mod impact;
 mod language_service;
 mod laravel_migrator;
 mod lsp;
+mod mail_overview;
+mod mail_webhook;
 mod module_cli;
 mod module_init;
 mod module_settings;
 mod outbox_cli;
 mod packages;
+mod privacy_admin;
 mod privacy_cli;
 mod project;
 mod project_layout;
@@ -85,6 +96,7 @@ mod route_cli;
 mod semantic_index;
 mod service_cli;
 mod smt_cli;
+mod storage_accounts_admin;
 mod task_cli;
 mod tenant_boundary;
 mod terminal;
@@ -210,6 +222,7 @@ Token- und Konfigurationsreferenz: https://github.com/sf1976/zelyra/blob/main/do
 "#;
 
 fn usage() {
+    eprintln!("  global: [--error-language en|de] selects supported diagnostic text (default: en)");
     eprintln!(
         "  zelyra uninstall [--yes] [--dry-run] removes the active installation after confirmation"
     );
@@ -266,6 +279,8 @@ fn version_command() -> ExitCode {
 
 const MACHINE_SCHEMA_VERSION: &str = "1";
 
+use diagnostic_language::ErrorLanguage;
+
 struct JsonDiagnosticCollector {
     path: String,
     source: String,
@@ -276,6 +291,11 @@ thread_local! {
     static JSON_DIAGNOSTICS: RefCell<Option<JsonDiagnosticCollector>> = const { RefCell::new(None) };
     static PROJECT_SOURCES: RefCell<Vec<project::ProjectSource>> = const { RefCell::new(Vec::new()) };
     static PROJECT_MODULES: RefCell<Vec<project::ProjectModule>> = const { RefCell::new(Vec::new()) };
+    static ERROR_LANGUAGE: std::cell::Cell<ErrorLanguage> = const { std::cell::Cell::new(ErrorLanguage::English) };
+}
+
+fn set_error_language(language: ErrorLanguage) {
+    ERROR_LANGUAGE.with(|selected| selected.set(language));
 }
 
 fn database_usage() {
@@ -481,8 +501,33 @@ ZELYRA_DB_TLS_MODE=disabled
 # ZELYRA_SMTP_FROM=Zelyra <no-reply@example.test>
 # ZELYRA_SMTP_USERNAME=
 # ZELYRA_SMTP_PASSWORD=
+# For operator-owned SMTP accounts per tenant, copy
+# secrets/mail-accounts.example.toml to secrets/mail-accounts.toml, set mode 0600,
+# and use only ZELYRA_MAIL_ACCOUNTS_FILE (do not combine with ZELYRA_SMTP_*).
+# ZELYRA_MAIL_ACCOUNTS_FILE=secrets/mail-accounts.toml
 # Queue with mail_queue and deliver only through an explicit outbox worker.
 # See https://github.com/sf1976/zelyra/blob/main/docs/mail.en.md
+# Optional shared private S3-compatible FileRef storage. Local storage remains
+# the default. Keep access secrets in this ignored .env file or a secret store;
+# never put them in zelyra.toml, source code, or a request.
+# ZELYRA_STORAGE_BACKEND=s3
+# ZELYRA_STORAGE_S3_ENDPOINT=https://s3.eu-central-1.amazonaws.com
+# ZELYRA_STORAGE_S3_REGION=eu-central-1
+# ZELYRA_STORAGE_S3_BUCKET=company-private-files
+# ZELYRA_STORAGE_S3_ACCESS_KEY_ID=
+# ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY=
+# ZELYRA_STORAGE_S3_PREFIX=zelyra
+# Private/ULA self-hosted endpoints require explicit opt-in; link-local remains blocked.
+# ZELYRA_STORAGE_S3_ALLOW_PRIVATE_ENDPOINT=false
+# Plain HTTP is permitted only for an explicitly enabled loopback test service.
+# ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP=false
+# Optional private CA path; for Compose, mount it read-only into the container.
+# ZELYRA_STORAGE_S3_CA_CERT=/run/secrets/s3-ca.pem
+# For separate operator-owned tenant accounts, copy
+# secrets/storage-accounts.example.toml to storage-accounts.toml, set its mode
+# to 0600, and use backend=tenant_accounts. In Compose, keep the file in ./secrets.
+# ZELYRA_STORAGE_BACKEND=tenant_accounts
+# ZELYRA_STORAGE_ACCOUNTS_FILE=secrets/storage-accounts.toml
 # Optional password recovery mail delivery. Configure these values only when
 # auth declares a reset_tokens table; credentials remain local secrets.
 # ZELYRA_PUBLIC_BASE_URL=https://app.example.test
@@ -1077,6 +1122,95 @@ console = false
         // This directory is the optional, path-bounded static document root.
         // Apache/Nginx may still serve it directly and proxy app routes.
         ("public/.keep", String::new()),
+        ("secrets/.keep", String::new()),
+        (
+            "secrets/storage-accounts.example.toml",
+            "# Copy to storage-accounts.toml and set ZELYRA_STORAGE_BACKEND=tenant_accounts.\n# Keep real credentials in the ignored storage-accounts.toml file.\n\n[[accounts]]\ntenant_id = 7\nbackend = \"s3\"\nendpoint = \"https://s3.eu-central-1.amazonaws.com\"\nregion = \"eu-central-1\"\nbucket = \"company-private-files\"\naccess_key_id = \"replace-with-operator-key\"\nsecret_access_key = \"replace-with-operator-secret\"\nprefix = \"tenant-7\"\nallow_private_endpoint = false\nallow_local_http = false\n# ca_certificate = \"secrets/s3-ca.pem\"\n\n# Local accounts are also supported:\n# [[accounts]]\n# tenant_id = 8\n# backend = \"local\"\n# root = \"storage/tenant-8\"\n\n# SFTP accounts require a verified SHA-256 host-key pin:\n# [[accounts]]\n# tenant_id = 9\n# backend = \"sftp\"\n# root = \"/srv/zelyra\"\n# sftp_host = \"sftp.internal.example\"\n# sftp_port = 22\n# sftp_username = \"tenant-nine\"\n# sftp_password = \"replace-with-operator-secret\"\n# sftp_host_key_sha256 = \"SHA256:replace-with-verified-fingerprint\"\n
+# WebDAV uses HTTPS with a server-owned account; local HTTP is for loopback tests only:
+# [[accounts]]
+# tenant_id = 10
+# backend = \"webdav\"
+# root = \"/zelyra\"
+# webdav_endpoint = \"https://webdav.internal.example/dav/\"
+# webdav_username = \"tenant-ten\"
+# webdav_password = \"replace-with-operator-secret\"
+# webdav_allow_local_http = false
+#
+# FTPS uses explicit TLS and certificate verification:
+# [[accounts]]
+# tenant_id = 12
+# backend = \"ftps\"
+# root = \"/zelyra\"
+# ftps_host = \"ftps.internal.example\"
+# ftps_port = 21
+# ftps_username = \"tenant-twelve\"
+# ftps_password = \"replace-with-operator-secret\"
+# ftps_ca_certificate = \"secrets/ftps-ca.pem\"
+
+# Insecure legacy FTP is disabled unless this explicit environment opt-in is set.
+# It transmits credentials and file data without encryption; use only on a trusted isolated network.
+# ZELYRA_STORAGE_ALLOW_INSECURE_FTP=true
+# [[accounts]]
+# tenant_id = 13
+# backend = \"ftp\"
+# root = \"/zelyra\"
+# ftp_host = \"legacy-ftp.internal.example\"
+# ftp_port = 21
+# ftp_username = \"tenant-thirteen\"
+# ftp_password = \"replace-with-operator-secret\"
+
+# Optional rclone remote (disabled until this explicit operator grant is true):
+# ZELYRA_STORAGE_RCLONE_ENABLED=true
+# [[accounts]]
+# tenant_id = 14
+# backend = \"rclone\"
+# provider_label = \"gdrive\"
+# location = \"eu\"
+# operator = \"Google Drive\"
+# quota_bytes = 10737418240
+# active = true
+# root = \"zelyra\"
+# rclone_program = \"/usr/bin/rclone\"
+# rclone_config_file = \"/run/zelyra-secrets/rclone.conf\"
+# rclone_remote = \"gdrive-private\"
+#
+# Microsoft OneDrive / SharePoint via rclone (operator-owned rclone.conf):
+# [[accounts]]
+# tenant_id = 15
+# backend = \"rclone\"
+# provider_label = \"onedrive\"
+# location = \"eu\"
+# operator = \"Microsoft\"
+# quota_bytes = 10737418240
+# active = true
+# root = \"zelyra\"
+# rclone_program = \"/usr/bin/rclone\"
+# rclone_config_file = \"/run/zelyra-secrets/rclone.conf\"
+# rclone_remote = \"onedrive-private\"
+#
+# Wasabi S3-compatible object storage (replace with your Wasabi region/bucket/keys):
+# [[accounts]]
+# tenant_id = 16
+# backend = \"s3\"
+# provider_label = \"wasabi\"
+# location = \"eu-central-1\"
+# operator = \"Wasabi\"
+# quota_bytes = 10737418240
+# active = true
+# endpoint = \"https://s3.eu-central-1.wasabisys.com\"
+# region = \"eu-central-1\"
+# bucket = \"company-wasabi-files\"
+# access_key_id = \"replace-with-wasabi-key\"
+# secret_access_key = \"replace-with-wasabi-secret\"
+# prefix = \"tenant-16\"
+# allow_private_endpoint = false
+# allow_local_http = false
+".to_owned(),
+        ),
+        (
+            "secrets/mail-accounts.example.toml",
+            "# Copy to mail-accounts.toml and set ZELYRA_MAIL_ACCOUNTS_FILE.\n# Protect the real file with mode 0600; never commit it.\n# account_id defaults to \"default\" for backward compatibility.\n\n[[accounts]]\ntenant_id = 7\naccount_id = \"default\"\nprovider = \"smtp\"\nhost = \"smtp.example.test\"\nsecurity = \"starttls\"\n# port defaults to 587 for starttls, 465 for implicit_tls, and 25 for local_plaintext.\nusername = \"tenant-seven-user\"\npassword = \"replace-with-operator-secret\"\nfrom = \"Business <mail@example.test>\"\n# In Compose, mount private CA files under ./secrets and use /run/zelyra-secrets/...\n# ca_certificate = \"/run/zelyra-secrets/smtp-ca.pem\"\n\n[[accounts]]\ntenant_id = 7\naccount_id = \"billing\"\nprovider = \"smtp\"\nhost = \"smtp-billing.example.test\"\nsecurity = \"starttls\"\nusername = \"tenant-seven-billing\"\npassword = \"replace-with-operator-secret\"\nfrom = \"Billing <billing@example.test>\"\n\n# API accounts use fixed HTTPS endpoints. Add api.mailjet.com or\n# mandrillapp.com to the project's explicit Network allow-list.\n[[accounts]]\ntenant_id = 8\naccount_id = \"transactional\"\nprovider = \"mailjet\"\napi_key = \"replace-with-mailjet-public-key\"\napi_secret = \"replace-with-mailjet-private-key\"\nfrom = \"Business <mail@example.test>\"\n\n[[accounts]]\ntenant_id = 9\nprovider = \"mandrill\"\napi_key = \"replace-with-mailchimp-transactional-api-key\"\nfrom = \"Business <mail@example.test>\"\n".to_owned(),
+        ),
         // Keep the conventional module source directory present so the
         // generated Dockerfile can copy it even for a fresh single-file app.
         ("src/.keep", String::new()),
@@ -1194,12 +1328,26 @@ console = false
       ZELYRA_SMTP_FROM: ${ZELYRA_SMTP_FROM:-}
       ZELYRA_SMTP_USERNAME: ${ZELYRA_SMTP_USERNAME:-}
       ZELYRA_SMTP_PASSWORD: ${ZELYRA_SMTP_PASSWORD:-}
+      ZELYRA_MAIL_ACCOUNTS_FILE: ${ZELYRA_MAIL_ACCOUNTS_FILE:+/run/zelyra-secrets/mail-accounts.toml}
+      ZELYRA_STORAGE_BACKEND: ${ZELYRA_STORAGE_BACKEND:-local}
+      ZELYRA_STORAGE_ACCOUNTS_FILE: ${ZELYRA_STORAGE_ACCOUNTS_FILE:+/run/zelyra-secrets/storage-accounts.toml}
+      ZELYRA_STORAGE_S3_ENDPOINT: ${ZELYRA_STORAGE_S3_ENDPOINT:-}
+      ZELYRA_STORAGE_S3_REGION: ${ZELYRA_STORAGE_S3_REGION:-}
+      ZELYRA_STORAGE_S3_BUCKET: ${ZELYRA_STORAGE_S3_BUCKET:-}
+      ZELYRA_STORAGE_S3_ACCESS_KEY_ID: ${ZELYRA_STORAGE_S3_ACCESS_KEY_ID:-}
+      ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY: ${ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY:-}
+      ZELYRA_STORAGE_S3_PREFIX: ${ZELYRA_STORAGE_S3_PREFIX:-}
+      ZELYRA_STORAGE_S3_ALLOW_PRIVATE_ENDPOINT: ${ZELYRA_STORAGE_S3_ALLOW_PRIVATE_ENDPOINT:-}
+      ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP: ${ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP:-}
+      ZELYRA_STORAGE_S3_CA_CERT: ${ZELYRA_STORAGE_S3_CA_CERT:-}
       ZELYRA_RESET_DELIVERY_KEY: ${ZELYRA_RESET_DELIVERY_KEY:-}
     depends_on:
       mariadb:
         condition: service_healthy
     ports:
       - "127.0.0.1:__HOST_PORT__:__WEB_PORT__"
+    volumes:
+      - ./secrets:/run/zelyra-secrets:ro
 
 volumes:
   zelyra_mariadb_data:
@@ -1259,20 +1407,20 @@ CMD ["zelyra", "serve", "main.zyl", "0.0.0.0:__WEB_PORT__"]
             ),
             (
                 ".dockerignore",
-                ".git\ntarget\n.env\n.env.*\n*.sqlite3\n*.db\n*.pem\n*.key\n*.p12\n*.pfx\n".to_owned(),
+                ".git\ntarget\n.env\n.env.*\nsecrets/*.toml\n*.sqlite3\n*.db\n*.pem\n*.key\n*.p12\n*.pfx\n".to_owned(),
             ),
             (
                 ".gitignore",
-                ".env\ntarget/\n.zelyra/schedules.cron\n".to_owned(),
+                ".env\ntarget/\n.zelyra/schedules.cron\nsecrets/*.toml\n!secrets/*.example.toml\n".to_owned(),
             ),
         ]);
     } else {
         files.extend([
             (
                 ".env.example",
-                "# Copy settings here when the project needs them.\n# DATABASE_URL=mariadb://<user>:<password>@127.0.0.1:3306/<database>\n".to_owned(),
+                "# Copy settings here when the project needs them.\n# DATABASE_URL=mariadb://<user>:<password>@127.0.0.1:3306/<database>\n# For tenant-bound application email, copy secrets/mail-accounts.example.toml\n# to secrets/mail-accounts.toml, set mode 0600, then set this path.\n# ZELYRA_MAIL_ACCOUNTS_FILE=secrets/mail-accounts.toml\n".to_owned(),
             ),
-            (".gitignore", ".env\ntarget/\n.zelyra/schedules.cron\n".to_owned()),
+            (".gitignore", ".env\ntarget/\n.zelyra/schedules.cron\nsecrets/*.toml\n!secrets/*.example.toml\n".to_owned()),
         ]);
     }
     for (name, contents) in files {
@@ -1420,6 +1568,11 @@ fn span_value(source: &str, span: zelyra_ast::Span) -> Value {
 }
 
 fn diagnostic_with_span(path: &str, code: &str, message: &str, span: zelyra_ast::Span) {
+    let language = ERROR_LANGUAGE.with(std::cell::Cell::get);
+    let source_message = message;
+    let localized = diagnostic_language::translate(language, code, message);
+    let message = localized.as_ref();
+    let remedy = diagnostic_language::remedy(language, code, source_message);
     let source =
         PROJECT_SOURCES.with(|sources| sources.borrow().get(span.source_id as usize).cloned());
     let captured = JSON_DIAGNOSTICS.with(|collector| {
@@ -1437,13 +1590,17 @@ fn diagnostic_with_span(path: &str, code: &str, message: &str, span: zelyra_ast:
         let source_text = source
             .as_ref()
             .map_or(collector.source.as_str(), |source| source.text.as_str());
-        collector.diagnostics.push(json!({
+        let mut diagnostic = json!({
             "code": code,
             "severity": "error",
             "message": message,
             "file": file,
             "span": span_value(source_text, span)
-        }));
+        });
+        if let Some(remedy) = &remedy {
+            diagnostic["remedy"] = Value::String(remedy.to_string());
+        }
+        collector.diagnostics.push(diagnostic);
         true
     });
     if !captured {
@@ -1453,6 +1610,17 @@ fn diagnostic_with_span(path: &str, code: &str, message: &str, span: zelyra_ast:
             span.line,
             span.column
         );
+        if let Some(remedy) = remedy {
+            eprintln!(
+                "\n{}: {}",
+                if language == ErrorLanguage::German {
+                    "Lösung"
+                } else {
+                    "Solution"
+                },
+                remedy
+            );
+        }
     }
 }
 
@@ -2498,9 +2666,189 @@ fn validate_view_properties(
     valid
 }
 
+fn page_public_token_route(
+    program: &zelyra_ast::Program,
+    page: &zelyra_ast::PageDef,
+) -> Option<zelyra_web::RoutePublicToken> {
+    let token = page.public_token.as_ref()?;
+    let table = program
+        .tables
+        .iter()
+        .find(|table| table.name == token.table)?;
+    let physical = |name: &str| {
+        table
+            .columns
+            .iter()
+            .find(|column| column.name == name)
+            .map(|column| {
+                column
+                    .storage_name
+                    .clone()
+                    .unwrap_or_else(|| column.name.clone())
+            })
+    };
+    let id = table.columns.iter().find(|column| column.primary_key)?;
+    let tenant = table.tenant_scope.as_ref()?;
+    let mut placeholders = page.path.split('{').skip(1);
+    let path_parameter = placeholders.next()?.split_once('}')?.0;
+    if placeholders.next().is_some() {
+        return None;
+    }
+    Some(zelyra_web::RoutePublicToken {
+        table: table.name.clone(),
+        id_column: physical(&id.name)?,
+        tenant_column: physical(&tenant.column)?,
+        hash_column: physical(&token.hash_field)?,
+        viewed_column: token.viewed_field.as_deref().and_then(physical),
+        path_parameter: path_parameter.to_owned(),
+    })
+}
+
+fn page_public_token_integer_type(ty: &Type, program: &zelyra_ast::Program) -> bool {
+    match ty {
+        Type::Int | Type::UInt => true,
+        Type::Named(name) if name == "Id" => true,
+        Type::Named(name) => program
+            .types
+            .iter()
+            .find(|alias| alias.name == *name)
+            .is_some_and(|alias| page_public_token_integer_type(&alias.target, program)),
+        _ => false,
+    }
+}
+
 fn validate_page_data(path: &str, program: &zelyra_ast::Program) -> bool {
     let mut valid = true;
     for page in &program.pages {
+        if let Some(token) = &page.public_token {
+            let fail = |code: &str, message: &str, span: zelyra_ast::Span| {
+                diagnostic(path, code, message, span.line, span.column);
+            };
+            let table = program
+                .tables
+                .iter()
+                .find(|table| table.name == token.table);
+            let target_ok =
+                table.is_some_and(|table| {
+                    let id = table.columns.iter().find(|column| column.primary_key);
+                    let tenant = table.tenant_scope.as_ref();
+                    let hash = table
+                        .columns
+                        .iter()
+                        .find(|column| column.name == token.hash_field);
+                    let viewed = token
+                        .viewed_field
+                        .as_ref()
+                        .map(|name| table.columns.iter().find(|column| column.name == *name));
+                    id.is_some_and(|column| page_public_token_integer_type(&column.ty, program))
+                        && tenant.is_some_and(|scope| {
+                            table.columns.iter().any(|column| {
+                                column.name == scope.column
+                                    && page_public_token_integer_type(&column.ty, program)
+                            })
+                        }) && hash.is_some_and(|column| {
+                        (column.ty == Type::String
+                            || matches!(&column.ty, Type::Option(inner) if **inner == Type::String))
+                            && column.length == Some(64)
+                            && column.unique
+                    }) && viewed.is_none_or(|column| {
+                        column.is_some_and(|column| {
+                            matches!(&column.ty, Type::Option(inner) if **inner == Type::Timestamp)
+                        })
+                    })
+                });
+            if !target_ok {
+                fail(
+                    "E-VIEW-046",
+                    "public_token requires a tenant-scoped table with an integer primary key, an integer tenant key, a unique String(64) hash field, and an optional Timestamp viewed field",
+                    token.span,
+                );
+                valid = false;
+            }
+            let token_params =
+                page_template_bindings(&page.path, &[], &[], None, false, false, &[]);
+            let token_names = token_params.keys().collect::<Vec<_>>();
+            if token_names.len() != 1 {
+                fail(
+                    "E-VIEW-047",
+                    "public_token page route must declare exactly one path parameter",
+                    token.span,
+                );
+                valid = false;
+            }
+            if page.requires_auth {
+                fail(
+                    "E-VIEW-048",
+                    "public_token pages cannot require an authenticated session",
+                    token.span,
+                );
+                valid = false;
+            }
+            if !page.permissions.is_empty() {
+                fail(
+                    "E-VIEW-048",
+                    "public_token pages cannot require authenticated permissions",
+                    token.span,
+                );
+                valid = false;
+            }
+            if page.data.is_empty() {
+                fail(
+                    "E-VIEW-049",
+                    "public_token pages require typed page data queries",
+                    token.span,
+                );
+                valid = false;
+            }
+            if page.session_user_id {
+                fail(
+                    "E-VIEW-050",
+                    "public_token pages cannot use authenticated session identity",
+                    token.span,
+                );
+                valid = false;
+            }
+            if page
+                .inputs
+                .iter()
+                .any(|input| input.name == "public_record_id" || input.name == "public_tenant_id")
+                || token_params.contains_key("public_record_id")
+                || token_params.contains_key("public_tenant_id")
+            {
+                fail("E-VIEW-051", "public_token parameters `public_record_id` and `public_tenant_id` are reserved", token.span);
+                valid = false;
+            }
+            for data in &page.data {
+                let parameters =
+                    zelyra_database::named_parameter_names(&data.query).unwrap_or_default();
+                if !parameters.iter().any(|name| name == "public_record_id")
+                    || !parameters.iter().any(|name| name == "public_tenant_id")
+                {
+                    fail("E-VIEW-052", "every public_token page query must be a SELECT bounded by :public_record_id and :public_tenant_id", data.span);
+                    valid = false;
+                }
+            }
+        }
+        if page.session_user_id && !page.requires_auth {
+            diagnostic(
+                path,
+                "E-VIEW-043",
+                "page session identity requires `requires auth`",
+                page.span.line,
+                page.span.column,
+            );
+            valid = false;
+        }
+        if page.session_user_id && page.data.is_empty() {
+            diagnostic(
+                path,
+                "E-VIEW-044",
+                "page session identity requires at least one typed page data query",
+                page.span.line,
+                page.span.column,
+            );
+            valid = false;
+        }
         if let Some(content_type) = &page.content_type {
             if let Err(message) = zelyra_web::validate_page_content_type(content_type) {
                 diagnostic(
@@ -2744,8 +3092,41 @@ fn validate_page_inputs(path: &str, program: &zelyra_ast::Program) -> bool {
     for page in &program.pages {
         let route_names =
             page_template_bindings(&page.path, &[], &[], page.page_size, false, false, &[]);
+        if page.session_user_id && route_names.contains_key("user_id") {
+            diagnostic(
+                path,
+                "E-VIEW-045",
+                "page route parameter `user_id` conflicts with the authenticated session identity",
+                page.span.line,
+                page.span.column,
+            );
+            valid = false;
+        }
+        if page.public_token.is_some()
+            && (route_names.contains_key("public_record_id")
+                || route_names.contains_key("public_tenant_id"))
+        {
+            diagnostic(
+                path,
+                "E-VIEW-051",
+                "page route parameters `public_record_id` and `public_tenant_id` are reserved",
+                page.span.line,
+                page.span.column,
+            );
+            valid = false;
+        }
         let mut names = HashSet::new();
         for input in &page.inputs {
+            if page.session_user_id && input.name == "user_id" {
+                diagnostic(
+                    path,
+                    "E-VIEW-045",
+                    "page input `user_id` conflicts with the authenticated session identity",
+                    input.span.line,
+                    input.span.column,
+                );
+                valid = false;
+            }
             if !names.insert(input.name.as_str()) {
                 diagnostic(
                     path,
@@ -6089,6 +6470,13 @@ fn project_uses_reserved_route(program: &zelyra_ast::Program, reserved_path: &st
         .pages
         .iter()
         .any(|page| zelyra_web::route_pattern_matches_path(&page.path, reserved_path))
+        || program.forms.iter().any(|form| {
+            let path = form
+                .path
+                .clone()
+                .unwrap_or_else(|| format!("/forms/{}", form.name));
+            zelyra_web::route_pattern_matches_path(&path, reserved_path)
+        })
         || program
             .apis
             .iter()
@@ -8294,6 +8682,206 @@ fn validate_project_features(path: &str, program: &zelyra_ast::Program) -> Resul
             return Err(());
         }
     };
+    let public_calendar_booking = match calendar_public_booking::project_enabled(path) {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            diagnostic(path, "E-CALENDAR-005", &error, 1, 1);
+            return Err(());
+        }
+    };
+    let public_calendar_cancellation = match calendar_public_booking::cancellation_enabled(path) {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            diagnostic(path, "E-CALENDAR-005", &error, 1, 1);
+            return Err(());
+        }
+    };
+    if public_calendar_cancellation
+        && (!feature_enabled(&features, "api") || !feature_enabled(&features, "web"))
+    {
+        diagnostic(
+            path,
+            "E-FEATURE-001",
+            "public calendar cancellation requires the API and web features",
+            1,
+            1,
+        );
+        return Err(());
+    }
+    if public_calendar_cancellation && !calendar_public_booking::compatible_cancellation(program) {
+        diagnostic(
+            path,
+            "E-CALENDAR-005",
+            "public cancellation requires the native cancellation token table and handler contract",
+            1,
+            1,
+        );
+        return Err(());
+    }
+    if public_calendar_cancellation
+        && project_uses_reserved_route(program, calendar_public_booking::CANCEL_PATH)
+    {
+        diagnostic(
+            path,
+            "E-WEB-005",
+            "route conflicts with the enabled public calendar cancellation endpoint",
+            1,
+            1,
+        );
+        return Err(());
+    }
+    let public_calendar_rescheduling = match calendar_public_booking::rescheduling_enabled(path) {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            diagnostic(path, "E-CALENDAR-005", &error, 1, 1);
+            return Err(());
+        }
+    };
+    if public_calendar_rescheduling
+        && (!feature_enabled(&features, "api") || !feature_enabled(&features, "web"))
+    {
+        diagnostic(
+            path,
+            "E-FEATURE-001",
+            "public calendar rescheduling requires the API and web features",
+            1,
+            1,
+        );
+        return Err(());
+    }
+    if public_calendar_rescheduling && !calendar_public_booking::compatible_rescheduling(program) {
+        diagnostic(
+            path,
+            "E-CALENDAR-005",
+            "public rescheduling requires the native rescheduling token table and handler contract",
+            1,
+            1,
+        );
+        return Err(());
+    }
+    if public_calendar_rescheduling
+        && project_uses_reserved_route(program, calendar_public_booking::RESCHEDULE_PATH)
+    {
+        diagnostic(
+            path,
+            "E-WEB-005",
+            "route conflicts with the enabled public calendar rescheduling endpoint",
+            1,
+            1,
+        );
+        return Err(());
+    }
+    let public_calendar_feed = match calendar_public_booking::feed_enabled(path) {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            diagnostic(path, "E-CALENDAR-005", &error, 1, 1);
+            return Err(());
+        }
+    };
+    if public_calendar_feed
+        && (!feature_enabled(&features, "api") || !feature_enabled(&features, "web"))
+    {
+        diagnostic(
+            path,
+            "E-FEATURE-001",
+            "public calendar feed requires the API and web features",
+            1,
+            1,
+        );
+        return Err(());
+    }
+    if public_calendar_feed && !calendar_public_booking::compatible_feed(program) {
+        diagnostic(
+            path,
+            "E-CALENDAR-005",
+            "public feed requires the native feed token table and handler contract",
+            1,
+            1,
+        );
+        return Err(());
+    }
+    if public_calendar_feed
+        && project_uses_reserved_route(program, calendar_public_booking::FEED_PATH)
+    {
+        diagnostic(
+            path,
+            "E-WEB-005",
+            "route conflicts with the enabled public calendar feed endpoint",
+            1,
+            1,
+        );
+        return Err(());
+    }
+    if public_calendar_booking
+        && (!feature_enabled(&features, "api") || !feature_enabled(&features, "web"))
+    {
+        diagnostic(
+            path,
+            "E-FEATURE-001",
+            "public calendar booking requires the API and web features",
+            1,
+            1,
+        );
+        return Err(());
+    }
+    if public_calendar_booking && !calendar_public_booking::compatible_program(program) {
+        diagnostic(
+            path,
+            "E-CALENDAR-005",
+            "public booking requires the native booking token table and handler contract",
+            1,
+            1,
+        );
+        return Err(());
+    }
+    if public_calendar_booking
+        && (project_uses_reserved_route(program, calendar_public_booking::PATH)
+            || project_uses_reserved_route(program, calendar_public_booking::SLOTS_PATH))
+    {
+        diagnostic(
+            path,
+            "E-WEB-005",
+            "route conflicts with the enabled public calendar booking or slot endpoint",
+            1,
+            1,
+        );
+        return Err(());
+    }
+    if (public_calendar_booking || public_calendar_cancellation || public_calendar_rescheduling)
+        && (project_uses_reserved_route(program, calendar_public_booking::PUBLIC_UI_PATH)
+            || project_uses_reserved_route(program, calendar_public_booking::PUBLIC_UI_SCRIPT_PATH))
+    {
+        diagnostic(
+            path,
+            "E-WEB-005",
+            "route conflicts with the enabled public calendar interaction page or script",
+            1,
+            1,
+        );
+        return Err(());
+    }
+    if calendar_admin::compatible_program(program)
+        && !program.auth.is_empty()
+        && [
+            calendar_admin::MANAGE_UI_PATH,
+            calendar_admin::MANAGE_UI_SCRIPT_PATH,
+            calendar_admin::MANAGE_SCHEDULE_PATH,
+            calendar_admin::MANAGE_TOKENS_UI_PATH,
+            calendar_admin::MANAGE_TOKENS_SCRIPT_PATH,
+            calendar_admin::MANAGE_TOKENS_PATH,
+        ]
+        .iter()
+        .any(|reserved| project_uses_reserved_route(program, reserved))
+    {
+        diagnostic(
+            path,
+            "E-CALENDAR-006",
+            "route conflicts with authenticated calendar schedule or token administration",
+            1,
+            1,
+        );
+        return Err(());
+    }
     let web_used = !program.pages.is_empty()
         || !program.forms.is_empty()
         || !program.tableviews.is_empty()
@@ -8584,8 +9172,12 @@ fn project_network_policy(path: &str) -> Result<Option<NetworkPolicy>, String> {
             _ => return Err(format!("unknown network setting {key}")),
         }
     }
+    let allowed_hosts = allowed_hosts.unwrap_or_default();
+    if allowed_hosts.iter().any(|host| host == "*") && allowed_hosts.len() != 1 {
+        return Err("network allowed_hosts wildcard must be the sole entry".into());
+    }
     Ok(Some(NetworkPolicy {
-        allowed_hosts: allowed_hosts.unwrap_or_default(),
+        allowed_hosts,
         timeout_ms,
         max_response_bytes,
     }))
@@ -8709,6 +9301,7 @@ fn project_runtime_limits(path: &str) -> Result<ProjectRuntimeLimits, String> {
 }
 
 fn project_mail_policy(path: &str) -> Result<Option<MailPolicy>, String> {
+    let accounts_file = project_optional_setting(path, "ZELYRA_MAIL_ACCOUNTS_FILE")?;
     let host = project_optional_setting(path, "ZELYRA_SMTP_HOST")?;
     let raw_port = project_optional_setting(path, "ZELYRA_SMTP_PORT")?;
     let security = project_optional_setting(path, "ZELYRA_SMTP_SECURITY")?;
@@ -8716,6 +9309,249 @@ fn project_mail_policy(path: &str) -> Result<Option<MailPolicy>, String> {
     let password = project_optional_setting(path, "ZELYRA_SMTP_PASSWORD")?;
     let ca_certificate_path = project_optional_setting(path, "ZELYRA_SMTP_CA_CERT")?;
     let from = project_optional_setting(path, "ZELYRA_SMTP_FROM")?;
+    if let Some(accounts_file) = accounts_file {
+        if [
+            host.as_ref(),
+            raw_port.as_ref(),
+            security.as_ref(),
+            username.as_ref(),
+            password.as_ref(),
+            ca_certificate_path.as_ref(),
+            from.as_ref(),
+        ]
+        .into_iter()
+        .any(|value| value.is_some())
+        {
+            return Err(
+                "ZELYRA_MAIL_ACCOUNTS_FILE cannot be combined with ZELYRA_SMTP_* settings".into(),
+            );
+        }
+        let mut document = read_tenant_mail_accounts(path, &accounts_file)?;
+        if document.accounts.is_empty() || document.accounts.len() > 1_000 {
+            return Err("mail accounts file must contain between 1 and 1000 SMTP accounts".into());
+        }
+        let mut tenant_accounts = HashMap::new();
+        for mut account in document.accounts.drain(..) {
+            if account.tenant_id <= 0 {
+                return Err("mail account tenant_id must be a positive integer".into());
+            }
+            let from = account.from.take().unwrap_or_default();
+            if from.trim().is_empty() {
+                return Err(format!(
+                    "tenant {} mail account requires a non-empty from address",
+                    account.tenant_id
+                ));
+            }
+            let account_id = account
+                .account_id
+                .take()
+                .unwrap_or_else(|| "default".into());
+            if !zelyra_runtime::is_safe_email_account_id(&account_id) {
+                return Err(format!(
+                    "tenant {} mail account ID must be a safe token of at most 64 ASCII letters, digits, `_`, or `-`",
+                    account.tenant_id
+                ));
+            }
+            let provider = account.provider.take().unwrap_or_else(|| "smtp".into());
+            let (
+                host,
+                port,
+                security,
+                username,
+                password,
+                ca_certificate_pem,
+                mandrill_webhook_url,
+                mandrill_webhook_key,
+            ) = match provider.as_str() {
+                "smtp" => {
+                    let host = account.host.take().unwrap_or_default();
+                    if host.trim().is_empty() {
+                        return Err(format!(
+                            "tenant {} SMTP account requires a non-empty host",
+                            account.tenant_id
+                        ));
+                    }
+                    if account.api_key.is_some()
+                        || account.api_secret.is_some()
+                        || account.mandrill_webhook_url.is_some()
+                        || account.mandrill_webhook_key.is_some()
+                    {
+                        return Err(
+                            "SMTP accounts cannot set API credentials or webhook settings".into(),
+                        );
+                    }
+                    if account.username.is_some() != account.password.is_some() {
+                        return Err(format!(
+                            "tenant {} SMTP account username and password must be set together",
+                            account.tenant_id
+                        ));
+                    }
+                    let security = account
+                        .security
+                        .take()
+                        .unwrap_or_else(|| "implicit_tls".into());
+                    let default_port = match security.as_str() {
+                        "implicit_tls" => 465,
+                        "starttls" => 587,
+                        "local_plaintext" => 25,
+                        _ => {
+                            return Err(format!(
+                                    "tenant {} SMTP security must be implicit_tls, starttls, or local_plaintext",
+                                    account.tenant_id
+                                ));
+                        }
+                    };
+                    let port = account.port.take().unwrap_or(default_port);
+                    if port == 0 {
+                        return Err(format!(
+                            "tenant {} SMTP port must be between 1 and 65535",
+                            account.tenant_id
+                        ));
+                    }
+                    let ca_certificate_pem = account
+                        .ca_certificate
+                        .take()
+                        .map(|certificate_path| {
+                            project_smtp_ca_certificate(
+                                path,
+                                certificate_path.to_string_lossy().as_ref(),
+                            )
+                        })
+                        .transpose()?;
+                    (
+                        host,
+                        port,
+                        security,
+                        account.username.take(),
+                        account.password.take(),
+                        ca_certificate_pem,
+                        None,
+                        None,
+                    )
+                }
+                "mailjet" | "mandrill" => {
+                    if account.host.is_some()
+                        || account.port.is_some()
+                        || account.security.is_some()
+                        || account.username.is_some()
+                        || account.password.is_some()
+                        || account.ca_certificate.is_some()
+                    {
+                        return Err(format!(
+                                "tenant {} API mail accounts use fixed HTTPS endpoints; remove SMTP host, port, security, username, password, and CA fields",
+                                account.tenant_id
+                            ));
+                    }
+                    if account.api_key.as_deref().is_none_or(str::is_empty) {
+                        return Err("API mail account requires api_key".into());
+                    }
+                    let api_key = account.api_key.take().expect("validated API key");
+                    let mut mandrill_webhook_url = None;
+                    let mut mandrill_webhook_key = None;
+                    let (host, security, username, password) = if provider == "mailjet" {
+                        if account.mandrill_webhook_url.is_some()
+                            || account.mandrill_webhook_key.is_some()
+                        {
+                            return Err(
+                                "Mailjet accounts cannot set Mandrill webhook settings".into()
+                            );
+                        }
+                        if account.api_secret.as_deref().is_none_or(str::is_empty) {
+                            return Err("Mailjet account requires api_secret".into());
+                        }
+                        let api_secret = account
+                            .api_secret
+                            .take()
+                            .expect("validated Mailjet API secret");
+                        (
+                            "api.mailjet.com".to_owned(),
+                            "mailjet_api".to_owned(),
+                            Some(api_key),
+                            Some(api_secret),
+                        )
+                    } else {
+                        if account.api_secret.is_some() {
+                            return Err("Mailchimp Transactional uses api_key only".into());
+                        }
+                        let webhook_url = account.mandrill_webhook_url.take();
+                        let webhook_key = account.mandrill_webhook_key.take();
+                        if webhook_url.is_some() != webhook_key.is_some() {
+                            return Err(
+                                "Mandrill webhook_url and webhook_key must be set together".into(),
+                            );
+                        }
+                        if let Some(url) = webhook_url.as_deref() {
+                            validate_mandrill_webhook_url(url)?;
+                            if webhook_key
+                                .as_deref()
+                                .is_none_or(|key| key.trim().is_empty() || key.len() > 512)
+                            {
+                                return Err(
+                                    "Mandrill webhook_key must contain 1 to 512 bytes".into()
+                                );
+                            }
+                        }
+                        mandrill_webhook_url = webhook_url;
+                        mandrill_webhook_key = webhook_key;
+                        (
+                            "mandrillapp.com".to_owned(),
+                            "mandrill_api".to_owned(),
+                            None,
+                            Some(api_key),
+                        )
+                    };
+                    (
+                        host,
+                        443,
+                        security,
+                        username,
+                        password,
+                        None,
+                        mandrill_webhook_url,
+                        mandrill_webhook_key,
+                    )
+                }
+                _ => {
+                    return Err(format!(
+                        "tenant {} mail provider must be smtp, mailjet, or mandrill",
+                        account.tenant_id
+                    ));
+                }
+            };
+            let tenant_id = account.tenant_id;
+            let mail_account = MailAccount {
+                host,
+                port,
+                security,
+                username,
+                password,
+                ca_certificate_pem,
+                from,
+                mandrill_webhook_url,
+                mandrill_webhook_key,
+            };
+            if tenant_accounts
+                .entry(tenant_id)
+                .or_insert_with(HashMap::new)
+                .insert(account_id.clone(), mail_account)
+                .is_some()
+            {
+                return Err(format!(
+                    "mail accounts file contains duplicate account ID `{account_id}` for tenant {tenant_id}"
+                ));
+            }
+        }
+        return Ok(Some(MailPolicy {
+            host: None,
+            port: None,
+            security: None,
+            username: None,
+            password: None,
+            ca_certificate_pem: None,
+            from: None,
+            tenant_accounts,
+        }));
+    }
     if [
         host.as_ref(),
         raw_port.as_ref(),
@@ -8768,7 +9604,121 @@ fn project_mail_policy(path: &str) -> Result<Option<MailPolicy>, String> {
         password,
         ca_certificate_pem,
         from: Some(from),
+        tenant_accounts: HashMap::new(),
     }))
+}
+
+const MAX_TENANT_MAIL_CONFIG_BYTES: u64 = 64 * 1024;
+
+fn validate_mandrill_webhook_url(value: &str) -> Result<(), String> {
+    let url = url::Url::parse(value)
+        .map_err(|_| "Mandrill webhook_url must be a valid HTTPS URL".to_owned())?;
+    if value.len() > 2_048
+        || url.scheme() != "https"
+        || url.host_str().is_none_or(str::is_empty)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/__zelyra/mail/webhooks/mandrill"
+    {
+        return Err(
+            "Mandrill webhook_url must be HTTPS, contain no credentials or fragment, and use /__zelyra/mail/webhooks/mandrill".into(),
+        );
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TenantMailAccountsDocument {
+    accounts: Vec<TenantMailAccountConfig>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TenantMailAccountConfig {
+    tenant_id: i64,
+    account_id: Option<String>,
+    provider: Option<String>,
+    host: Option<String>,
+    port: Option<u16>,
+    security: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+    api_key: Option<String>,
+    api_secret: Option<String>,
+    mandrill_webhook_url: Option<String>,
+    mandrill_webhook_key: Option<String>,
+    ca_certificate: Option<PathBuf>,
+    from: Option<String>,
+}
+
+impl Drop for TenantMailAccountConfig {
+    fn drop(&mut self) {
+        self.username.zeroize();
+        self.password.zeroize();
+        self.api_key.zeroize();
+        self.api_secret.zeroize();
+        self.mandrill_webhook_key.zeroize();
+    }
+}
+
+fn read_tenant_mail_accounts(
+    entry_path: &str,
+    configured_path: &str,
+) -> Result<TenantMailAccountsDocument, String> {
+    let configured_path = PathBuf::from(configured_path);
+    let project_directory = Path::new(entry_path)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let path = if configured_path.is_absolute() {
+        configured_path
+    } else {
+        project_directory.join(configured_path)
+    };
+    let metadata = fs::symlink_metadata(&path)
+        .map_err(|_| "cannot inspect tenant mail accounts file".to_owned())?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_TENANT_MAIL_CONFIG_BYTES {
+        return Err(
+            "tenant mail accounts file must be a regular file no larger than 64 KiB".into(),
+        );
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|_| "cannot open tenant mail accounts file".to_owned())?;
+    let opened_metadata = file
+        .metadata()
+        .map_err(|_| "cannot inspect tenant mail accounts file".to_owned())?;
+    if !opened_metadata.is_file() || opened_metadata.len() > MAX_TENANT_MAIL_CONFIG_BYTES {
+        return Err(
+            "tenant mail accounts file must be a regular file no larger than 64 KiB".into(),
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if opened_metadata.permissions().mode() & 0o077 != 0 {
+            return Err("tenant mail accounts file permissions must be 0600 or stricter".into());
+        }
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(opened_metadata.len() as usize));
+    file.take(MAX_TENANT_MAIL_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read tenant mail accounts file".to_owned())?;
+    if bytes.len() as u64 > MAX_TENANT_MAIL_CONFIG_BYTES {
+        return Err("tenant mail accounts file exceeds 64 KiB".into());
+    }
+    let source = std::str::from_utf8(&bytes)
+        .map_err(|_| "tenant mail accounts file must be UTF-8 TOML".to_owned())?;
+    toml::from_str(source).map_err(|_| "tenant mail accounts file is invalid TOML".to_owned())
 }
 
 fn project_smtp_ca_certificate(entry_path: &str, configured_path: &str) -> Result<Vec<u8>, String> {
@@ -8930,6 +9880,7 @@ fn validate_auth(path: &str, program: &zelyra_ast::Program, schema: &Schema) -> 
     let mut names = HashSet::new();
     for auth in &program.auth {
         valid &= auth_reset_limits::validate(path, auth, schema);
+        valid &= auth_permission_schema::validate(path, auth, schema);
         if !names.insert(auth.name.clone()) {
             diagnostic(
                 path,
@@ -9089,6 +10040,145 @@ fn validate_auth(path: &str, program: &zelyra_ast::Program, schema: &Schema) -> 
                         "E-TENANT-001",
                         &format!(
                             "tenant membership column `{membership_table_name}.active` must be a non-null boolean"
+                        ),
+                        auth.span,
+                    );
+                    valid = false;
+                }
+            }
+        }
+        if let Some(grants_table_name) = auth.delegated_access_table.as_deref() {
+            if auth.membership_table.is_none() {
+                diagnostic_with_span(
+                    path,
+                    "E-TENANT-001",
+                    "delegated tenant access requires a configured memberships table",
+                    auth.span,
+                );
+                valid = false;
+            }
+            if grants_table_name == auth.table
+                || auth.session_table.as_deref() == Some(grants_table_name)
+                || auth.membership_table.as_deref() == Some(grants_table_name)
+            {
+                diagnostic_with_span(
+                    path,
+                    "E-TENANT-001",
+                    "delegated tenant access must use a dedicated grants table",
+                    auth.span,
+                );
+                valid = false;
+            }
+            let Some(grants_table) = schema
+                .tables
+                .iter()
+                .find(|candidate| candidate.name == grants_table_name)
+            else {
+                diagnostic_with_span(
+                    path,
+                    "E-TENANT-001",
+                    &format!("unknown delegated access table `{grants_table_name}`"),
+                    auth.span,
+                );
+                valid = false;
+                continue;
+            };
+            for required_column in [
+                "tenant_id",
+                "grantee_tenant_id",
+                "permission",
+                "active",
+                "expires_at",
+            ] {
+                if !grants_table
+                    .columns
+                    .iter()
+                    .any(|column| column.name == required_column)
+                {
+                    diagnostic_with_span(
+                        path,
+                        "E-TENANT-001",
+                        &format!(
+                            "delegated access table `{grants_table_name}` requires column `{required_column}`"
+                        ),
+                        auth.span,
+                    );
+                    valid = false;
+                }
+            }
+            for numeric_column in ["tenant_id", "grantee_tenant_id"] {
+                if let Some(column) = grants_table
+                    .columns
+                    .iter()
+                    .find(|column| column.name == numeric_column)
+                {
+                    if !tenant_sql_type_is_integer(&column.sql_type) || column.nullable {
+                        diagnostic_with_span(
+                            path,
+                            "E-TENANT-001",
+                            &format!(
+                                "delegated access column `{grants_table_name}.{numeric_column}` must be a non-null integer"
+                            ),
+                            auth.span,
+                        );
+                        valid = false;
+                    }
+                }
+            }
+            if let Some(column) = grants_table
+                .columns
+                .iter()
+                .find(|column| column.name == "active")
+            {
+                let sql_type = column.sql_type.to_ascii_uppercase();
+                if column.nullable || !(sql_type.contains("BOOL") || sql_type.contains("TINYINT")) {
+                    diagnostic_with_span(
+                        path,
+                        "E-TENANT-001",
+                        &format!(
+                            "delegated access column `{grants_table_name}.active` must be a non-null boolean"
+                        ),
+                        auth.span,
+                    );
+                    valid = false;
+                }
+            }
+            if let Some(column) = grants_table
+                .columns
+                .iter()
+                .find(|column| column.name == "permission")
+            {
+                let sql_type = column.sql_type.to_ascii_uppercase();
+                if column.nullable
+                    || !(sql_type.contains("CHAR")
+                        || sql_type.contains("TEXT")
+                        || sql_type.contains("CLOB"))
+                {
+                    diagnostic_with_span(
+                        path,
+                        "E-TENANT-001",
+                        &format!(
+                            "delegated access column `{grants_table_name}.permission` must be a non-null string"
+                        ),
+                        auth.span,
+                    );
+                    valid = false;
+                }
+            }
+            if let Some(column) = grants_table
+                .columns
+                .iter()
+                .find(|column| column.name == "expires_at")
+            {
+                let sql_type = column.sql_type.to_ascii_uppercase();
+                if column.nullable
+                    || !(sql_type.contains("TIMESTAMP") || sql_type.starts_with("DATETIME"))
+                {
+                    diagnostic_with_span(
+                        path,
+                        "E-TENANT-001",
+                        &format!(
+                            "delegated access column `{grants_table_name}.expires_at` must be a non-null timestamp"
                         ),
                         auth.span,
                     );
@@ -9831,6 +10921,47 @@ fn validate_auth(path: &str, program: &zelyra_ast::Program, schema: &Schema) -> 
             }
         }
     }
+    if program
+        .auth
+        .iter()
+        .any(|auth| auth.delegated_access_table.is_some())
+    {
+        for crud in &program.cruds {
+            if crud.tenant_column.is_some() && crud.permissions.is_empty() {
+                diagnostic_with_span(
+                    path,
+                    "E-TENANT-004",
+                    "tenant-scoped CRUD needs an explicit permission when delegated access is configured",
+                    crud.span,
+                );
+                valid = false;
+            }
+        }
+        for page in &program.pages {
+            let tenant_input = page.inputs.iter().any(|input| input.name == "tenant_id");
+            if tenant_input && page.requires_auth && page.permissions.is_empty() {
+                diagnostic_with_span(
+                    path,
+                    "E-TENANT-004",
+                    "authenticated tenant page needs an explicit permission when delegated access is configured",
+                    page.span,
+                );
+                valid = false;
+            }
+        }
+        for api in &program.apis {
+            let tenant_input = api.input.iter().any(|input| input.name == "tenant_id");
+            if tenant_input && api.requires_auth && api.permissions.is_empty() {
+                diagnostic_with_span(
+                    path,
+                    "E-TENANT-004",
+                    "authenticated tenant API needs an explicit permission when delegated access is configured",
+                    api.span,
+                );
+                valid = false;
+            }
+        }
+    }
     let protected = program
         .pages
         .iter()
@@ -9883,6 +11014,916 @@ fn project_optional_setting(path: &str, key: &str) -> Result<Option<String>, Str
     }
     let env_path_string = env_path.to_string_lossy();
     Ok(read_env_value(&env_path_string, key)?.filter(|value| !value.trim().is_empty()))
+}
+
+fn project_upload_storage_config(
+    path: &str,
+    project_root: &Path,
+) -> Result<zelyra_web::file_storage::UploadStorageConfig, String> {
+    use zelyra_web::file_storage::{
+        FileStorageBackend, FtpsStorageBackend, LegacyFtpStorageBackend, LegacyFtpStorageConfig,
+        RcloneStorageBackend, RcloneStorageConfig, S3StorageBackend, S3StorageConfig,
+        SftpStorageBackend, TenantStorageRegistry, UploadStorageConfig, WebDavStorageBackend,
+    };
+
+    let backend =
+        project_optional_setting(path, "ZELYRA_STORAGE_BACKEND")?.unwrap_or_else(|| "local".into());
+    match backend.as_str() {
+        "local" => {
+            for key in [
+                "ZELYRA_STORAGE_S3_ENDPOINT",
+                "ZELYRA_STORAGE_S3_REGION",
+                "ZELYRA_STORAGE_S3_BUCKET",
+                "ZELYRA_STORAGE_S3_ACCESS_KEY_ID",
+                "ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY",
+                "ZELYRA_STORAGE_S3_PREFIX",
+                "ZELYRA_STORAGE_S3_ALLOW_PRIVATE_ENDPOINT",
+                "ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP",
+                "ZELYRA_STORAGE_S3_CA_CERT",
+                "ZELYRA_STORAGE_ACCOUNTS_FILE",
+            ] {
+                if project_optional_setting(path, key)?.is_some() {
+                    return Err(if key == "ZELYRA_STORAGE_ACCOUNTS_FILE" {
+                        format!(
+                            "{key} is configured; set ZELYRA_STORAGE_BACKEND=tenant_accounts to enable tenant storage"
+                        )
+                    } else {
+                        format!(
+                            "{key} is configured; set ZELYRA_STORAGE_BACKEND=s3 to enable S3 storage"
+                        )
+                    });
+                }
+            }
+            if project_bool_setting(path, "ZELYRA_STORAGE_ALLOW_INSECURE_FTP", false)? {
+                return Err("ZELYRA_STORAGE_ALLOW_INSECURE_FTP requires ZELYRA_STORAGE_BACKEND=tenant_accounts".into());
+            }
+            if project_bool_setting(path, "ZELYRA_STORAGE_RCLONE_ENABLED", false)? {
+                return Err(
+                    "ZELYRA_STORAGE_RCLONE_ENABLED requires ZELYRA_STORAGE_BACKEND=tenant_accounts"
+                        .into(),
+                );
+            }
+            Ok(UploadStorageConfig::LocalRoot(
+                project_root.join("storage/zelyra"),
+            ))
+        }
+        "s3" => {
+            if project_optional_setting(path, "ZELYRA_STORAGE_ACCOUNTS_FILE")?.is_some() {
+                return Err(
+                    "ZELYRA_STORAGE_ACCOUNTS_FILE requires ZELYRA_STORAGE_BACKEND=tenant_accounts"
+                        .into(),
+                );
+            }
+            if project_bool_setting(path, "ZELYRA_STORAGE_ALLOW_INSECURE_FTP", false)? {
+                return Err("ZELYRA_STORAGE_ALLOW_INSECURE_FTP requires ZELYRA_STORAGE_BACKEND=tenant_accounts".into());
+            }
+            if project_bool_setting(path, "ZELYRA_STORAGE_RCLONE_ENABLED", false)? {
+                return Err(
+                    "ZELYRA_STORAGE_RCLONE_ENABLED requires ZELYRA_STORAGE_BACKEND=tenant_accounts"
+                        .into(),
+                );
+            }
+            let required = |key: &str| {
+                project_optional_setting(path, key)?
+                    .ok_or_else(|| format!("{key} is required when S3 storage is enabled"))
+            };
+            let allow_private_endpoint =
+                project_bool_setting(path, "ZELYRA_STORAGE_S3_ALLOW_PRIVATE_ENDPOINT", false)?;
+            let allow_local_http =
+                project_bool_setting(path, "ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP", false)?;
+            let mut config = S3StorageConfig::new(
+                required("ZELYRA_STORAGE_S3_ENDPOINT")?,
+                required("ZELYRA_STORAGE_S3_REGION")?,
+                required("ZELYRA_STORAGE_S3_BUCKET")?,
+                required("ZELYRA_STORAGE_S3_ACCESS_KEY_ID")?,
+                required("ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY")?,
+            );
+            if let Some(prefix) = project_optional_setting(path, "ZELYRA_STORAGE_S3_PREFIX")? {
+                config = config.with_prefix(prefix);
+            }
+            if allow_private_endpoint {
+                config = config.with_private_endpoint_access(true);
+            }
+            if allow_local_http {
+                config = config.with_local_http(true);
+            }
+            if let Some(certificate_path) =
+                project_optional_setting(path, "ZELYRA_STORAGE_S3_CA_CERT")?
+            {
+                let pem = project_storage_ca_certificate(path, &certificate_path)?;
+                config = config.with_root_certificate_pem(pem);
+            }
+            let backend = S3StorageBackend::new(config)
+                .map_err(|error| format!("invalid S3 storage configuration: {error}"))?;
+            Ok(UploadStorageConfig::Backend(Arc::new(backend)))
+        }
+        "tenant_accounts" => {
+            for key in [
+                "ZELYRA_STORAGE_S3_ENDPOINT",
+                "ZELYRA_STORAGE_S3_REGION",
+                "ZELYRA_STORAGE_S3_BUCKET",
+                "ZELYRA_STORAGE_S3_ACCESS_KEY_ID",
+                "ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY",
+                "ZELYRA_STORAGE_S3_PREFIX",
+                "ZELYRA_STORAGE_S3_ALLOW_PRIVATE_ENDPOINT",
+                "ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP",
+                "ZELYRA_STORAGE_S3_CA_CERT",
+            ] {
+                if project_optional_setting(path, key)?.is_some() {
+                    return Err(format!(
+                        "{key} cannot be combined with ZELYRA_STORAGE_BACKEND=tenant_accounts"
+                    ));
+                }
+            }
+            let accounts_file = project_optional_setting(path, "ZELYRA_STORAGE_ACCOUNTS_FILE")?
+                .ok_or_else(|| {
+                    "ZELYRA_STORAGE_ACCOUNTS_FILE is required when tenant_accounts storage is enabled"
+                        .to_owned()
+                })?;
+            let mut document = read_tenant_storage_accounts(path, &accounts_file)?;
+            if document.accounts.is_empty() || document.accounts.len() > 1_000 {
+                return Err(
+                    "storage accounts file must contain between 1 and 1000 tenant accounts".into(),
+                );
+            }
+            let allow_legacy_ftp =
+                project_bool_setting(path, "ZELYRA_STORAGE_ALLOW_INSECURE_FTP", false)?;
+            let allow_rclone = project_bool_setting(path, "ZELYRA_STORAGE_RCLONE_ENABLED", false)?;
+            let mut registry = TenantStorageRegistry::default();
+            for mut account in document.accounts.drain(..) {
+                let backend_kind = account.backend.as_str();
+                let governance = account.take_governance_metadata()?;
+                let backend: Arc<dyn FileStorageBackend> = match account.backend {
+                    TenantStorageBackendKind::Local => {
+                        if account.has_s3_settings()
+                            || account.has_sftp_settings()
+                            || account.has_webdav_settings()
+                            || account.has_ftps_settings()
+                            || account.has_ftp_settings()
+                            || account.has_rclone_settings()
+                            || account.root.is_none()
+                        {
+                            return Err(format!(
+                                "tenant {} local storage requires only a `root` path",
+                                account.tenant_id
+                            ));
+                        }
+                        let root = account.root.take().expect("validated local root");
+                        let root =
+                            tenant_local_storage_root(root, project_root, account.tenant_id)?;
+                        let local =
+                            zelyra_web::file_storage::FileStorage::new(root).map_err(|error| {
+                                format!(
+                                    "tenant {} local storage is invalid: {error}",
+                                    account.tenant_id
+                                )
+                            })?;
+                        Arc::new(local)
+                    }
+                    TenantStorageBackendKind::S3 => {
+                        if account.root.is_some()
+                            || account.has_sftp_settings()
+                            || account.has_webdav_settings()
+                            || account.has_ftps_settings()
+                            || account.has_ftp_settings()
+                            || account.has_rclone_settings()
+                        {
+                            return Err(format!(
+                                "tenant {} S3 storage must not set `root`, SFTP, or WebDAV fields",
+                                account.tenant_id
+                            ));
+                        }
+                        if account.endpoint.is_none()
+                            || account.region.is_none()
+                            || account.bucket.is_none()
+                            || account.access_key_id.is_none()
+                            || account.secret_access_key.is_none()
+                        {
+                            return Err(format!(
+                                "tenant {} S3 account requires endpoint, region, bucket, access_key_id, and secret_access_key",
+                                account.tenant_id
+                            ));
+                        }
+                        let mut access_key_id =
+                            Zeroizing::new(account.required_secret("access_key_id")?);
+                        let mut secret_access_key =
+                            Zeroizing::new(account.required_secret("secret_access_key")?);
+                        let mut config = S3StorageConfig::new(
+                            account.required("endpoint")?,
+                            account.required("region")?,
+                            account.required("bucket")?,
+                            std::mem::take(&mut *access_key_id),
+                            std::mem::take(&mut *secret_access_key),
+                        );
+                        if let Some(prefix) = account.prefix.take() {
+                            config = config.with_prefix(prefix);
+                        }
+                        if account.allow_private_endpoint.unwrap_or(false) {
+                            config = config.with_private_endpoint_access(true);
+                        }
+                        if account.allow_local_http.unwrap_or(false) {
+                            config = config.with_local_http(true);
+                        }
+                        if let Some(certificate_path) = account.ca_certificate.take() {
+                            let pem = project_storage_ca_certificate(
+                                path,
+                                certificate_path.to_string_lossy().as_ref(),
+                            )?;
+                            config = config.with_root_certificate_pem(pem);
+                        }
+                        let s3 = S3StorageBackend::new(config).map_err(|error| {
+                            format!(
+                                "tenant {} S3 storage is invalid: {error}",
+                                account.tenant_id
+                            )
+                        })?;
+                        Arc::new(s3)
+                    }
+                    TenantStorageBackendKind::Sftp => {
+                        if account.has_s3_settings()
+                            || account.has_webdav_settings()
+                            || account.has_ftps_settings()
+                            || account.has_ftp_settings()
+                            || account.has_rclone_settings()
+                            || account.root.is_none()
+                            || account.sftp_host.is_none()
+                            || account.sftp_port.is_none()
+                            || account.sftp_username.is_none()
+                            || account.sftp_password.is_none()
+                            || account.sftp_host_key_sha256.is_none()
+                        {
+                            return Err(format!(
+                                "tenant {} SFTP storage requires root, sftp_host, sftp_port, sftp_username, sftp_password, and sftp_host_key_sha256 only",
+                                account.tenant_id
+                            ));
+                        }
+                        let mut password =
+                            Zeroizing::new(account.required_sftp_secret("sftp_password")?);
+                        let root = account
+                            .root
+                            .take()
+                            .expect("validated SFTP root")
+                            .to_string_lossy()
+                            .into_owned();
+                        let config = zelyra_web::file_storage::SftpStorageConfig::new(
+                            account.required_sftp("sftp_host")?,
+                            account.sftp_port.take().expect("validated SFTP port"),
+                            account.required_sftp("sftp_username")?,
+                            std::mem::take(&mut *password),
+                            account.required_sftp("sftp_host_key_sha256")?,
+                            root,
+                        );
+                        let sftp = SftpStorageBackend::new(config).map_err(|error| {
+                            format!(
+                                "tenant {} SFTP storage is invalid: {error}",
+                                account.tenant_id
+                            )
+                        })?;
+                        Arc::new(sftp)
+                    }
+                    TenantStorageBackendKind::Webdav => {
+                        if account.has_s3_settings()
+                            || account.has_sftp_settings()
+                            || account.has_ftps_settings()
+                            || account.has_ftp_settings()
+                            || account.has_rclone_settings()
+                            || account.root.is_none()
+                            || account.webdav_endpoint.is_none()
+                            || account.webdav_username.is_none()
+                            || account.webdav_password.is_none()
+                        {
+                            return Err(format!(
+                                "tenant {} WebDAV storage requires root, webdav_endpoint, webdav_username, and webdav_password only",
+                                account.tenant_id
+                            ));
+                        }
+                        let mut password =
+                            Zeroizing::new(account.required_webdav_secret("webdav_password")?);
+                        let root = account
+                            .root
+                            .take()
+                            .expect("validated WebDAV root")
+                            .to_string_lossy()
+                            .into_owned();
+                        let mut config = zelyra_web::file_storage::WebDavStorageConfig::new(
+                            account.required_webdav("webdav_endpoint")?,
+                            account.required_webdav("webdav_username")?,
+                            std::mem::take(&mut *password),
+                            root,
+                        );
+                        if account.webdav_allow_local_http.unwrap_or(false) {
+                            config = config.with_local_http(true);
+                        }
+                        let webdav = WebDavStorageBackend::new(config).map_err(|error| {
+                            format!(
+                                "tenant {} WebDAV storage is invalid: {error}",
+                                account.tenant_id
+                            )
+                        })?;
+                        Arc::new(webdav)
+                    }
+                    TenantStorageBackendKind::Ftps => {
+                        if account.has_s3_settings()
+                            || account.has_sftp_settings()
+                            || account.has_webdav_settings()
+                            || account.root.is_none()
+                            || account.ftps_host.is_none()
+                            || account.ftps_port.is_none()
+                            || account.ftps_username.is_none()
+                            || account.ftps_password.is_none()
+                        {
+                            return Err(format!(
+                                "tenant {} FTPS storage requires root, ftps_host, ftps_port, ftps_username, and ftps_password only",
+                                account.tenant_id
+                            ));
+                        }
+                        let mut password =
+                            Zeroizing::new(account.required_ftps_secret("ftps_password")?);
+                        let root = account
+                            .root
+                            .take()
+                            .expect("validated FTPS root")
+                            .to_string_lossy()
+                            .into_owned();
+                        let mut config = zelyra_web::file_storage::FtpsStorageConfig::new(
+                            account.required_ftps("ftps_host")?,
+                            account.ftps_port.take().expect("validated FTPS port"),
+                            account.required_ftps("ftps_username")?,
+                            std::mem::take(&mut *password),
+                            root,
+                        );
+                        if let Some(certificate_path) = account.ftps_ca_certificate.take() {
+                            let pem = project_storage_ca_certificate(
+                                path,
+                                certificate_path.to_string_lossy().as_ref(),
+                            )?;
+                            config = config.with_root_certificate_pem(pem.into_bytes());
+                        }
+                        let ftps = FtpsStorageBackend::new(config).map_err(|error| {
+                            format!(
+                                "tenant {} FTPS storage is invalid: {error}",
+                                account.tenant_id
+                            )
+                        })?;
+                        Arc::new(ftps)
+                    }
+                    TenantStorageBackendKind::Ftp => {
+                        if !allow_legacy_ftp {
+                            return Err("legacy FTP is disabled; set ZELYRA_STORAGE_ALLOW_INSECURE_FTP=true only after accepting its unencrypted credential and data transport".into());
+                        }
+                        if account.has_s3_settings()
+                            || account.has_sftp_settings()
+                            || account.has_webdav_settings()
+                            || account.has_ftps_settings()
+                            || account.root.is_none()
+                            || account.ftp_host.is_none()
+                            || account.ftp_port.is_none()
+                            || account.ftp_username.is_none()
+                            || account.ftp_password.is_none()
+                        {
+                            return Err(format!(
+                                "tenant {} legacy FTP storage requires root, ftp_host, ftp_port, ftp_username, and ftp_password only",
+                                account.tenant_id
+                            ));
+                        }
+                        let mut password = Zeroizing::new(account.required_ftp_secret()?);
+                        let root = account
+                            .root
+                            .take()
+                            .expect("validated FTP root")
+                            .to_string_lossy()
+                            .into_owned();
+                        let config = LegacyFtpStorageConfig::new(
+                            account.ftp_host.take().expect("validated FTP host"),
+                            account.ftp_port.take().expect("validated FTP port"),
+                            account.ftp_username.take().expect("validated FTP username"),
+                            std::mem::take(&mut *password),
+                            root,
+                        )
+                        .with_explicit_insecure_transport();
+                        let ftp = LegacyFtpStorageBackend::new(config).map_err(|error| {
+                            format!(
+                                "tenant {} legacy FTP storage is invalid: {error}",
+                                account.tenant_id
+                            )
+                        })?;
+                        Arc::new(ftp)
+                    }
+                    TenantStorageBackendKind::Rclone => {
+                        if !allow_rclone {
+                            return Err("rclone storage is disabled; set ZELYRA_STORAGE_RCLONE_ENABLED=true after installing and reviewing the fixed rclone executable and private remote config".into());
+                        }
+                        if account.has_s3_settings()
+                            || account.has_sftp_settings()
+                            || account.has_webdav_settings()
+                            || account.has_ftps_settings()
+                            || account.has_ftp_settings()
+                            || account.root.is_none()
+                            || account.rclone_program.is_none()
+                            || account.rclone_config_file.is_none()
+                            || account.rclone_remote.is_none()
+                        {
+                            return Err(format!(
+                                "tenant {} rclone storage requires root, rclone_program, rclone_config_file, and rclone_remote only",
+                                account.tenant_id
+                            ));
+                        }
+                        let rclone_config = RcloneStorageConfig::new(
+                            account
+                                .rclone_program
+                                .take()
+                                .expect("validated rclone program"),
+                            account
+                                .rclone_config_file
+                                .take()
+                                .expect("validated rclone config"),
+                            account
+                                .rclone_remote
+                                .take()
+                                .expect("validated rclone remote"),
+                            account
+                                .root
+                                .take()
+                                .expect("validated rclone root")
+                                .to_string_lossy()
+                                .into_owned(),
+                        )
+                        .with_explicit_process_grant();
+                        let rclone = RcloneStorageBackend::new(rclone_config).map_err(|error| {
+                            format!(
+                                "tenant {} rclone storage is invalid: {error}",
+                                account.tenant_id
+                            )
+                        })?;
+                        Arc::new(rclone)
+                    }
+                };
+                let info = zelyra_web::file_storage::TenantStorageAccountInfo {
+                    tenant_id: account.tenant_id,
+                    backend_kind: backend_kind.to_owned(),
+                    provider_label: governance.provider_label,
+                    location: governance.location,
+                    operator: governance.operator,
+                    quota_bytes: governance.quota_bytes,
+                    active: governance.active,
+                    capabilities: backend.capabilities(),
+                };
+                registry
+                    .register_with_info(info, backend)
+                    .map_err(|error| {
+                        format!(
+                            "invalid storage account for tenant {}: {error}",
+                            account.tenant_id
+                        )
+                    })?;
+            }
+            Ok(UploadStorageConfig::TenantAccounts(Arc::new(registry)))
+        }
+        _ => Err("ZELYRA_STORAGE_BACKEND must be `local`, `s3`, or `tenant_accounts`".into()),
+    }
+}
+
+const MAX_TENANT_STORAGE_CONFIG_BYTES: u64 = 64 * 1024;
+
+fn tenant_local_storage_root(
+    configured_root: PathBuf,
+    project_root: &Path,
+    tenant_id: i64,
+) -> Result<PathBuf, String> {
+    let candidate = if configured_root.is_absolute() {
+        configured_root
+    } else {
+        project_root.join(configured_root)
+    };
+    let root_existed = fs::symlink_metadata(&candidate).is_ok();
+    fs::create_dir_all(&candidate)
+        .map_err(|_| format!("tenant {tenant_id} local storage directory cannot be created"))?;
+    let canonical_root = fs::canonicalize(&candidate)
+        .map_err(|_| format!("tenant {tenant_id} local storage directory is invalid"))?;
+    let canonical_project = fs::canonicalize(project_root)
+        .map_err(|_| "project directory cannot be resolved for local storage".to_owned())?;
+    let is_filesystem_root = canonical_root.parent().is_none();
+    if is_filesystem_root
+        || canonical_root == canonical_project
+        || canonical_project.starts_with(&canonical_root)
+    {
+        return Err(format!(
+            "tenant {tenant_id} local storage must use a dedicated directory, not the project directory or a parent"
+        ));
+    }
+    #[cfg(unix)]
+    if root_existed {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = fs::symlink_metadata(&canonical_root)
+            .map_err(|_| format!("tenant {tenant_id} local storage directory is invalid"))?;
+        if !metadata.file_type().is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+            return Err(format!(
+                "tenant {tenant_id} existing local storage directory must already be private (mode 0700 or stricter)"
+            ));
+        }
+    }
+    Ok(canonical_root)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TenantStorageAccountsDocument {
+    accounts: Vec<TenantStorageAccountConfig>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TenantStorageAccountConfig {
+    tenant_id: i64,
+    backend: TenantStorageBackendKind,
+    provider_label: Option<String>,
+    location: Option<String>,
+    operator: Option<String>,
+    quota_bytes: Option<u64>,
+    active: Option<bool>,
+    root: Option<PathBuf>,
+    endpoint: Option<String>,
+    region: Option<String>,
+    bucket: Option<String>,
+    access_key_id: Option<String>,
+    secret_access_key: Option<String>,
+    prefix: Option<String>,
+    allow_private_endpoint: Option<bool>,
+    allow_local_http: Option<bool>,
+    ca_certificate: Option<PathBuf>,
+    sftp_host: Option<String>,
+    sftp_port: Option<u16>,
+    sftp_username: Option<String>,
+    sftp_password: Option<String>,
+    sftp_host_key_sha256: Option<String>,
+    webdav_endpoint: Option<String>,
+    webdav_username: Option<String>,
+    webdav_password: Option<String>,
+    webdav_allow_local_http: Option<bool>,
+    ftps_host: Option<String>,
+    ftps_port: Option<u16>,
+    ftps_username: Option<String>,
+    ftps_password: Option<String>,
+    ftps_ca_certificate: Option<PathBuf>,
+    ftp_host: Option<String>,
+    ftp_port: Option<u16>,
+    ftp_username: Option<String>,
+    ftp_password: Option<String>,
+    rclone_program: Option<PathBuf>,
+    rclone_config_file: Option<PathBuf>,
+    rclone_remote: Option<String>,
+}
+
+impl Drop for TenantStorageAccountConfig {
+    fn drop(&mut self) {
+        self.access_key_id.zeroize();
+        self.secret_access_key.zeroize();
+        self.sftp_password.zeroize();
+        self.webdav_password.zeroize();
+        self.ftps_password.zeroize();
+        self.ftp_password.zeroize();
+    }
+}
+
+impl TenantStorageAccountConfig {
+    fn has_s3_settings(&self) -> bool {
+        self.endpoint.is_some()
+            || self.region.is_some()
+            || self.bucket.is_some()
+            || self.access_key_id.is_some()
+            || self.secret_access_key.is_some()
+            || self.prefix.is_some()
+            || self.allow_private_endpoint.is_some()
+            || self.allow_local_http.is_some()
+            || self.ca_certificate.is_some()
+    }
+
+    fn has_sftp_settings(&self) -> bool {
+        self.sftp_host.is_some()
+            || self.sftp_port.is_some()
+            || self.sftp_username.is_some()
+            || self.sftp_password.is_some()
+            || self.sftp_host_key_sha256.is_some()
+    }
+
+    fn has_webdav_settings(&self) -> bool {
+        self.webdav_endpoint.is_some()
+            || self.webdav_username.is_some()
+            || self.webdav_password.is_some()
+            || self.webdav_allow_local_http.is_some()
+    }
+
+    fn has_ftps_settings(&self) -> bool {
+        self.ftps_host.is_some()
+            || self.ftps_port.is_some()
+            || self.ftps_username.is_some()
+            || self.ftps_password.is_some()
+            || self.ftps_ca_certificate.is_some()
+    }
+
+    fn has_ftp_settings(&self) -> bool {
+        self.ftp_host.is_some()
+            || self.ftp_port.is_some()
+            || self.ftp_username.is_some()
+            || self.ftp_password.is_some()
+    }
+
+    fn has_rclone_settings(&self) -> bool {
+        self.rclone_program.is_some()
+            || self.rclone_config_file.is_some()
+            || self.rclone_remote.is_some()
+    }
+
+    fn take_governance_metadata(&mut self) -> Result<TenantStorageGovernanceMetadata, String> {
+        let provider_label = self
+            .provider_label
+            .take()
+            .map(|value| {
+                let trimmed = value.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > 64
+                    || !trimmed
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+                {
+                    return Err(format!(
+                        "tenant {} storage provider_label is invalid",
+                        self.tenant_id
+                    ));
+                }
+                Ok(trimmed.to_owned())
+            })
+            .transpose()?;
+        let location = self
+            .location
+            .take()
+            .map(|value| {
+                let trimmed = value.trim();
+                if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().any(char::is_control)
+                {
+                    return Err(format!(
+                        "tenant {} storage location is invalid",
+                        self.tenant_id
+                    ));
+                }
+                Ok(trimmed.to_owned())
+            })
+            .transpose()?;
+        let operator = self
+            .operator
+            .take()
+            .map(|value| {
+                let trimmed = value.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > 128
+                    || trimmed.chars().any(char::is_control)
+                {
+                    return Err(format!(
+                        "tenant {} storage operator is invalid",
+                        self.tenant_id
+                    ));
+                }
+                Ok(trimmed.to_owned())
+            })
+            .transpose()?;
+        let quota_bytes = self.quota_bytes.take();
+        if quota_bytes.is_some_and(|quota| quota == 0) {
+            return Err(format!(
+                "tenant {} storage quota_bytes must be positive",
+                self.tenant_id
+            ));
+        }
+        let active = self.active.unwrap_or(true);
+        Ok(TenantStorageGovernanceMetadata {
+            provider_label,
+            location,
+            operator,
+            quota_bytes,
+            active,
+        })
+    }
+
+    fn required_ftp_secret(&mut self) -> Result<String, String> {
+        self.ftp_password.take().ok_or_else(|| {
+            format!(
+                "tenant {} legacy FTP account requires `ftp_password`",
+                self.tenant_id
+            )
+        })
+    }
+
+    fn required_ftps(&mut self, field: &str) -> Result<String, String> {
+        match field {
+            "ftps_host" => self.ftps_host.take(),
+            "ftps_username" => self.ftps_username.take(),
+            _ => None,
+        }
+        .ok_or_else(|| format!("tenant {} FTPS account requires `{field}`", self.tenant_id))
+    }
+
+    fn required_ftps_secret(&mut self, field: &str) -> Result<String, String> {
+        match field {
+            "ftps_password" => self.ftps_password.take(),
+            _ => None,
+        }
+        .ok_or_else(|| format!("tenant {} FTPS account requires `{field}`", self.tenant_id))
+    }
+
+    fn required_webdav(&mut self, field: &str) -> Result<String, String> {
+        match field {
+            "webdav_endpoint" => self.webdav_endpoint.take(),
+            "webdav_username" => self.webdav_username.take(),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            format!(
+                "tenant {} WebDAV account requires `{field}`",
+                self.tenant_id
+            )
+        })
+    }
+
+    fn required_webdav_secret(&mut self, field: &str) -> Result<String, String> {
+        match field {
+            "webdav_password" => self.webdav_password.take(),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            format!(
+                "tenant {} WebDAV account requires `{field}`",
+                self.tenant_id
+            )
+        })
+    }
+
+    fn required_sftp(&mut self, field: &str) -> Result<String, String> {
+        match field {
+            "sftp_host" => self.sftp_host.take(),
+            "sftp_username" => self.sftp_username.take(),
+            "sftp_host_key_sha256" => self.sftp_host_key_sha256.take(),
+            _ => None,
+        }
+        .ok_or_else(|| format!("tenant {} SFTP account requires `{field}`", self.tenant_id))
+    }
+
+    fn required_sftp_secret(&mut self, field: &str) -> Result<String, String> {
+        match field {
+            "sftp_password" => self.sftp_password.take(),
+            _ => None,
+        }
+        .ok_or_else(|| format!("tenant {} SFTP account requires `{field}`", self.tenant_id))
+    }
+
+    fn required(&mut self, field: &str) -> Result<String, String> {
+        match field {
+            "endpoint" => self.endpoint.take(),
+            "region" => self.region.take(),
+            "bucket" => self.bucket.take(),
+            _ => None,
+        }
+        .ok_or_else(|| format!("tenant {} S3 account requires `{field}`", self.tenant_id))
+    }
+
+    fn required_secret(&mut self, field: &str) -> Result<String, String> {
+        match field {
+            "access_key_id" => self.access_key_id.take(),
+            "secret_access_key" => self.secret_access_key.take(),
+            _ => None,
+        }
+        .ok_or_else(|| format!("tenant {} S3 account requires `{field}`", self.tenant_id))
+    }
+}
+
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TenantStorageBackendKind {
+    Local,
+    S3,
+    Sftp,
+    Webdav,
+    Ftps,
+    Ftp,
+    Rclone,
+}
+
+struct TenantStorageGovernanceMetadata {
+    provider_label: Option<String>,
+    location: Option<String>,
+    operator: Option<String>,
+    quota_bytes: Option<u64>,
+    active: bool,
+}
+
+impl TenantStorageBackendKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::S3 => "s3",
+            Self::Sftp => "sftp",
+            Self::Webdav => "webdav",
+            Self::Ftps => "ftps",
+            Self::Ftp => "ftp",
+            Self::Rclone => "rclone",
+        }
+    }
+}
+
+fn read_tenant_storage_accounts(
+    entry_path: &str,
+    configured_path: &str,
+) -> Result<TenantStorageAccountsDocument, String> {
+    let configured_path = PathBuf::from(configured_path);
+    let project_directory = Path::new(entry_path)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let path = if configured_path.is_absolute() {
+        configured_path
+    } else {
+        project_directory.join(configured_path)
+    };
+    let metadata = fs::symlink_metadata(&path)
+        .map_err(|_| "cannot inspect tenant storage accounts file".to_owned())?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_TENANT_STORAGE_CONFIG_BYTES {
+        return Err(
+            "tenant storage accounts file must be a regular file no larger than 64 KiB".into(),
+        );
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|_| "cannot open tenant storage accounts file".to_owned())?;
+    let opened_metadata = file
+        .metadata()
+        .map_err(|_| "cannot inspect tenant storage accounts file".to_owned())?;
+    if !opened_metadata.is_file() || opened_metadata.len() > MAX_TENANT_STORAGE_CONFIG_BYTES {
+        return Err(
+            "tenant storage accounts file must be a regular file no larger than 64 KiB".into(),
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if opened_metadata.permissions().mode() & 0o077 != 0 {
+            return Err("tenant storage accounts file permissions must be 0600 or stricter".into());
+        }
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(opened_metadata.len() as usize));
+    file.take(MAX_TENANT_STORAGE_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read tenant storage accounts file".to_owned())?;
+    if bytes.len() as u64 > MAX_TENANT_STORAGE_CONFIG_BYTES {
+        return Err("tenant storage accounts file exceeds 64 KiB".into());
+    }
+    let source = std::str::from_utf8(&bytes)
+        .map_err(|_| "tenant storage accounts file must be UTF-8 TOML".to_owned())?;
+    toml::from_str(source).map_err(|_| "tenant storage accounts file is invalid TOML".to_owned())
+}
+
+fn project_bool_setting(path: &str, key: &str, default: bool) -> Result<bool, String> {
+    match project_optional_setting(path, key)?.as_deref() {
+        None => Ok(default),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(_) => Err(format!("{key} must be `true` or `false`")),
+    }
+}
+
+fn project_storage_ca_certificate(
+    entry_path: &str,
+    configured_path: &str,
+) -> Result<String, String> {
+    const MAX_STORAGE_CA_CERTIFICATE_BYTES: u64 = 64 * 1024;
+    let configured_path = PathBuf::from(configured_path);
+    let project_directory = Path::new(entry_path)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let certificate_path = if configured_path.is_absolute() {
+        configured_path
+    } else {
+        project_directory.join(configured_path)
+    };
+    let metadata = fs::symlink_metadata(&certificate_path)
+        .map_err(|error| format!("cannot inspect ZELYRA_STORAGE_S3_CA_CERT file: {error}"))?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_STORAGE_CA_CERTIFICATE_BYTES {
+        return Err(
+            "ZELYRA_STORAGE_S3_CA_CERT must name a regular PEM file no larger than 64 KiB".into(),
+        );
+    }
+    let pem = fs::read(&certificate_path)
+        .map_err(|error| format!("cannot read ZELYRA_STORAGE_S3_CA_CERT file: {error}"))?;
+    if pem.len() as u64 > MAX_STORAGE_CA_CERTIFICATE_BYTES {
+        return Err("ZELYRA_STORAGE_S3_CA_CERT exceeds 64 KiB".into());
+    }
+    String::from_utf8(pem)
+        .map_err(|_| "ZELYRA_STORAGE_S3_CA_CERT must contain UTF-8 PEM text".into())
 }
 
 fn password_reset_mailer_from_environment(
@@ -11015,6 +13056,13 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let upload_storage = match project_upload_storage_config(&path, project_root) {
+        Ok(storage) => storage,
+        Err(error) => {
+            diagnostic(&path, "E-STORAGE-001", &error, 1, 1);
+            return ExitCode::from(1);
+        }
+    };
     let database_url = match database_url_for_project(
         project_root,
         program
@@ -11046,6 +13094,33 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
                 "route `{}` is reserved for the authenticated module settings page",
                 zelyra_web::MODULE_SETTINGS_PATH
             ),
+            1,
+            1,
+        );
+        return ExitCode::from(1);
+    }
+    if project_uses_reserved_route(&program, file_retention_admin::RESERVED_PATH)
+        || project_uses_reserved_route(&program, storage_accounts_admin::STORAGE_ACCOUNT_PATH)
+        || project_uses_reserved_route(
+            &program,
+            storage_accounts_admin::STORAGE_ACCOUNT_STATUS_PATH,
+        )
+        || project_uses_reserved_route(
+            &program,
+            storage_accounts_admin::RESERVED_VERSION_RESTORE_PATH,
+        )
+        || project_uses_reserved_route(&program, privacy_admin::RESERVED_SUBJECT_EXPORT_PATH)
+        || project_uses_reserved_route(&program, privacy_admin::RESERVED_SUBJECT_ERASE_PATH)
+        || project_uses_reserved_route(&program, privacy_admin::KEYS_ROTATE_PATH)
+        || project_uses_reserved_route(&program, privacy_admin::KEYS_REVOKE_PATH)
+        || project_uses_reserved_route(&program, mail_overview::MAIL_DELIVERY_PATH)
+        || project_uses_reserved_route(&program, mail_overview::MAIL_DELIVERY_UI_PATH)
+        || project_uses_reserved_route(&program, calendar_views::CALENDAR_VIEW_PATH)
+    {
+        diagnostic(
+            &path,
+            "E-STORAGE-002",
+            "route for tenant-scoped storage and file retention administration is reserved",
             1,
             1,
         );
@@ -11100,6 +13175,71 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let public_calendar_booking = match calendar_public_booking::project_enabled(&path) {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            diagnostic(&path, "E-CALENDAR-005", &error, 1, 1);
+            return ExitCode::from(1);
+        }
+    };
+    let public_calendar_cancellation = match calendar_public_booking::cancellation_enabled(&path) {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            diagnostic(&path, "E-CALENDAR-005", &error, 1, 1);
+            return ExitCode::from(1);
+        }
+    };
+    if public_calendar_cancellation && validate_project_features(&path, &program).is_err() {
+        return ExitCode::from(1);
+    }
+    let public_calendar_rescheduling = match calendar_public_booking::rescheduling_enabled(&path) {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            diagnostic(&path, "E-CALENDAR-005", &error, 1, 1);
+            return ExitCode::from(1);
+        }
+    };
+    if public_calendar_rescheduling && validate_project_features(&path, &program).is_err() {
+        return ExitCode::from(1);
+    }
+    let public_calendar_feed = match calendar_public_booking::feed_enabled(&path) {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            diagnostic(&path, "E-CALENDAR-005", &error, 1, 1);
+            return ExitCode::from(1);
+        }
+    };
+    if public_calendar_feed && validate_project_features(&path, &program).is_err() {
+        return ExitCode::from(1);
+    }
+    if public_calendar_booking {
+        match project_features(&path) {
+            Ok(features)
+                if feature_enabled(&features, "api") && feature_enabled(&features, "web") => {}
+            Ok(_) => {
+                diagnostic(
+                    &path,
+                    "E-FEATURE-001",
+                    "public calendar booking requires the API and web features",
+                    1,
+                    1,
+                );
+                return ExitCode::from(1);
+            }
+            Err(error) => {
+                diagnostic(&path, "E-FEATURE-001", &error, 1, 1);
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if (public_calendar_booking
+        || public_calendar_cancellation
+        || public_calendar_rescheduling
+        || public_calendar_feed)
+        && validate_program(&path, &source, program.clone()).is_err()
+    {
+        return ExitCode::from(1);
+    }
     let runtime_policy = match project_runtime_policy(&path) {
         Ok(policy) => policy,
         Err(error) => {
@@ -11119,6 +13259,10 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
         && program.cruds.is_empty()
         && program.tableviews.is_empty()
         && program.apis.is_empty()
+        && !public_calendar_booking
+        && !public_calendar_cancellation
+        && !public_calendar_rescheduling
+        && !public_calendar_feed
     {
         eprintln!("error[E-WEB-001]: {path} does not define a page, form, CRUD resource, or API");
         return ExitCode::from(1);
@@ -11144,6 +13288,8 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
                     ty: input.ty.clone(),
                 })
                 .collect(),
+            session_user_id: page.session_user_id,
+            public_token: page_public_token_route(&program, page),
             page_size: page.page_size,
             sort_columns: page.sort.clone(),
             search_columns: page.search.clone(),
@@ -11222,6 +13368,7 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
             table: auth.table.clone(),
             login_enabled_column: auth.login_enabled_column.clone(),
             membership_table: auth.membership_table.clone(),
+            delegated_access_table: auth.delegated_access_table.clone(),
             tenant_owner_table: auth.tenant_owner_table.clone(),
             tenant_owner_column: auth.tenant_owner_column.clone(),
             session_table: auth.session_table.clone(),
@@ -11614,11 +13761,99 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
             }
         }
     }
-    let api_routes = generated_api_routes(
+    let mut api_routes = generated_api_routes(
         &program,
         capability_grants.as_ref(),
         runtime_policy.as_ref(),
+        auth_route.as_ref(),
+        Some(&upload_storage),
     );
+    if public_calendar_booking {
+        match calendar_public_booking::api_route(
+            &program,
+            database_url.clone(),
+            capability_grants.as_ref(),
+            runtime_policy.as_ref(),
+        ) {
+            Ok(route) => api_routes.push(route),
+            Err(error) => {
+                diagnostic(&path, "E-CALENDAR-005", &error, 1, 1);
+                return ExitCode::from(1);
+            }
+        }
+        match calendar_public_booking::slots_route(
+            &program,
+            database_url.clone(),
+            capability_grants.as_ref(),
+            runtime_policy.as_ref(),
+        ) {
+            Ok(route) => api_routes.push(route),
+            Err(error) => {
+                diagnostic(&path, "E-CALENDAR-005", &error, 1, 1);
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if public_calendar_cancellation {
+        match calendar_public_booking::cancellation_route(
+            &program,
+            database_url.clone(),
+            capability_grants.as_ref(),
+            runtime_policy.as_ref(),
+        ) {
+            Ok(route) => api_routes.push(route),
+            Err(error) => {
+                diagnostic(&path, "E-CALENDAR-005", &error, 1, 1);
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if public_calendar_rescheduling {
+        match calendar_public_booking::rescheduling_route(
+            &program,
+            database_url.clone(),
+            capability_grants.as_ref(),
+            runtime_policy.as_ref(),
+        ) {
+            Ok(route) => api_routes.push(route),
+            Err(error) => {
+                diagnostic(&path, "E-CALENDAR-005", &error, 1, 1);
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if public_calendar_feed {
+        match calendar_public_booking::feed_route(
+            &program,
+            database_url.clone(),
+            capability_grants.as_ref(),
+        ) {
+            Ok(route) => api_routes.push(route),
+            Err(error) => {
+                diagnostic(&path, "E-CALENDAR-005", &error, 1, 1);
+                return ExitCode::from(1);
+            }
+        }
+        match calendar_public_booking::feed_subscription_route(
+            &program,
+            database_url.clone(),
+            capability_grants.as_ref(),
+        ) {
+            Ok(route) => api_routes.push(route),
+            Err(error) => {
+                diagnostic(&path, "E-CALENDAR-005", &error, 1, 1);
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if public_calendar_booking || public_calendar_cancellation || public_calendar_rescheduling {
+        api_routes.push(calendar_public_booking::public_ui_route(
+            public_calendar_booking,
+            public_calendar_cancellation,
+            public_calendar_rescheduling,
+        ));
+        api_routes.push(calendar_public_booking::public_ui_script_route());
+    }
     match task_cli::setup_declared_schedules(std::path::Path::new(&path), false) {
         Ok(messages) => {
             for message in messages {
@@ -11803,7 +14038,7 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
     }))
-    .with_upload_storage(project_root.join("storage/zelyra"))
+    .with_upload_storage_config(upload_storage)
     .with_apis(api_routes)
     .with_auth(
         env::var("ZELYRA_AUTH_TOKEN").ok(),
@@ -12297,6 +14532,8 @@ fn generated_api_routes(
     program: &zelyra_ast::Program,
     capability_grants: Option<&HashSet<String>>,
     runtime_policy: Option<&RuntimePolicy>,
+    auth_route: Option<&AuthRoute>,
+    upload_storage: Option<&zelyra_web::file_storage::UploadStorageConfig>,
 ) -> Vec<ApiRoute> {
     let database_url = database_url_from_program(program);
     let (mut lowered_program, table_validation_functions) =
@@ -12304,7 +14541,7 @@ fn generated_api_routes(
     let (computed_functions, computed_column_functions) =
         zelyra_ast::build_computed_column_functions(&lowered_program);
     lowered_program.functions.extend(computed_functions);
-    program
+    let mut routes = program
         .apis
         .iter()
         .filter_map(|api| {
@@ -12323,6 +14560,7 @@ fn generated_api_routes(
             let api_rate_limit = api.rate_limit;
             let api_method = api.method.clone();
             let api_path = api.path.clone();
+            let session_user_id = api.session_user_id;
             let tenant_scope = api.validates_table.as_ref().and_then(|table_name| {
                 program
                     .tables
@@ -12334,7 +14572,8 @@ fn generated_api_routes(
             let route_handler =
                 move |request: &zelyra_web::Request,
                       path_params: &HashMap<String, String>,
-                      verified_tenant_id: Option<i64>| {
+                      verified_tenant_id: Option<i64>,
+                      verified_session_user_id: Option<i64>| {
                     dispatch_api_with_capabilities(
                         &program,
                         &api,
@@ -12348,28 +14587,79 @@ fn generated_api_routes(
                             table_validation_functions: &table_validation_functions,
                             computed_column_functions: &computed_column_functions,
                             verified_tenant_id,
+                            verified_session_user_id,
                         },
                     )
                 };
-            let route = if let Some(tenant_column) = tenant_scope {
-                ApiRoute::new_with_tenant_context(
-                    api_method,
-                    api_path,
-                    tenant_column,
-                    route_handler,
-                )
-            } else {
-                ApiRoute::new(api_method, api_path, move |request, path_params| {
-                    route_handler(request, path_params, None)
-                })
-            };
-            Some(route.with_auth(requires_auth, permissions).with_metadata(
-                api_version,
-                api_deprecated,
-                api_rate_limit,
-            ))
+            let route = ApiRoute::new_with_verified_context(
+                api_method,
+                api_path,
+                tenant_scope,
+                route_handler,
+            );
+            Some(
+                route
+                    .with_auth(requires_auth, permissions)
+                    .with_session_user_id(session_user_id)
+                    .with_metadata(api_version, api_deprecated, api_rate_limit),
+            )
         })
-        .collect()
+        .collect::<Vec<_>>();
+    if let Some(route) =
+        mail_overview::api_route(program, auth_route, database_url.clone(), capability_grants)
+    {
+        routes.push(route);
+    }
+    if let Some(route) =
+        mail_overview::ui_route(program, auth_route, database_url.clone(), capability_grants)
+    {
+        routes.push(route);
+    }
+    if let Some(route) =
+        calendar_views::api_route(program, auth_route, database_url.clone(), capability_grants)
+    {
+        routes.push(route);
+    }
+    routes.extend(calendar_admin::routes(
+        program,
+        auth_route,
+        database_url.clone(),
+        capability_grants,
+        runtime_policy,
+    ));
+    if let Some(route) =
+        mail_overview::retry_api_route(program, auth_route, database_url.clone(), capability_grants)
+    {
+        routes.push(route);
+    }
+    if let Some(route) = mail_webhook::api_route(
+        runtime_policy.and_then(|policy| policy.mail.as_ref()),
+        database_url.clone(),
+    ) {
+        routes.push(route);
+    }
+    routes.extend(file_retention_admin::api_routes(
+        program,
+        auth_route,
+        database_url.clone(),
+        capability_grants,
+        upload_storage,
+    ));
+    routes.extend(storage_accounts_admin::api_routes(
+        program,
+        auth_route,
+        database_url.clone(),
+        capability_grants,
+        upload_storage,
+    ));
+    routes.extend(privacy_admin::api_routes(
+        program,
+        auth_route,
+        database_url,
+        capability_grants,
+        upload_storage,
+    ));
+    routes
 }
 
 #[cfg(test)]
@@ -12420,6 +14710,7 @@ fn dispatch_api_with_tenant(
             table_validation_functions: &table_validation_functions,
             computed_column_functions: &computed_column_functions,
             verified_tenant_id,
+            verified_session_user_id: None,
         },
     )
 }
@@ -12432,6 +14723,7 @@ struct ApiRuntimeContext<'a> {
     table_validation_functions: &'a [zelyra_ast::TableValidationFunction],
     computed_column_functions: &'a [zelyra_ast::ComputedColumnFunction],
     verified_tenant_id: Option<i64>,
+    verified_session_user_id: Option<i64>,
 }
 
 fn dispatch_api_with_capabilities(
@@ -12508,6 +14800,18 @@ fn dispatch_api_with_capabilities(
     }
     for (name, value) in path_params {
         values.insert(name.clone(), serde_json::Value::String(value.clone()));
+    }
+    if api.session_user_id {
+        if values.contains_key("user_id") || path_params.contains_key("user_id") {
+            return api_error_response(
+                400,
+                "BadRequest",
+                "session user id must come from the verified server-side session",
+            );
+        }
+        if context.verified_session_user_id.is_none() {
+            return api_error_response(401, "Unauthorized", "verified session user is required");
+        }
     }
     if api.method == "PATCH" {
         if let Some(table_name) = &api.validates_table {
@@ -12664,6 +14968,11 @@ fn dispatch_api_with_capabilities(
     if trusted_tenant_column.is_some() {
         arguments.push(RuntimeValue::Int(
             context.verified_tenant_id.expect("checked above"),
+        ));
+    }
+    if api.session_user_id {
+        arguments.push(RuntimeValue::Int(
+            context.verified_session_user_id.expect("checked above"),
         ));
     }
     if let Some(table_name) = &api.validates_table {
@@ -12989,6 +15298,7 @@ fn api_explicit_response(
     let media_type = content_type.split(';').next().unwrap_or_default().trim();
     let raw_text = media_type.eq_ignore_ascii_case("text/plain")
         || media_type.eq_ignore_ascii_case("text/csv")
+        || media_type.eq_ignore_ascii_case("text/calendar")
         || media_type.eq_ignore_ascii_case("application/xml")
         || media_type.eq_ignore_ascii_case("text/xml")
         || media_type.ends_with("+xml");
@@ -14093,5 +16403,6 @@ fn form_command(mut args: impl Iterator<Item = String>) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    zelyra_runtime::initialize_tls_crypto_provider();
     command_dispatch::run()
 }

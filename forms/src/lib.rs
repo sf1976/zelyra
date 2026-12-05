@@ -179,6 +179,12 @@ pub fn check_program(program: &zelyra_ast::Program, schema: &Schema) -> Result<(
                 }),
             }
         }
+        let typed_authenticated_actions = !form.actions.is_empty()
+            && form.actions.iter().all(|action| {
+                action.requires_auth
+                    && action.execute_body.is_some()
+                    && action.statements.is_empty()
+            });
         let mut names = HashSet::new();
         for field in &form.fields {
             if !names.insert(field.name.clone()) {
@@ -194,7 +200,7 @@ pub fn check_program(program: &zelyra_ast::Program, schema: &Schema) -> Result<(
                     .iter()
                     .find(|column| column.name == field.name)
             });
-            if form.table.is_some() && schema_column.is_none() {
+            if form.table.is_some() && schema_column.is_none() && !typed_authenticated_actions {
                 errors.push(FormError {
                     message: format!(
                         "form field `{}` does not exist in the source table",
@@ -267,7 +273,7 @@ pub fn check_program(program: &zelyra_ast::Program, schema: &Schema) -> Result<(
             .iter()
             .filter(|field| field.file_upload.is_some())
             .collect::<Vec<_>>();
-        if !upload_fields.is_empty() {
+        if !upload_fields.is_empty() && !typed_authenticated_actions {
             if let Some(action) = form.actions.first() {
                 let parameters = action
                     .statements
@@ -520,14 +526,13 @@ pub fn validate_public_token_form(
                 token.hash_field
             )
         })?;
-    if hash.ty != Type::String
+    if (hash.ty != Type::String && hash.ty != Type::Option(Box::new(Type::String)))
         || hash.length != Some(64)
-        || !hash.required
         || !hash.unique
         || hash.unique_within_tenant
     {
         return Err(format!(
-            "public token hash field `{}` must be a required, globally unique String(64) column",
+            "public token hash field `{}` must be a globally unique String(64) column",
             token.hash_field
         ));
     }
@@ -547,9 +552,11 @@ pub fn validate_public_token_form(
             token.timestamp_field
         ));
     }
-    if form.verify.is_some() || !form.fields.is_empty() {
+    let action = form.actions.first();
+    let typed_action = action.is_some_and(|action| action.execute_body.is_some());
+    if form.verify.is_some() || (!form.fields.is_empty() && !typed_action) {
         return Err(
-            "public token forms use the checked token lookup and do not accept custom verify queries or fields".into(),
+            "public token forms use the checked token lookup and allow fields only with a typed action".into(),
         );
     }
     let path = form.path.as_deref().ok_or_else(|| {
@@ -576,16 +583,15 @@ pub fn validate_public_token_form(
     }
     let action = &form.actions[0];
     if !action.require_match
-        || action.confirm_page.is_none()
         || action.success.is_none()
         || action.redirect.is_none()
         || !action.statements.is_empty()
-        || action.execute_body.is_some()
         || action.guard.is_some()
-        || !action.fields.is_empty()
+        || (action.execute_body.is_none()
+            && (action.confirm_page.is_none() || !action.fields.is_empty()))
     {
         return Err(
-            "public token action must be a checked confirmation with success and redirect, and cannot contain SQL, typed code, fields, or guards".into(),
+            "public token action must use a checked token match, a success and redirect, and either a confirmation-only action or typed execution without raw SQL or guards".into(),
         );
     }
     Ok(())
@@ -1695,6 +1701,7 @@ mod tests {
             databases: Vec::new(),
             tables: vec![TableDef {
                 name: "documents".into(),
+                calendars: Vec::new(),
                 validations: Vec::new(),
                 state_machines: Vec::new(),
                 indexes: Vec::new(),
@@ -2352,6 +2359,7 @@ mod tests {
         };
         let table = TableDef {
             name: "customers".into(),
+            calendars: Vec::new(),
             validations: Vec::new(),
             state_machines: Vec::new(),
             tenant_scope: None,

@@ -1,6 +1,16 @@
 //! Shared, deterministic standard-library operations used by AST and MIR runtimes.
 
 use super::*;
+use chrono::{
+    Datelike, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Utc,
+};
+
+const MAX_CALENDAR_AVAILABILITY_DAYS: i64 = 366;
+const MAX_CALENDAR_AVAILABILITY_RULES: usize = 1_000;
+const MAX_CALENDAR_DATE_EXCEPTIONS: usize = 366;
+const MAX_ICALENDAR_EVENTS: usize = 10_000;
+const MAX_ICALENDAR_TEXT_BYTES: usize = 16 * 1024;
+const MAX_ICALENDAR_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
 fn builtin_error(span: Span, message: impl Into<String>) -> RuntimeError {
     RuntimeError {
@@ -112,7 +122,19 @@ pub fn is_pure_builtin(name: &str) -> bool {
             | "dedup"
             | "date_add_days"
             | "date_diff_days"
+            | "date"
+            | "time"
+            | "duration_ms"
+            | "timestamp_add_result"
+            | "timestamp_difference_result"
+            | "resolve_local_datetime_result"
+            | "calendar_free_windows_result"
+            | "calendar_capacity_available_result"
+            | "calendar_weighted_capacity_available_result"
+            | "calendar_icalendar_result"
+            | "calendar_weekly_windows_result"
             | "date_add_days_result"
+            | "date_add_months_result"
             | "date_days_between_result"
             | "hash_sha256"
             | "base64_encode"
@@ -148,6 +170,242 @@ pub fn execute_pure_builtin(
     span: Span,
 ) -> Result<Value, RuntimeError> {
     match name {
+        "date" | "time" | "duration_ms" => {
+            let [value] = arguments.as_slice() else {
+                return Err(builtin_error(span, format!("{name} expects exactly one argument")));
+            };
+            match (name, value) {
+                ("date", Value::String(value)) if valid_date(value) => Ok(Value::Date(value.clone())),
+                ("time", Value::String(value)) if valid_time(value) => Ok(Value::Time(value.clone())),
+                ("duration_ms", Value::Int(value)) => Ok(Value::Duration(*value)),
+                ("date" | "time", Value::String(value)) => Err(builtin_error(span, format!(
+                    "{name} received invalid value `{value}`; expected {}",
+                    if name == "date" { "YYYY-MM-DD" } else { "HH:MM:SS" }
+                ))),
+                _ => Err(builtin_error(span, format!("{name} expects {}, found {}",
+                    if name == "duration_ms" { "Int" } else { "String" }, value.ty()))),
+            }
+        }
+        "timestamp_add_result" | "timestamp_difference_result" => {
+            let [left, right] = arguments.as_slice() else {
+                return Err(builtin_error(span, format!("{name} expects two arguments and no type arguments")));
+            };
+            let result = match (name, left, right) {
+                ("timestamp_add_result", Value::Timestamp(timestamp), Value::Duration(duration)) => timestamp
+                    .checked_add(*duration)
+                    .filter(|value| timestamp_bounds_millis().is_some_and(|(min, max)| (min..=max).contains(value)))
+                    .map(Value::Timestamp)
+                    .ok_or_else(|| "timestamp arithmetic is outside years 0001 through 9999".to_owned()),
+                ("timestamp_difference_result", Value::Timestamp(end), Value::Timestamp(start)) => end
+                    .checked_sub(*start).map(Value::Duration).ok_or_else(|| "timestamp difference overflow".to_owned()),
+                ("timestamp_add_result", _, _) => Err("timestamp_add_result expects Timestamp and Duration".to_owned()),
+                _ => Err("timestamp_difference_result expects two Timestamps".to_owned()),
+            };
+            Ok(Value::Result(result.map(Box::new).map_err(|message| Box::new(Value::String(message)))))
+        }
+
+        "calendar_free_windows_result" if arguments.len() == 5 => {
+            let [Value::Timestamp(window_start), Value::Timestamp(window_end), Value::Array(busy), Value::Duration(buffer_before), Value::Duration(buffer_after)] = arguments.as_slice() else {
+                return Err(builtin_error(
+                    span,
+                    "calendar_free_windows_result expects Timestamp, Timestamp, (Timestamp, Timestamp)[], Duration, and Duration",
+                ));
+            };
+            let result = calendar_free_windows(
+                *window_start,
+                *window_end,
+                busy,
+                *buffer_before,
+                *buffer_after,
+            )
+            .map(|windows| {
+                Value::Array(
+                    windows
+                        .into_iter()
+                        .map(|(start, end)| {
+                            Value::Tuple(vec![Value::Timestamp(start), Value::Timestamp(end)])
+                        })
+                        .collect(),
+                )
+            });
+            Ok(Value::Result(
+                result
+                    .map(Box::new)
+                    .map_err(|message| Box::new(Value::String(message))),
+            ))
+        }
+        "calendar_capacity_available_result" if arguments.len() == 5 => {
+            let result = match arguments.as_slice() {
+                [
+                    Value::Timestamp(window_start),
+                    Value::Timestamp(window_end),
+                    Value::Array(busy),
+                    Value::Int(capacity),
+                    Value::Int(requested_units),
+                ] => calendar_capacity_available(
+                    *window_start,
+                    *window_end,
+                    busy,
+                    *capacity,
+                    *requested_units,
+                    false,
+                )
+                .map(Value::Bool),
+                [start, end, busy, capacity, requested] => Err(format!(
+                    "calendar_capacity_available_result expects Timestamp, Timestamp, (Timestamp, Timestamp)[], Int capacity, and Int requested units; found {}, {}, {}, {}, {}",
+                    start.ty(),
+                    end.ty(),
+                    busy.ty(),
+                    capacity.ty(),
+                    requested.ty()
+                )),
+                _ => unreachable!("the arity guard ensures five arguments"),
+            };
+            Ok(Value::Result(
+                result
+                    .map(Box::new)
+                    .map_err(|message| Box::new(Value::String(message))),
+            ))
+        }
+        "calendar_weighted_capacity_available_result" if arguments.len() == 5 => {
+            let result = match arguments.as_slice() {
+                [
+                    Value::Timestamp(window_start),
+                    Value::Timestamp(window_end),
+                    Value::Array(busy),
+                    Value::Int(capacity),
+                    Value::Int(requested_units),
+                ] => calendar_capacity_available(
+                    *window_start,
+                    *window_end,
+                    busy,
+                    *capacity,
+                    *requested_units,
+                    true,
+                )
+                .map(Value::Bool),
+                [start, end, busy, capacity, requested] => Err(format!(
+                    "calendar_weighted_capacity_available_result expects Timestamp, Timestamp, (Timestamp, Timestamp, Int)[], Int capacity, and Int requested units; found {}, {}, {}, {}, {}",
+                    start.ty(),
+                    end.ty(),
+                    busy.ty(),
+                    capacity.ty(),
+                    requested.ty()
+                )),
+                _ => unreachable!("the arity guard ensures five arguments"),
+            };
+            Ok(Value::Result(
+                result
+                    .map(Box::new)
+                    .map_err(|message| Box::new(Value::String(message))),
+            ))
+        }
+        "calendar_icalendar_result" if arguments.len() == 2 => {
+            let result = match arguments.as_slice() {
+                [Value::Array(events), Value::Timestamp(generated_at)] => {
+                    calendar_icalendar(events, *generated_at).map(Value::String)
+                }
+                [events, generated_at] => Err(format!(
+                    "calendar_icalendar_result expects (String, Timestamp, Timestamp, String, String)[] and a generated-at Timestamp; found {} and {}",
+                    events.ty(),
+                    generated_at.ty()
+                )),
+                _ => unreachable!("the arity guard ensures two arguments"),
+            };
+            Ok(Value::Result(
+                result
+                    .map(Box::new)
+                    .map_err(|message| Box::new(Value::String(message))),
+            ))
+        }
+        "calendar_weekly_windows_result" if arguments.len() == 6 => {
+            let result = match arguments.as_slice() {
+                [
+                    Value::Timestamp(window_start),
+                    Value::Timestamp(window_end),
+                    Value::String(time_zone),
+                    Value::Array(weekly_rules),
+                    Value::Array(date_exceptions),
+                    Value::String(policy),
+                ] => calendar_weekly_windows(
+                    *window_start,
+                    *window_end,
+                    time_zone,
+                    weekly_rules,
+                    date_exceptions,
+                    policy,
+                )
+                .map(|windows| {
+                    Value::Array(
+                        windows
+                            .into_iter()
+                            .map(|(start, end)| {
+                                Value::Tuple(vec![Value::Timestamp(start), Value::Timestamp(end)])
+                            })
+                            .collect(),
+                    )
+                }),
+                [start, end, zone, rules, exceptions, policy] => Err(format!(
+                    "calendar_weekly_windows_result expects Timestamp, Timestamp, String time zone, (Int, Time, Time)[], (Date, (Time, Time)[])[], and String policy; found {}, {}, {}, {}, {}, {}",
+                    start.ty(),
+                    end.ty(),
+                    zone.ty(),
+                    rules.ty(),
+                    exceptions.ty(),
+                    policy.ty()
+                )),
+                _ => unreachable!("the arity guard ensures six arguments"),
+            };
+            Ok(Value::Result(
+                result
+                    .map(Box::new)
+                    .map_err(|message| Box::new(Value::String(message))),
+            ))
+        }
+        "calendar_weekly_windows_result" => Err(builtin_error(
+            span,
+            "calendar_weekly_windows_result expects six arguments and no type arguments",
+        )),
+        "calendar_free_windows_result" => Err(builtin_error(
+            span,
+            "calendar_free_windows_result expects five arguments and no type arguments",
+        )),
+        "calendar_capacity_available_result" => Err(builtin_error(
+            span,
+            "calendar_capacity_available_result expects five arguments and no type arguments",
+        )),
+        "calendar_weighted_capacity_available_result" => Err(builtin_error(
+            span,
+            "calendar_weighted_capacity_available_result expects five arguments and no type arguments",
+        )),
+        "calendar_icalendar_result" => Err(builtin_error(
+            span,
+            "calendar_icalendar_result expects two arguments and no type arguments",
+        )),
+        "resolve_local_datetime_result" if arguments.len() == 4 => {
+            let result = match arguments.as_slice() {
+                [Value::Date(date), Value::Time(time), Value::String(time_zone), Value::String(policy)] => {
+                    resolve_local_datetime(date, time, time_zone, policy).map(Value::Timestamp)
+                }
+                [date, time, time_zone, policy] => Err(format!(
+                    "resolve_local_datetime_result expects Date, Time, String time zone, and String policy; found {}, {}, {}, {}",
+                    date.ty(),
+                    time.ty(),
+                    time_zone.ty(),
+                    policy.ty()
+                )),
+                _ => unreachable!("the arity guard ensures four arguments"),
+            };
+            Ok(Value::Result(
+                result
+                    .map(Box::new)
+                    .map_err(|message| Box::new(Value::String(message))),
+            ))
+        }
+        "resolve_local_datetime_result" => Err(builtin_error(
+            span,
+            "resolve_local_datetime_result expects Date, Time, String time zone, String policy, and no type arguments",
+        )),
         "render_markdown" if arguments.len() == 1 => match &arguments[0] {
             Value::String(source) => render_markdown(source)
                 .map(Value::String)
@@ -433,7 +691,9 @@ pub fn execute_pure_builtin(
                 .ok_or_else(|| builtin_error(span, "date difference overflow")),
             _ => Err(builtin_error(span, "date_diff_days expects two Dates")),
         },
-        "date_add_days_result" | "date_days_between_result" if arguments.len() == 2 => {
+        "date_add_days_result" | "date_add_months_result" | "date_days_between_result"
+            if arguments.len() == 2 =>
+        {
             let result = if name == "date_add_days_result" {
                 match arguments.as_slice() {
                     [Value::Date(date), Value::Int(days)] => {
@@ -446,6 +706,17 @@ pub fn execute_pure_builtin(
                             })
                     }
                     _ => Err("date_add_days_result expects Date and Int".to_owned()),
+                }
+            } else if name == "date_add_months_result" {
+                match arguments.as_slice() {
+                    [Value::Date(date), Value::Int(months)] => {
+                        zelyra_ast::temporal::date_add_months(date, *months)
+                            .map(Value::Date)
+                            .ok_or_else(|| {
+                                "date arithmetic is outside years 0001 through 9999".to_owned()
+                            })
+                    }
+                    _ => Err("date_add_months_result expects Date and Int".to_owned()),
                 }
             } else {
                 match arguments.as_slice() {
@@ -1769,6 +2040,625 @@ pub fn execute_pure_builtin(
     }
 }
 
+/// Computes half-open UTC free windows after expanding each occupied interval
+/// by the supplied buffers. Results are ordered, clipped to the requested
+/// window, and merge touching or overlapping occupied intervals.
+fn calendar_free_windows(
+    window_start: i64,
+    window_end: i64,
+    busy_intervals: &[Value],
+    buffer_before: i64,
+    buffer_after: i64,
+) -> Result<Vec<(i64, i64)>, String> {
+    let Some((minimum_timestamp, maximum_timestamp)) = timestamp_bounds_millis() else {
+        return Err("supported UTC timestamp bounds are unavailable".into());
+    };
+    let valid_timestamp =
+        |timestamp: i64| (minimum_timestamp..=maximum_timestamp).contains(&timestamp);
+    if !valid_timestamp(window_start) || !valid_timestamp(window_end) || window_start >= window_end
+    {
+        return Err("calendar search window must be a non-empty, valid UTC interval".into());
+    }
+    if buffer_before < 0 || buffer_after < 0 {
+        return Err("calendar buffers must be non-negative durations".into());
+    }
+    if busy_intervals.len() > crate::calendar::MAX_CALENDAR_BUSY_INTERVALS {
+        return Err(format!(
+            "calendar query exceeds the limit of {} occupied intervals",
+            crate::calendar::MAX_CALENDAR_BUSY_INTERVALS
+        ));
+    }
+
+    let mut occupied = Vec::with_capacity(busy_intervals.len());
+    for (index, interval) in busy_intervals.iter().enumerate() {
+        let Value::Tuple(bounds) = interval else {
+            return Err(format!(
+                "calendar occupied interval {} must be a (Timestamp, Timestamp) pair",
+                index + 1
+            ));
+        };
+        let [Value::Timestamp(start), Value::Timestamp(end)] = bounds.as_slice() else {
+            return Err(format!(
+                "calendar occupied interval {} must be a (Timestamp, Timestamp) pair",
+                index + 1
+            ));
+        };
+        if !valid_timestamp(*start) || !valid_timestamp(*end) || start >= end {
+            return Err(format!(
+                "calendar occupied interval {} must be a non-empty, valid UTC interval",
+                index + 1
+            ));
+        }
+        let buffered_start = start.checked_sub(buffer_before).ok_or_else(|| {
+            "calendar buffer moves an occupied interval outside the supported UTC range".to_owned()
+        })?;
+        let buffered_end = end.checked_add(buffer_after).ok_or_else(|| {
+            "calendar buffer moves an occupied interval outside the supported UTC range".to_owned()
+        })?;
+        if !valid_timestamp(buffered_start) || !valid_timestamp(buffered_end) {
+            return Err(
+                "calendar buffer moves an occupied interval outside the supported UTC range".into(),
+            );
+        }
+        let clipped_start = buffered_start.max(window_start);
+        let clipped_end = buffered_end.min(window_end);
+        if clipped_start < clipped_end {
+            occupied.push((clipped_start, clipped_end));
+        }
+    }
+
+    occupied.sort_unstable();
+    let mut merged = Vec::<(i64, i64)>::with_capacity(occupied.len());
+    for (start, end) in occupied {
+        if let Some((_, previous_end)) = merged.last_mut() {
+            if start <= *previous_end {
+                *previous_end = (*previous_end).max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+
+    let mut free = Vec::with_capacity(merged.len() + 1);
+    let mut cursor = window_start;
+    for (start, end) in merged {
+        if cursor < start {
+            free.push((cursor, start));
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor < window_end {
+        free.push((cursor, window_end));
+    }
+    Ok(free)
+}
+
+/// Checks whether caller-supplied occupied events leave enough resource
+/// capacity for the proposed half-open UTC interval. Each occupied event
+/// consumes one unit; callers provide only already-authorized intervals.
+fn calendar_capacity_available(
+    window_start: i64,
+    window_end: i64,
+    busy_intervals: &[Value],
+    capacity: i64,
+    requested_units: i64,
+    weighted_events: bool,
+) -> Result<bool, String> {
+    let Some((minimum_timestamp, maximum_timestamp)) = timestamp_bounds_millis() else {
+        return Err("supported UTC timestamp bounds are unavailable".into());
+    };
+    let valid_timestamp =
+        |timestamp: i64| (minimum_timestamp..=maximum_timestamp).contains(&timestamp);
+    if !valid_timestamp(window_start) || !valid_timestamp(window_end) || window_start >= window_end
+    {
+        return Err("calendar search window must be a non-empty, valid UTC interval".into());
+    }
+    if capacity <= 0 || requested_units <= 0 || requested_units > capacity {
+        return Err("calendar capacity and requested units must be positive, and units cannot exceed capacity".into());
+    }
+    if busy_intervals.len() > crate::calendar::MAX_CALENDAR_BUSY_INTERVALS {
+        return Err(format!(
+            "calendar query exceeds the limit of {} occupied intervals",
+            crate::calendar::MAX_CALENDAR_BUSY_INTERVALS
+        ));
+    }
+
+    let mut changes = Vec::with_capacity(busy_intervals.len().saturating_mul(2) + 2);
+    changes.push((window_start, requested_units));
+    changes.push((window_end, -requested_units));
+    for (index, interval) in busy_intervals.iter().enumerate() {
+        let Value::Tuple(bounds) = interval else {
+            return Err(format!(
+                "calendar occupied interval {} must be a tuple",
+                index + 1
+            ));
+        };
+        let (start, end, event_units) = match bounds.as_slice() {
+            [Value::Timestamp(start), Value::Timestamp(end)] if !weighted_events => (start, end, 1),
+            [Value::Timestamp(start), Value::Timestamp(end), Value::Int(units)]
+                if weighted_events =>
+            {
+                if *units <= 0 {
+                    return Err(format!(
+                        "calendar occupied interval {} must have positive units",
+                        index + 1
+                    ));
+                }
+                (start, end, *units)
+            }
+            _ => {
+                let expected = if weighted_events {
+                    "(Timestamp, Timestamp, Int)"
+                } else {
+                    "(Timestamp, Timestamp)"
+                };
+                return Err(format!(
+                    "calendar occupied interval {} must be a {expected} tuple",
+                    index + 1
+                ));
+            }
+        };
+        if !valid_timestamp(*start) || !valid_timestamp(*end) || start >= end {
+            return Err(format!(
+                "calendar occupied interval {} must be a non-empty, valid UTC interval",
+                index + 1
+            ));
+        }
+        let clipped_start = (*start).max(window_start);
+        let clipped_end = (*end).min(window_end);
+        if clipped_start < clipped_end {
+            changes.push((clipped_start, event_units));
+            changes.push((clipped_end, -event_units));
+        }
+    }
+
+    changes.sort_unstable_by_key(|(timestamp, _)| *timestamp);
+    let mut active_units = 0i64;
+    let mut index = 0;
+    while index < changes.len() {
+        let timestamp = changes[index].0;
+        let mut delta = 0i64;
+        while index < changes.len() && changes[index].0 == timestamp {
+            delta = delta
+                .checked_add(changes[index].1)
+                .ok_or_else(|| "calendar capacity counter overflow".to_owned())?;
+            index += 1;
+        }
+        active_units = active_units
+            .checked_add(delta)
+            .ok_or_else(|| "calendar capacity counter overflow".to_owned())?;
+        if active_units < 0 {
+            return Err("calendar capacity intervals are inconsistent".into());
+        }
+        if active_units > capacity {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Builds a bounded read-only iCalendar feed. Input events use UTC timestamps
+/// and caller-supplied stable UIDs; text fields are escaped and UTF-8 lines are
+/// folded to the RFC 5545 recommended octet length.
+fn calendar_icalendar(events: &[Value], generated_at: i64) -> Result<String, String> {
+    let Some((minimum_timestamp, maximum_timestamp)) = timestamp_bounds_millis() else {
+        return Err("supported UTC timestamp bounds are unavailable".into());
+    };
+    if !(minimum_timestamp..=maximum_timestamp).contains(&generated_at) {
+        return Err("calendar feed timestamp must be a valid UTC instant".into());
+    }
+    if events.len() > MAX_ICALENDAR_EVENTS {
+        return Err(format!(
+            "calendar feed exceeds the limit of {MAX_ICALENDAR_EVENTS} events"
+        ));
+    }
+    let generated_at = format_ical_utc_timestamp(generated_at)?;
+    let mut parsed_events = Vec::with_capacity(events.len());
+    let mut seen_uids = std::collections::HashSet::with_capacity(events.len());
+    for (index, event) in events.iter().enumerate() {
+        let Value::Tuple(fields) = event else {
+            return Err(format!(
+                "calendar feed event {} must be a (String, Timestamp, Timestamp, String, String) tuple",
+                index + 1
+            ));
+        };
+        let [Value::String(uid), Value::Timestamp(start), Value::Timestamp(end), Value::String(summary), Value::String(description)] =
+            fields.as_slice()
+        else {
+            return Err(format!(
+                "calendar feed event {} must be a (String, Timestamp, Timestamp, String, String) tuple",
+                index + 1
+            ));
+        };
+        if uid.trim().is_empty() || uid.len() > 1_024 {
+            return Err(format!(
+                "calendar feed event {} must have a non-empty UID up to 1024 bytes",
+                index + 1
+            ));
+        }
+        if !seen_uids.insert(uid.as_str()) {
+            return Err("calendar feed event UIDs must be unique".into());
+        }
+        if !(minimum_timestamp..=maximum_timestamp).contains(start)
+            || !(minimum_timestamp..=maximum_timestamp).contains(end)
+            || start >= end
+        {
+            return Err(format!(
+                "calendar feed event {} must have a non-empty, valid UTC interval",
+                index + 1
+            ));
+        }
+        if summary.len() > MAX_ICALENDAR_TEXT_BYTES || description.len() > MAX_ICALENDAR_TEXT_BYTES
+        {
+            return Err(format!(
+                "calendar feed event {} text exceeds the 16 KiB limit",
+                index + 1
+            ));
+        }
+        parsed_events.push((
+            uid.clone(),
+            *start,
+            *end,
+            escape_ical_text(summary)?,
+            escape_ical_text(description)?,
+        ));
+    }
+    parsed_events.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+
+    let mut output = String::new();
+    for line in [
+        "BEGIN:VCALENDAR".to_owned(),
+        "VERSION:2.0".to_owned(),
+        "PRODID:-//Zelyra//Native Calendar//EN".to_owned(),
+        "CALSCALE:GREGORIAN".to_owned(),
+    ] {
+        append_ical_line(&mut output, &line)?;
+    }
+    for (uid, start, end, summary, description) in parsed_events {
+        for line in [
+            "BEGIN:VEVENT".to_owned(),
+            format!("UID:{}", escape_ical_text(&uid)?),
+            format!("DTSTAMP:{generated_at}"),
+            format!("DTSTART:{}", format_ical_utc_timestamp(start)?),
+            format!("DTEND:{}", format_ical_utc_timestamp(end)?),
+            format!("SUMMARY:{summary}"),
+            format!("DESCRIPTION:{description}"),
+            "END:VEVENT".to_owned(),
+        ] {
+            append_ical_line(&mut output, &line)?;
+        }
+    }
+    append_ical_line(&mut output, "END:VCALENDAR")?;
+    Ok(output)
+}
+
+fn escape_ical_text(value: &str) -> Result<String, String> {
+    let mut escaped = String::with_capacity(value.len());
+    let mut characters = value.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            ';' => escaped.push_str("\\;"),
+            ',' => escaped.push_str("\\,"),
+            '\r' => {
+                if characters.peek() == Some(&'\n') {
+                    characters.next();
+                }
+                escaped.push_str("\\n");
+            }
+            '\n' => escaped.push_str("\\n"),
+            control if control.is_control() => {
+                return Err("calendar feed text contains an unsupported control character".into());
+            }
+            other => escaped.push(other),
+        }
+    }
+    Ok(escaped)
+}
+
+fn format_ical_utc_timestamp(timestamp: i64) -> Result<String, String> {
+    chrono::DateTime::<Utc>::from_timestamp_millis(timestamp)
+        .map(|value| value.format("%Y%m%dT%H%M%SZ").to_string())
+        .ok_or_else(|| "calendar feed timestamp is outside the supported UTC range".into())
+}
+
+fn append_ical_line(output: &mut String, line: &str) -> Result<(), String> {
+    let mut folded = String::with_capacity(line.len().saturating_add(16));
+    let mut current_octets = 0usize;
+    for character in line.chars() {
+        let width = character.len_utf8();
+        if current_octets + width > 75 {
+            folded.push_str("\r\n ");
+            current_octets = 1;
+        }
+        folded.push(character);
+        current_octets += width;
+    }
+    folded.push_str("\r\n");
+    if output
+        .len()
+        .checked_add(folded.len())
+        .is_none_or(|length| length > MAX_ICALENDAR_OUTPUT_BYTES)
+    {
+        return Err("calendar feed exceeds the 8 MiB output limit".into());
+    }
+    output.push_str(&folded);
+    Ok(())
+}
+
+/// Expands tenant-provided weekly local-time rules and date overrides into
+/// bounded, clipped UTC intervals. Weekday values use ISO numbering: Monday 1
+/// through Sunday 7. A date override replaces that date's weekly windows; an
+/// empty override closes the day. Windows must stay within one local day.
+fn calendar_weekly_windows(
+    window_start: i64,
+    window_end: i64,
+    time_zone: &str,
+    weekly_rules: &[Value],
+    date_exceptions: &[Value],
+    policy: &str,
+) -> Result<Vec<(i64, i64)>, String> {
+    let Some((minimum_timestamp, maximum_timestamp)) = timestamp_bounds_millis() else {
+        return Err("supported UTC timestamp bounds are unavailable".into());
+    };
+    if window_start < minimum_timestamp
+        || window_end > maximum_timestamp
+        || window_start >= window_end
+    {
+        return Err("calendar search window must be a non-empty, valid UTC interval".into());
+    }
+    if !matches!(policy, "reject" | "earlier" | "later" | "next_valid") {
+        return Err("local time policy must be reject, earlier, later, or next_valid".into());
+    }
+    if weekly_rules.len() > MAX_CALENDAR_AVAILABILITY_RULES {
+        return Err(format!(
+            "calendar supports at most {MAX_CALENDAR_AVAILABILITY_RULES} weekly availability rules"
+        ));
+    }
+    if date_exceptions.len() > MAX_CALENDAR_DATE_EXCEPTIONS {
+        return Err(format!(
+            "calendar supports at most {MAX_CALENDAR_DATE_EXCEPTIONS} date exceptions"
+        ));
+    }
+    let zone = time_zone
+        .parse::<chrono_tz::Tz>()
+        .map_err(|_| "time zone must be a supported IANA name".to_owned())?;
+    let first_local_instant = chrono::DateTime::<Utc>::from_timestamp_millis(window_start)
+        .ok_or_else(|| "calendar search window is outside the supported UTC range".to_owned())?;
+    let last_utc_millis = window_end
+        .checked_sub(1)
+        .ok_or_else(|| "calendar search window is outside the supported UTC range".to_owned())?;
+    let last_local_instant = chrono::DateTime::<Utc>::from_timestamp_millis(last_utc_millis)
+        .ok_or_else(|| "calendar search window is outside the supported UTC range".to_owned())?;
+    let first_date = first_local_instant.with_timezone(&zone).date_naive();
+    let last_date = last_local_instant.with_timezone(&zone).date_naive();
+    let date_count = last_date
+        .signed_duration_since(first_date)
+        .num_days()
+        .checked_add(1)
+        .ok_or_else(|| "calendar search window is too large".to_owned())?;
+    if !(1..=MAX_CALENDAR_AVAILABILITY_DAYS).contains(&date_count) {
+        return Err(format!(
+            "calendar availability search is limited to {MAX_CALENDAR_AVAILABILITY_DAYS} local dates"
+        ));
+    }
+
+    let parse_period = |start: &str, end: &str| -> Result<(NaiveTime, NaiveTime), String> {
+        let start = NaiveTime::parse_from_str(start, "%H:%M:%S")
+            .map_err(|_| "availability start time must be a valid HH:MM:SS value".to_owned())?;
+        let end = NaiveTime::parse_from_str(end, "%H:%M:%S")
+            .map_err(|_| "availability end time must be a valid HH:MM:SS value".to_owned())?;
+        if start >= end {
+            return Err(
+                "availability windows must end later on the same local date; split overnight windows at midnight"
+                    .into(),
+            );
+        }
+        Ok((start, end))
+    };
+
+    let mut weekly = Vec::with_capacity(weekly_rules.len());
+    for (index, rule) in weekly_rules.iter().enumerate() {
+        let Value::Tuple(fields) = rule else {
+            return Err(format!(
+                "weekly availability rule {} must be an (Int, Time, Time) tuple",
+                index + 1
+            ));
+        };
+        let [Value::Int(weekday), Value::Time(start), Value::Time(end)] = fields.as_slice() else {
+            return Err(format!(
+                "weekly availability rule {} must be an (Int, Time, Time) tuple",
+                index + 1
+            ));
+        };
+        if !(1..=7).contains(weekday) {
+            return Err(format!(
+                "weekly availability rule {} weekday must be between 1 (Monday) and 7 (Sunday)",
+                index + 1
+            ));
+        }
+        weekly.push((*weekday as u32, parse_period(start, end)?));
+    }
+
+    let mut exceptions = std::collections::HashMap::with_capacity(date_exceptions.len());
+    for (index, exception) in date_exceptions.iter().enumerate() {
+        let Value::Tuple(fields) = exception else {
+            return Err(format!(
+                "calendar date exception {} must be a (Date, (Time, Time)[]) tuple",
+                index + 1
+            ));
+        };
+        let [Value::Date(date_text), Value::Array(period_values)] = fields.as_slice() else {
+            return Err(format!(
+                "calendar date exception {} must be a (Date, (Time, Time)[]) tuple",
+                index + 1
+            ));
+        };
+        let date = NaiveDate::parse_from_str(date_text, "%Y-%m-%d")
+            .map_err(|_| format!("calendar date exception {} has an invalid date", index + 1))?;
+        if exceptions.contains_key(&date) {
+            return Err(format!(
+                "calendar date exception {} duplicates an earlier date",
+                index + 1
+            ));
+        }
+        if period_values.len() > MAX_CALENDAR_AVAILABILITY_RULES {
+            return Err(format!(
+                "calendar date exception {} has too many availability windows",
+                index + 1
+            ));
+        }
+        let mut periods = Vec::with_capacity(period_values.len());
+        for (period_index, period) in period_values.iter().enumerate() {
+            let Value::Tuple(fields) = period else {
+                return Err(format!(
+                    "calendar date exception {} window {} must be a (Time, Time) tuple",
+                    index + 1,
+                    period_index + 1
+                ));
+            };
+            let [Value::Time(start), Value::Time(end)] = fields.as_slice() else {
+                return Err(format!(
+                    "calendar date exception {} window {} must be a (Time, Time) tuple",
+                    index + 1,
+                    period_index + 1
+                ));
+            };
+            periods.push(parse_period(start, end)?);
+        }
+        exceptions.insert(date, periods);
+    }
+
+    let mut intervals = Vec::new();
+    let mut date = first_date;
+    loop {
+        let periods = if let Some(exception) = exceptions.get(&date) {
+            exception.clone()
+        } else {
+            let weekday = date.weekday().number_from_monday();
+            weekly
+                .iter()
+                .filter(|(rule_weekday, _)| *rule_weekday == weekday)
+                .map(|(_, period)| *period)
+                .collect::<Vec<_>>()
+        };
+        for (local_start, local_end) in periods {
+            let start = resolve_local_datetime_in_zone(
+                NaiveDateTime::new(date, local_start),
+                &zone,
+                policy,
+            )?;
+            let end =
+                resolve_local_datetime_in_zone(NaiveDateTime::new(date, local_end), &zone, policy)?;
+            if start >= end {
+                return Err("resolved availability window is empty or reversed".into());
+            }
+            let start = start.max(window_start);
+            let end = end.min(window_end);
+            if start < end {
+                intervals.push((start, end));
+                if intervals.len() > crate::calendar::MAX_CALENDAR_BUSY_INTERVALS {
+                    return Err(format!(
+                        "calendar availability exceeds the limit of {} windows",
+                        crate::calendar::MAX_CALENDAR_BUSY_INTERVALS
+                    ));
+                }
+            }
+        }
+        if date >= last_date {
+            break;
+        }
+        date = date
+            .checked_add_signed(TimeDelta::days(1))
+            .ok_or_else(|| "calendar date is outside the supported range".to_owned())?;
+    }
+
+    intervals.sort_unstable();
+    let mut merged = Vec::<(i64, i64)>::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if let Some((_, previous_end)) = merged.last_mut() {
+            if start <= *previous_end {
+                *previous_end = (*previous_end).max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    Ok(merged)
+}
+
+fn resolve_local_datetime(
+    date: &str,
+    time: &str,
+    time_zone: &str,
+    policy: &str,
+) -> Result<i64, String> {
+    if !matches!(policy, "reject" | "earlier" | "later" | "next_valid") {
+        return Err("local time policy must be reject, earlier, later, or next_valid".to_owned());
+    }
+    let date = NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        .map_err(|_| "local date is invalid".to_owned())?;
+    let time = NaiveTime::parse_from_str(time, "%H:%M:%S")
+        .map_err(|_| "local time is invalid".to_owned())?;
+    let zone = time_zone
+        .parse::<chrono_tz::Tz>()
+        .map_err(|_| "time zone must be a supported IANA name".to_owned())?;
+    resolve_local_datetime_in_zone(NaiveDateTime::new(date, time), &zone, policy)
+}
+
+fn resolve_local_datetime_in_zone(
+    local: NaiveDateTime,
+    zone: &chrono_tz::Tz,
+    policy: &str,
+) -> Result<i64, String> {
+    if !matches!(policy, "reject" | "earlier" | "later" | "next_valid") {
+        return Err("local time policy must be reject, earlier, later, or next_valid".to_owned());
+    }
+    let instant = match zone.from_local_datetime(&local) {
+        LocalResult::Single(value) => value.with_timezone(&Utc),
+        LocalResult::Ambiguous(first, second) => match policy {
+            "earlier" => first.min(second).with_timezone(&Utc),
+            "later" => first.max(second).with_timezone(&Utc),
+            _ => {
+                return Err(
+                    "local time occurs twice; choose the earlier or later occurrence".to_owned(),
+                );
+            }
+        },
+        LocalResult::None if policy == "next_valid" => {
+            let mut found = None;
+            for minute in 1..=1_440 {
+                let candidate = local
+                    .checked_add_signed(TimeDelta::minutes(minute))
+                    .ok_or_else(|| "local time is outside the supported range".to_owned())?;
+                match zone.from_local_datetime(&candidate) {
+                    LocalResult::Single(value) => {
+                        found = Some(value.with_timezone(&Utc));
+                        break;
+                    }
+                    LocalResult::Ambiguous(_, _) => {
+                        return Err(
+                            "next_valid reaches an ambiguous local time; choose earlier or later"
+                                .to_owned(),
+                        );
+                    }
+                    LocalResult::None => {}
+                }
+            }
+            found.ok_or_else(|| "no valid local time found within the next 24 hours".to_owned())?
+        }
+        LocalResult::None => {
+            return Err(
+                "local time does not exist because of a time-zone transition; choose next_valid to advance to the first valid minute".to_owned(),
+            );
+        }
+    };
+    let timestamp = instant.timestamp_millis();
+    zelyra_ast::temporal::valid_timestamp_millis(timestamp)
+        .then_some(timestamp)
+        .ok_or_else(|| "resolved timestamp is outside years 0001 through 9999".to_owned())
+}
+
 fn pad_text_to_codepoints(
     text: &str,
     target_len: i64,
@@ -1810,4 +2700,32 @@ fn pad_text_to_codepoints(
     } else {
         format!("{text}{fill}")
     })
+}
+
+#[cfg(test)]
+mod calendar_time_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_daylight_saving_folds_and_gaps_explicitly() {
+        let earlier =
+            resolve_local_datetime("2024-10-27", "02:30:00", "Europe/Berlin", "earlier").unwrap();
+        let later =
+            resolve_local_datetime("2024-10-27", "02:30:00", "Europe/Berlin", "later").unwrap();
+        assert_eq!(later - earlier, 60 * 60 * 1000);
+        assert!(
+            resolve_local_datetime("2024-10-27", "02:30:00", "Europe/Berlin", "reject",).is_err()
+        );
+
+        assert!(
+            resolve_local_datetime("2024-03-31", "02:30:00", "Europe/Berlin", "reject",).is_err()
+        );
+        assert_eq!(
+            resolve_local_datetime("2024-03-31", "02:30:00", "Europe/Berlin", "next_valid",)
+                .unwrap(),
+            Utc.with_ymd_and_hms(2024, 3, 31, 1, 0, 0)
+                .unwrap()
+                .timestamp_millis()
+        );
+    }
 }

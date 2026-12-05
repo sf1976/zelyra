@@ -14,6 +14,9 @@ argon2 = "0.5"
 blake2 = "0.10"
 rand_core.workspace = true
 sha2.workspace = true
+md-5.workspace = true
+base64.workspace = true
+chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 libc.workspace = true
@@ -23,6 +26,18 @@ subtle.workspace = true
 zeroize.workspace = true
 url.workspace = true
 mime.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+quick-xml.workspace = true
+object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
+reqwest.workspace = true
+russh.workspace = true
+russh-sftp.workspace = true
+suppaftp.workspace = true
+webpki-roots.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 zelyra-lexer.workspace = true

@@ -826,3 +826,70 @@ for (key, value) in entries(prices) {
 A single loop variable continues to bind the whole element, including a tuple.
 Tuple patterns reject duplicate names and fail type checking for non-tuple
 elements or a mismatched arity.
+
+## Native calendar table binding in the 1.9.7 working branch
+
+A tenant-scoped event table can declare a native calendar mapping:
+
+~~~zelyra
+type TenantId = Id
+
+table rooms scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+}
+
+table appointments scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    room: Room required
+    begins_at: Timestamp required
+    finishes_at: Timestamp required
+    status: String(24) required default "Requested"
+    states status {
+        Requested -> Confirmed, Cancelled
+        Confirmed -> Cancelled
+        Cancelled -> final
+    }
+
+    calendar Appointments {
+        resource: room
+        starts_at: begins_at
+        ends_at: finishes_at
+        state: status
+        occupying_states: [Requested, Confirmed]
+    }
+}
+~~~
+
+The checker requires an event primary key and tenant scope, a required relation
+to a resource table with the same tenant ID type, required UTC `Timestamp`
+start/end columns, and a required `String` state field governed by a `states`
+machine. Every occupying state must be a unique state in that machine. Static
+calendar-binding errors use `E-CALENDAR-001` through `E-CALENDAR-004` and point
+to the declaration field that failed; malformed syntax uses parser diagnostics.
+
+This branch currently provides the declaration, static checks, deterministic
+`zelyra reflect` metadata, and the explicit local-time/DST resolver described
+in [date and time rules](dates.en.md). Availability queries, atomic booking,
+calendar views, iCalendar generation, public tokens, and provider adapters are
+still under development; this declaration alone does not provide those
+operations or add database tables.
+
+## Implemented branch-isolated set queries
+
+The 1.9.7 working branch accepts top-level `UNION` and `UNION ALL` in
+SELECT queries and non-recursive CTE bodies. Every branch is independently
+checked for every tenant-table occurrence; all scoped branches and CTEs must
+bind the same nominal tenant parameter. Missing filters, wrong tenant types,
+OR-weakened filters, unscoped joins and parameter mismatches fail closed.
+Each branch also has its own column/alias and parameter-type namespace, so a
+column in another branch cannot hide an unknown column. Tableview record
+projections check types and nullability in every branch; each branch must use
+the declared output aliases. SQL uses the first branch's output column names.
+
+Parenthesized set expressions, subqueries, `INTERSECT`, `EXCEPT`, and explicit
+`UNION DISTINCT` remain unsupported. Use `UNION` for distinct rows. Public
+record-token page queries still reject all set operations: a tenant proof
+alone does not establish the token's record restriction on every branch.
+No database migration or configuration setting is added.

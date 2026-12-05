@@ -184,48 +184,11 @@ impl<'program, 'services> Interpreter<'program, 'services> {
                 Ok(value)
             }
             ExprKind::Sql { query, result_type } => {
-                let bound_tenant_param = check_scoped_sql_with_requirements(
-                    query,
-                    &self.program_context.tenant_requirements,
-                    None,
-                )
-                .map_err(|error| self.runtime_error(expr.span, error))?;
-                let capability = sql_required_capability(query);
-                self.require_runtime_capability(capability, "SQL access", expr.span)?;
-                self.require_runtime_sql_table_scope(query, expr.span)?;
-                let Some(database_url) = self.database_url.clone() else {
-                    return Err(
-                        self.runtime_error(expr.span, "SQL execution requires a database runtime")
-                    );
-                };
-                let params = query_parameters(query, env, expr.span)?;
-                if let Some(tenant_param) = bound_tenant_param.as_deref() {
-                    let Some((_, zelyra_database::QueryValue::Int(tenant_id))) =
-                        params.iter().find(|(name, _)| name == tenant_param)
-                    else {
-                        return Err(self.runtime_error(
-                            expr.span,
-                            format!(
-                                "tenant-scoped SQL requires a non-null integer value for `:{tenant_param}`"
-                            ),
-                        ));
-                    };
-                    if let SqlTenantContext::ApiSession(verified) =
-                        self.execution_context.sql_tenant
-                    {
-                        if verified != Some(*tenant_id) {
-                            return Err(self.runtime_error(
-                                expr.span,
-                                "tenant-scoped API SQL requires the verified session tenant",
-                            ));
-                        }
-                    }
-                }
+                let database_query = self.prepare_checked_sql_query(query, env, expr.span)?;
+                let database_url = self.database_url.clone().ok_or_else(|| {
+                    self.runtime_error(expr.span, "SQL execution requires a database runtime")
+                })?;
                 self.ensure_database_storage(expr.span)?;
-                let database_query = zelyra_database::Query {
-                    sql: query.clone(),
-                    params,
-                };
                 let result = if let Some(query_executor) = &mut self.transactional_query {
                     query_executor(&database_query).map_err(|error| {
                         self.runtime_error(expr.span, format!("database query failed: {error}"))
@@ -306,6 +269,51 @@ impl<'program, 'services> Interpreter<'program, 'services> {
             }
         }
     }
+    pub(crate) fn prepare_checked_sql_query(
+        &self,
+        query: &str,
+        env: &Environment,
+        span: Span,
+    ) -> Result<zelyra_database::Query, RuntimeError> {
+        let bound_tenant_param = check_scoped_sql_with_requirements(
+            query,
+            &self.program_context.tenant_requirements,
+            None,
+        )
+        .map_err(|error| self.runtime_error(span, error))?;
+        let capability = sql_required_capability(query);
+        self.require_runtime_capability(capability, "SQL access", span)?;
+        self.require_runtime_sql_table_scope(query, span)?;
+        let Some(_database_url) = self.database_url.as_ref() else {
+            return Err(self.runtime_error(span, "SQL execution requires a database runtime"));
+        };
+        let params = query_parameters(query, env, span)?;
+        if let Some(tenant_param) = bound_tenant_param.as_deref() {
+            let Some((_, zelyra_database::QueryValue::Int(tenant_id))) =
+                params.iter().find(|(name, _)| name == tenant_param)
+            else {
+                return Err(self.runtime_error(
+                    span,
+                    format!(
+                        "tenant-scoped SQL requires a non-null integer value for `:{tenant_param}`"
+                    ),
+                ));
+            };
+            if let SqlTenantContext::ApiSession(verified) = self.execution_context.sql_tenant {
+                if verified != Some(*tenant_id) {
+                    return Err(self.runtime_error(
+                        span,
+                        "tenant-scoped API SQL requires the verified session tenant",
+                    ));
+                }
+            }
+        }
+        Ok(zelyra_database::Query {
+            sql: query.to_owned(),
+            params,
+        })
+    }
+
     pub(crate) fn binary(
         &self,
         left: Value,

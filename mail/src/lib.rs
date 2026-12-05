@@ -9,6 +9,7 @@ use lettre::{
     transport::smtp::client::{Certificate, Tls, TlsParameters},
     Message, SmtpTransport, Transport,
 };
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const MAX_MAIL_BODY_BYTES: usize = 64 * 1024;
@@ -118,6 +119,9 @@ impl SmtpClient {
         if ca_certificate_pem.is_some() && security == SmtpSecurity::LocalPlaintext {
             return Err(MailError::Configuration);
         }
+        if security != SmtpSecurity::LocalPlaintext {
+            ensure_ring_crypto_provider();
+        }
         let mut builder = if let Some(ca_certificate_pem) = ca_certificate_pem {
             let certificate = parse_ca_certificate(ca_certificate_pem)?;
             let tls = TlsParameters::builder(host.to_owned())
@@ -159,6 +163,13 @@ impl SmtpClient {
             .map(|_| ())
             .map_err(|_| MailError::Delivery)
     }
+}
+
+fn ensure_ring_crypto_provider() {
+    static INSTALLATION: OnceLock<()> = OnceLock::new();
+    INSTALLATION.get_or_init(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
 }
 
 fn build_message(from: &Mailbox, message: &MailMessage<'_>) -> Result<Message, MailError> {
@@ -211,6 +222,13 @@ fn parse_mailbox(address: &str) -> Result<Mailbox, MailError> {
     address.parse::<Mailbox>().map_err(|_| MailError::Message)
 }
 
+/// Parse a configured mailbox into the provider-neutral address/name fields
+/// used by JSON mail APIs. The same validation rules as SMTP are applied.
+pub fn parse_mailbox_parts(address: &str) -> Result<(String, Option<String>), MailError> {
+    let mailbox = parse_mailbox(address)?;
+    Ok((mailbox.email.to_string(), mailbox.name))
+}
+
 pub fn validate_message(message: &MailMessage<'_>) -> Result<(), MailError> {
     parse_mailbox(message.to)?;
     if message.subject.is_empty()
@@ -230,16 +248,24 @@ pub fn validate_message(message: &MailMessage<'_>) -> Result<(), MailError> {
     }
     let mut attachment_bytes = 0usize;
     for attachment in message.attachments {
+        let valid_pdf = attachment.content_type == "application/pdf"
+            && attachment.bytes.starts_with(b"%PDF-")
+            && attachment.bytes.windows(5).any(|window| window == b"%%EOF");
+        let valid_icalendar = attachment.content_type == "text/calendar; charset=utf-8"
+            && attachment.filename.to_ascii_lowercase().ends_with(".ics")
+            && std::str::from_utf8(attachment.bytes).is_ok_and(|calendar| {
+                calendar.starts_with("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n")
+                    && calendar.ends_with("END:VCALENDAR\r\n")
+                    && !calendar.contains('\0')
+            });
         if attachment.filename.is_empty()
             || attachment.filename.len() > 255
             || attachment.filename.contains(['/', '\\', '\r', '\n', '\0'])
             || attachment.filename == "."
             || attachment.filename == ".."
-            || attachment.content_type != "application/pdf"
             || attachment.bytes.is_empty()
             || attachment.bytes.len() > MAX_MAIL_ATTACHMENT_BYTES
-            || !attachment.bytes.starts_with(b"%PDF-")
-            || !attachment.bytes.windows(5).any(|window| window == b"%%EOF")
+            || !(valid_pdf || valid_icalendar)
         {
             return Err(MailError::Message);
         }
@@ -447,6 +473,41 @@ mod tests {
         assert!(formatted.contains("multipart/alternative"));
         assert!(formatted.contains("filename=\"invoice-501.pdf\""));
         assert!(formatted.contains("application/pdf"));
+    }
+
+    #[test]
+    fn builds_only_well_formed_icalendar_mime_attachments() {
+        let calendar = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Zelyra//Native Calendar//EN\r\nBEGIN:VEVENT\r\nUID:meeting@example.test\r\nDTSTAMP:19700101T000000Z\r\nDTSTART:19700101T000001Z\r\nDTEND:19700101T000002Z\r\nSUMMARY:Planning\\, review\r\nDESCRIPTION:Agenda\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let attachments = [MailAttachment {
+            filename: "meeting.ics",
+            content_type: "text/calendar; charset=utf-8",
+            bytes: calendar,
+        }];
+        let message = MailMessage {
+            to: "user@example.test",
+            subject: "Meeting invitation",
+            text_body: "Please see the attached calendar event.",
+            html_body: None,
+            message_id: Some("meeting@example.test"),
+            attachments: &attachments,
+        };
+        assert_eq!(validate_message(&message), Ok(()));
+        let from = parse_mailbox("sender@example.test").unwrap();
+        let formatted =
+            String::from_utf8(build_message(&from, &message).unwrap().formatted()).unwrap();
+        assert!(formatted.contains("filename=\"meeting.ics\""));
+        assert!(formatted.contains("text/calendar; charset=utf-8"));
+
+        let invalid = [MailAttachment {
+            filename: "meeting.ics",
+            content_type: "text/calendar; charset=utf-8",
+            bytes: b"not an iCalendar feed",
+        }];
+        let invalid_message = MailMessage {
+            attachments: &invalid,
+            ..message
+        };
+        assert_eq!(validate_message(&invalid_message), Err(MailError::Message));
     }
 
     #[test]

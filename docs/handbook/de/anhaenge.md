@@ -95,6 +95,11 @@ page "/items" {
 | `E-FEATURE-001` | Feature-Schalter | Zugriff auf eine deaktivierte Sprachoberfläche (`web`, `api`, `crud`, `auth`, `audit`) | Feature in `zelyra.toml` oder `.env` aktivieren |
 | `E-CAP-001` / `E-CAP-002` | Capabilities | Fehlende Capability-Berechtigung (z. B. `database`, `network`) | In `zelyra.toml` unter `[capabilities]` freigeben |
 | `E-POLICY-001` / `002` | Richtlinien | Verstoß gegen Sicherheits- oder Audit-Richtlinien | Sicherheitsdeklaration prüfen |
+| `E-PRIVACY-001` | Datenschutz | Verbotene Weitergabe von `@secret`- oder ungeschützten `@pii`-Daten | `@secret` entfernen oder `@pii` mit `requires auth` bzw. `redact(...)` schützen |
+| `E-TENANT-001` - `E-TENANT-004` | Mandantenisolation | Fehlender oder mehrdeutiger Mandantenfilter bzw. ungeschützter Zugriff | Pflichtfilter mit verifiziertem Mandantenparameter prüfen |
+| `E-BUSINESS-014` | Vier-Augen-Prinzip | Selbstfreigabe durch den Ersteller bei gesicherter Zustandsänderung | Unabhängige Genehmigungsinstanz verwenden |
+| `E-STORAGE-002` | Objektspeicher-Verwaltung | Projektroute verdeckt reservierten Retention-Endpunkt | Kollidierende Seiten-, API- oder CRUD-Route umbenennen |
+| `E-CLI-001` / `E-CLI-002` | CLI-Aufruf | Ungültiger CLI-Befehl, Option oder `--error-language`-Angabe | Aufrufparameter prüfen (`--error-language en|de`) |
 | `E-DB-001` - `E-DB-005` | Datenbank | Datenbankverbindungs- oder Treiberfehler | `DATABASE_URL` prüfen, MariaDB-Dienst starten |
 | `E-SQL-001` - `E-SQL-004` | SQL | Ungültiges SQL / Schema-Misfit / Spalte nicht existent | SQL-Anweisung gegen Tabellendefinition prüfen |
 | `E-VIEW-001` - `E-VIEW-009` | Views & Pages | Fehler in View-Interpolation, Slots oder Datenbindung | Slot-Namen und Datentypen der Page-Bindung prüfen |
@@ -117,6 +122,7 @@ page "/items" {
 | Befehl | Option / Flag | Beschreibung |
 | :--- | :--- | :--- |
 | `zelyra --version` | | Gibt den vollständigen Compiler- und Paketversionsstand aus |
+| (global) | `--error-language en\|de` | Wählt Englisch (Standard) oder Deutsch für unterstützte Diagnosen und Lösungshinweise |
 | `zelyra new <dir>` | `--template minimal\|mariadb-crud\|...` | Erstellt ein neues Zelyra-Projekt mit Vorlage |
 | | `--mariadb` | Erzeugt MariaDB-Projekt mit Compose, Dockerfile und `.env` |
 | | `--web-port <p> --host-port <p> --db-host-port <p>` | Konfiguriert Container- und Host-Ports |
@@ -260,6 +266,12 @@ Die eingebaute Zelyra-Standardbibliothek umfasst Funktionen für Mathematik, Tex
 - `entries(map: Map<K, V>) -> Tuple<K, V>[]`: Liefert Schlüssel-Wert-Paare als Tupel-Array, das sich mit `for (schluessel, wert) in entries(map)` typgeprüft zerlegen lässt.
 
 ### 6. Datums- & Kalenderberechnung
+- `calendar_occupied_intervals(kalendername, tenant_id, resource_id, start, ende) -> Tuple<Timestamp, Timestamp>[]`: Liest höchstens 100.000 überschneidende Terminintervalle über eine literale, compilergeprüfte Kalenderbindung. Mandant, Ressource, belegende Zustände und UTC-Grenzen werden gebunden; erforderlich ist `Database(read)`, SQLite wird abgewiesen. API-Aufrufe müssen den verifizierten Session-Mandanten übergeben.
+- `calendar_reserve_lock_intervals(kalendername, tenant_id, resource_id, start, ende) -> Tuple<Timestamp, Timestamp>[]`: Nur in einer aktiven Transaktion. Sperrt zuerst die mandanteneigene Ressource und liest dann die belegenden Termine aktuell mit `FOR UPDATE`; nötig sind `Database(read: [Termintabelle, Ressourcentabelle])` und `Database(write: [Termintabelle])`. Konfliktprüfung und INSERT müssen in derselben Transaktion erfolgen. PostgreSQL erfordert `READ COMMITTED` und weist höhere Isolationsstufen zurück. Das Builtin führt Konfliktprüfung und INSERT nicht selbst aus und deckt noch keine Kapazität oder Idempotenz ab.
+- `calendar_capacity_available_result(start, ende, belegte_intervalle, kapazitaet, angeforderte_einheiten) -> Result<Bool, String>`: Prüft höchstens 100.000 validierte UTC-Intervalle gegen positive Kapazität; jedes Ereignis zählt als eine Einheit und halboffene Grenzen behandeln aneinandergrenzende Termine korrekt. Die pure Berechnung lädt keine Daten und erzwingt keine Rechte.
+- `calendar_weighted_capacity_available_result(start, ende, belegte_ereignisse, kapazitaet, angeforderte_einheiten) -> Result<Bool, String>`: Prüft bis zu 100.000 Tupel `(Timestamp, Timestamp, Int)`; die positive `Int`-Komponente gibt die belegte Kapazität des Ereignisses an, halboffene Grenzen berücksichtigen angrenzende Termine korrekt. Die pure Berechnung lädt keine Ereignisse und erzwingt keine Rechte.
+- `calendar_icalendar_result(ereignisse, generiert_am) -> Result<String, String>`: Erzeugt einen begrenzten UTC-iCalendar-Feed aus vorautorisierten Tupeln `(uid, start, ende, titel, beschreibung)`. UIDs sind eindeutig, TEXT-Werte werden escaped und UTF-8-Zeilen auf 75 Oktette gefaltet. Limits: 10.000 Ereignisse, 16 KiB je Titel/Beschreibung, 8 MiB Ausgabe. Das Builtin prüft keine Berechtigungen und verwaltet keine Feed-Token.
+- `calendar_free_windows_result(start: Timestamp, ende: Timestamp, belegt: List<Tuple<Timestamp, Timestamp>>, puffer_vor: Duration, puffer_nach: Duration) -> Result<List<Tuple<Timestamp, Timestamp>>, String>`: Berechnet sortierte, begrenzte halboffene UTC-Fenster aus höchstens 100.000 vorgefilterten belegten Intervallen. Puffer müssen nichtnegativ sein. Die Funktion fragt keine Termine ab und erzwingt keine Mandanten-/Ressourcenrechte.
 - `date_add_days(d: Date, days: Int) -> Date`: Addiert oder subtrahiert Kalendertage von einem `Date` (`YYYY-MM-DD`); Ergebnisse müssen zwischen den Jahren 0001 und 9999 liegen.
 - `date_diff_days(start: Date, end: Date) -> Int`: Berechnet `start - end` in Kalendertagen. Für verbleibende Tage daher `date_diff_days(frist, heute)` aufrufen.
 - `is_before(a: Date, b: Date) -> Bool`: Prüft, ob Datum `a` chronologisch vor `b` liegt.
@@ -2551,8 +2563,8 @@ fn finalize_order(order_id: Id, recipient_mail: String) uses Database {
 ```
 
 **Erklärung:**
-- `mail_queue` schreibt die Nachricht in die MariaDB-Tabelle `mail_queue` innerhalb der laufenden Transaktion.
-- Bricht die Transaktion ab (Rollback), wird auch der E-Mail-Auftrag verworfen. Erst wenn der Commit erfolgreich ist, greift der Hintergrund-Worker die Mail auf.
+- `mail_queue` reiht die Nachricht in der Outbox der konfigurierten Datenbank ein (MariaDB, MySQL oder PostgreSQL). Die Outbox muss zuvor mit `zelyra outbox setup` angelegt werden.
+- Bricht die Transaktion ab (Rollback), wird auch der E-Mail-Auftrag verworfen. Erst nach erfolgreichem Commit kann der ausdrücklich gestartete Outbox-Worker die Mail übernehmen.
 
 ---
 

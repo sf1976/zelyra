@@ -3,6 +3,52 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
+fn four_eyes_diagnostic_json_exposes_stable_structured_fields() {
+    let message = "E-BUSINESS-014: four-eyes rule violation; the authenticated user cannot approve a record they created (creator field `created_by`). Solution: use an independent approver.";
+    let diagnostic = business_diagnostic(message, UiLanguage::German).unwrap();
+    let response = Response::json(422, business_diagnostic_json(&diagnostic));
+    assert_eq!(response.status, 422);
+    assert_eq!(response.content_type, "application/json; charset=utf-8");
+    let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(body["error"]["code"], "E-BUSINESS-014");
+    assert_eq!(body["error"]["field"], "created_by");
+    assert_eq!(
+        body["error"]["message"],
+        "Eine genehmigende Person darf keinen selbst erstellten Datensatz freigeben."
+    );
+    assert_eq!(
+        body["error"]["remedy"],
+        "Verwende eine unabhängige Genehmigungsinstanz."
+    );
+    assert!(body["error"].get("actor_id").is_none());
+}
+
+#[test]
+fn only_json_accept_headers_select_machine_readable_form_errors() {
+    let request_with_accept = |accept: &str| Request {
+        method: "POST".into(),
+        target: "/payments/1".into(),
+        path: "/payments/1".into(),
+        headers: [("accept".into(), accept.into())].into_iter().collect(),
+        body: String::new(),
+        remote_addr: None,
+    };
+    assert!(request_prefers_json(&request_with_accept(
+        "application/json"
+    )));
+    assert!(request_prefers_json(&request_with_accept(
+        "text/html, application/problem+json"
+    )));
+    assert!(!request_prefers_json(&request_with_accept(
+        "application/json;q=0"
+    )));
+    assert!(!request_prefers_json(&request_with_accept(
+        "text/html, */*"
+    )));
+    assert!(!request_prefers_json(&request_with_accept("text/xml+json")));
+}
+
+#[test]
 fn number_series_formats_render_literal_year_and_padded_counter() {
     assert_eq!(
         render_number_series_value("KD-{0001}", 7, "2026").as_deref(),
@@ -67,6 +113,7 @@ fn number_series_allocator_is_atomic_and_scoped_per_tenant() {
     }];
     route.table = Some(zelyra_ast::TableDef {
         name: table.clone(),
+        calendars: Vec::new(),
         columns: vec![zelyra_ast::ColumnDef {
             name: "number".into(),
             ty: Type::String,
@@ -415,6 +462,68 @@ fn table_validation_accepts_a_generated_auto_sequence_value() {
 }
 
 #[test]
+fn required_auto_sequence_is_not_required_from_form_input() {
+    let source = r#"
+        table invoices {
+            invoice_number: String(32) required auto_sequence("KD-{0001}")
+        }
+        form invoiceCreate -> invoices {
+            fields { invoice_number }
+        }
+        fn main() {}
+    "#;
+    let program = zelyra_parser::parse(&zelyra_lexer::lex(source).unwrap()).unwrap();
+    let mut form = program.forms[0].clone();
+    form.fields[0].required = true;
+    let table = &program.tables[0];
+    assert!(form.fields[0].required);
+    assert!(table.columns[0].required);
+
+    mark_auto_sequence_fields_optional(&mut form, Some(table));
+    let mut validation_table = table.clone();
+    for column in &mut validation_table.columns {
+        if column.auto_sequence.is_some() {
+            column.required = false;
+        }
+    }
+    let schema = zelyra_database::Schema {
+        database: None,
+        tables: vec![zelyra_database::Table {
+            name: "invoices".into(),
+            tenant_scope_column: None,
+            columns: vec![zelyra_database::Column {
+                name: "invoice_number".into(),
+                sql_type: "VARCHAR(32)".into(),
+                nullable: false,
+                primary_key: false,
+                auto: false,
+                unique: false,
+                default: None,
+            }],
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+            uniques: Vec::new(),
+        }],
+    };
+    let mut validation_schema = schema.clone();
+    mark_auto_sequence_schema_fields_optional(&mut validation_schema, table);
+
+    assert!(!form.fields[0].required);
+    assert!(table.columns[0].required);
+    assert!(!validation_table.columns[0].required);
+    assert!(!schema.tables[0].columns[0].nullable);
+    assert!(validation_schema.tables[0].columns[0].nullable);
+    assert!(zelyra_forms::validate(
+        &form,
+        Some(&validation_table),
+        Some(&validation_schema),
+        &HashMap::new(),
+    )
+    .errors
+    .is_empty());
+}
+
+#[test]
 fn computed_table_columns_are_recalculated_and_replace_submitted_values() {
     let source = r#"
         table invoice_items {
@@ -600,7 +709,7 @@ fn computed_field_invalid_input_returns_form_error_before_database_access() {
             runtime_policy: None,
             granted_permissions: Vec::new(),
             multipart_parts: &[],
-            upload_storage_root: None,
+            upload_storage: None,
         },
     );
 
@@ -769,7 +878,7 @@ fn computed_decimal_crud_post_persists_the_server_recalculated_value() {
             runtime_policy: None,
             granted_permissions: Vec::new(),
             multipart_parts: &[],
-            upload_storage_root: None,
+            upload_storage: None,
         },
     );
     assert_eq!(response.status, 303, "{}", response.body);
@@ -823,7 +932,7 @@ fn computed_decimal_crud_post_persists_the_server_recalculated_value() {
         runtime_policy: None,
         granted_permissions: Vec::new(),
         multipart_parts: &[],
-        upload_storage_root: None,
+        upload_storage: None,
     };
     let edit_page = dispatch_form_with_language(
         &edit_route,
@@ -1110,9 +1219,33 @@ fn router() -> Router {
         search_columns: Vec::new(),
         filters: Vec::new(),
         data: Vec::new(),
+        session_user_id: false,
+        public_token: None,
         requires_auth: false,
         permissions: Vec::new(),
     }])
+}
+
+#[test]
+fn page_session_identity_cannot_be_supplied_by_request_query() {
+    let response = Router::new(vec![Route {
+        path: "/tenants".into(),
+        html: "<h1>Tenants</h1>".into(),
+        query: Vec::new(),
+        page_size: None,
+        sort_columns: Vec::new(),
+        search_columns: Vec::new(),
+        filters: Vec::new(),
+        data: Vec::new(),
+        session_user_id: true,
+        public_token: None,
+        requires_auth: true,
+        permissions: Vec::new(),
+    }])
+    .dispatch_with_database("GET", "/tenants?user_id=99", None);
+
+    assert_eq!(response.status, 401);
+    assert!(response.body.contains("signed-in user session is required"));
 }
 
 #[test]
@@ -1354,6 +1487,7 @@ fn child_collection_form_route() -> FormRoute {
         },
         table: zelyra_ast::TableDef {
             name: "invoice_items".into(),
+            calendars: Vec::new(),
             columns: Vec::new(),
             validations: Vec::new(),
             state_machines: Vec::new(),
@@ -1435,6 +1569,7 @@ fn automatic_invoice_number_queries_are_tenant_scoped() {
         user_id: 7,
         tenant_id: 23,
         membership_table: None,
+        delegated_access_table: None,
         membership_has_active: false,
         tenant_owner_table: None,
         tenant_owner_column: None,
@@ -1470,6 +1605,7 @@ fn legacy_invoice_number_generation_remains_for_fields_without_a_sequence() {
 
     route.table = Some(zelyra_ast::TableDef {
         name: "invoices".into(),
+        calendars: Vec::new(),
         columns: vec![zelyra_ast::ColumnDef {
             name: "invoice_number".into(),
             ty: Type::String,
@@ -1761,7 +1897,7 @@ fn table_validation_rejects_invalid_form_before_action_execution() {
             runtime_policy: None,
             granted_permissions: Vec::new(),
             multipart_parts: &[],
-            upload_storage_root: None,
+            upload_storage: None,
         },
     );
     assert_eq!(response.status, 422);
@@ -1794,7 +1930,7 @@ fn table_validation_rejects_invalid_form_before_action_execution() {
             runtime_policy: None,
             granted_permissions: Vec::new(),
             multipart_parts: &[],
-            upload_storage_root: None,
+            upload_storage: None,
         },
     );
     assert_eq!(
@@ -2043,6 +2179,8 @@ fn locale_prefix_selects_catalog_for_shared_view_and_rejects_unknown_locale() {
         search_columns: Vec::new(),
         filters: Vec::new(),
         data: Vec::new(),
+        session_user_id: false,
+        public_token: None,
         requires_auth: false,
         permissions: Vec::new(),
     };
@@ -2062,6 +2200,7 @@ fn locale_prefix_selects_catalog_for_shared_view_and_rejects_unknown_locale() {
             None,
             UiLanguage::English,
             &catalogs,
+            None,
         )
     };
     assert_eq!(render("/de/home").body, "<h1>Startseite</h1>");
@@ -2077,7 +2216,7 @@ fn locale_prefix_selects_catalog_for_shared_view_and_rejects_unknown_locale() {
         body: String::new(),
         remote_addr: None,
     });
-    assert_eq!(response.status, 200);
+    assert_eq!(response.status, 200, "{}", response.body);
     assert_eq!(response.body, "<h1>Startseite</h1>");
 }
 
@@ -2215,6 +2354,8 @@ fn default_shell_covers_standalone_forms_and_tableviews_but_not_custom_pages() {
         search_columns: Vec::new(),
         filters: Vec::new(),
         data: Vec::new(),
+        session_user_id: false,
+        public_token: None,
         requires_auth: false,
         permissions: Vec::new(),
     };
@@ -2238,6 +2379,8 @@ fn dynamic_page_content_type_is_sent_and_rejects_header_injection() {
         search_columns: Vec::new(),
         filters: Vec::new(),
         data: Vec::new(),
+        session_user_id: false,
+        public_token: None,
         requires_auth: false,
         permissions: Vec::new(),
     };
@@ -2272,6 +2415,7 @@ fn generated_login_page_uses_the_localized_default_shell() {
         table: "users".into(),
         login_enabled_column: None,
         membership_table: None,
+        delegated_access_table: None,
         tenant_owner_table: None,
         tenant_owner_column: None,
         session_table: None,
@@ -2334,6 +2478,8 @@ fn project_theme_css_is_linked_after_the_default_design_and_served_as_css() {
             search_columns: Vec::new(),
             filters: Vec::new(),
             data: Vec::new(),
+            session_user_id: false,
+        public_token: None,
             requires_auth: false,
             permissions: Vec::new(),
         };
@@ -2423,6 +2569,8 @@ fn replacement_stylesheet_replaces_the_default_and_keeps_project_overrides_last(
         search_columns: Vec::new(),
         filters: Vec::new(),
         data: Vec::new(),
+        session_user_id: false,
+        public_token: None,
         requires_auth: false,
         permissions: Vec::new(),
     };
@@ -2538,6 +2686,7 @@ fn relation_form_route() -> FormRoute {
     });
     route.table = Some(zelyra_ast::TableDef {
         name: "customers".into(),
+        calendars: Vec::new(),
         validations: Vec::new(),
         state_machines: Vec::new(),
         tenant_scope: None,
@@ -2609,6 +2758,7 @@ fn formats_crud_audit_changes_without_exposing_sensitive_values() {
     let mut route = form_route();
     route.table = Some(zelyra_ast::TableDef {
         name: "customers".into(),
+        calendars: Vec::new(),
         validations: Vec::new(),
         state_machines: Vec::new(),
         tenant_scope: None,
@@ -2673,6 +2823,8 @@ fn applies_locale_catalog_theme_and_learning_mode_to_template_views() {
             search_columns: Vec::new(),
             filters: Vec::new(),
             data: Vec::new(),
+            session_user_id: false,
+        public_token: None,
             requires_auth: false,
             permissions: Vec::new(),
         };
@@ -2718,6 +2870,8 @@ fn project_catalogs_override_markers_escape_html_and_fall_back_to_english() {
         search_columns: Vec::new(),
         filters: Vec::new(),
         data: Vec::new(),
+        session_user_id: false,
+        public_token: None,
         requires_auth: false,
         permissions: Vec::new(),
     };
@@ -2757,6 +2911,8 @@ fn project_catalog_references_localize_component_properties_in_both_languages() 
         search_columns: Vec::new(),
         filters: Vec::new(),
         data: Vec::new(),
+        session_user_id: false,
+        public_token: None,
         requires_auth: false,
         permissions: Vec::new(),
     };
@@ -2796,6 +2952,7 @@ fn project_catalogs_override_generated_ui_and_parameterized_labels() {
         table: "users".into(),
         login_enabled_column: None,
         membership_table: None,
+        delegated_access_table: None,
         tenant_owner_table: None,
         tenant_owner_column: None,
         session_table: None,
@@ -2886,6 +3043,7 @@ fn framework_errors_auth_labels_and_validation_use_the_locale_catalog() {
         table: "users".into(),
         login_enabled_column: None,
         membership_table: None,
+        delegated_access_table: None,
         tenant_owner_table: None,
         tenant_owner_column: None,
         session_table: None,
@@ -2993,6 +3151,46 @@ fn dispatches_typed_api_routes_through_a_handler() {
             .status,
         405
     );
+}
+
+#[test]
+fn api_session_user_id_comes_from_the_verified_server_session() {
+    let route = ApiRoute::new_with_verified_context(
+        "POST",
+        "/whoami",
+        None,
+        |_request, _parameters, _tenant_id, user_id| {
+            Response::json(200, format!("{{\"user_id\":{}}}", user_id.unwrap()))
+        },
+    )
+    .with_auth(true, vec!["profile.view".into()])
+    .with_session_user_id(true);
+    let app = WebApp::new(Vec::new(), Vec::new())
+        .with_auth(Some("api-token".into()), vec!["profile.view".into()])
+        .with_apis(vec![route]);
+    app.sessions.lock().unwrap().insert(
+        "session-token".into(),
+        Session {
+            user_id: Some(42),
+            permissions: vec!["profile.view".into()],
+            expires_at: Instant::now() + SESSION_LIFETIME,
+            device: None,
+        },
+    );
+
+    let request = parse_request(
+        "POST /whoami HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nAuthorization: Bearer api-token\r\nCookie: zelyra_session=session-token\r\nContent-Length: 0\r\n\r\n",
+    )
+    .unwrap();
+    let response = app.dispatch(&request);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.body, "{\"user_id\":42}");
+
+    let missing_session = parse_request(
+        "POST /whoami HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer api-token\r\nContent-Length: 0\r\n\r\n",
+    )
+    .unwrap();
+    assert_eq!(app.dispatch(&missing_session).status, 401);
 }
 
 #[test]
@@ -3363,6 +3561,8 @@ fn host_allowlist_blocks_dns_rebinding_and_accepts_configured_hosts() {
         search_columns: Vec::new(),
         filters: Vec::new(),
         data: Vec::new(),
+        session_user_id: false,
+        public_token: None,
         requires_auth: false,
         permissions: Vec::new(),
     };
@@ -3385,6 +3585,8 @@ fn host_allowlist_blocks_dns_rebinding_and_accepts_configured_hosts() {
             search_columns: Vec::new(),
             filters: Vec::new(),
             data: Vec::new(),
+            session_user_id: false,
+            public_token: None,
             requires_auth: false,
             permissions: Vec::new(),
         }],
@@ -3419,6 +3621,8 @@ fn forwarded_host_never_overrides_the_allowlisted_request_host() {
             search_columns: Vec::new(),
             filters: Vec::new(),
             data: Vec::new(),
+            session_user_id: false,
+            public_token: None,
             requires_auth: false,
             permissions: Vec::new(),
         }],
@@ -3459,6 +3663,8 @@ fn host_allowlist_rejects_missing_host_for_browser_requests_and_invalid_config()
         search_columns: Vec::new(),
         filters: Vec::new(),
         data: Vec::new(),
+        session_user_id: false,
+        public_token: None,
         requires_auth: false,
         permissions: Vec::new(),
     };
@@ -3503,6 +3709,7 @@ fn logout_clears_session_cookie_with_the_matching_secure_attribute() {
         table: "users".into(),
         login_enabled_column: None,
         membership_table: None,
+        delegated_access_table: None,
         tenant_owner_table: None,
         tenant_owner_column: None,
         session_table: None,
@@ -3670,6 +3877,8 @@ fn validates_page_pagination_state_and_wraps_sql_safely() {
         search_columns: Vec::new(),
         filters: Vec::new(),
         data: Vec::new(),
+        session_user_id: false,
+        public_token: None,
         requires_auth: false,
         permissions: Vec::new(),
     };
@@ -3807,6 +4016,8 @@ fn renders_page_query_controls_and_preserves_state() {
             collection: true,
             optional: false,
         }],
+        session_user_id: false,
+        public_token: None,
         requires_auth: false,
         permissions: Vec::new(),
     };
@@ -3877,6 +4088,8 @@ fn public_files_are_served_as_bytes_with_safe_path_and_method_rules() {
             search_columns: Vec::new(),
             filters: Vec::new(),
             data: Vec::new(),
+            session_user_id: false,
+            public_token: None,
             requires_auth: false,
             permissions: Vec::new(),
         }],
@@ -4133,6 +4346,8 @@ fn a_slow_connection_does_not_block_another_http_connection() {
             search_columns: Vec::new(),
             filters: Vec::new(),
             data: Vec::new(),
+            session_user_id: false,
+            public_token: None,
             requires_auth: false,
             permissions: Vec::new(),
         }],
@@ -4439,6 +4654,7 @@ fn multipart_upload_commits_reference_and_removes_file_after_sql_rollback() {
             .unwrap()
             .as_nanos()
     ));
+    let storage_config = file_storage::UploadStorageConfig::LocalRoot(storage_root.clone());
     let mut route = form_route();
     route.path = "/upload".into();
     route.form.fields = vec![zelyra_ast::FormField {
@@ -4785,7 +5001,7 @@ fn multipart_upload_commits_reference_and_removes_file_after_sql_rollback() {
         ("id".into(), id.clone()),
         ("field".into(), "document".into()),
     ]);
-    let download = dispatch_crud_file_download(
+    let mut download = dispatch_crud_file_download(
         &crud,
         &Request {
             method: "GET".into(),
@@ -4798,7 +5014,7 @@ fn multipart_upload_commits_reference_and_removes_file_after_sql_rollback() {
         &path_params,
         CrudFileDownloadContext {
             database_url: Some(&database_url),
-            storage_root: Some(&storage_root),
+            storage: Some(&storage_config),
             validation_program: Some(&program),
             actor_user_id: Some(7),
             tenant_context: None,
@@ -4806,10 +5022,19 @@ fn multipart_upload_commits_reference_and_removes_file_after_sql_rollback() {
     );
     assert_eq!(download.status, 200);
     assert_eq!(download.content_type, "application/pdf");
+    let response_stream = download
+        .stream_body
+        .take()
+        .expect("authorized attachment uses a verified response stream");
     assert_eq!(
-        download.body_bytes.as_deref(),
-        Some(replacement_bytes.as_slice())
+        response_stream.content_length,
+        replacement_bytes.len() as u64
     );
+    let mut verified_stream = response_stream.source.lock().unwrap();
+    let mut downloaded_bytes = Vec::new();
+    std::io::Read::read_to_end(&mut **verified_stream, &mut downloaded_bytes)
+        .expect("read verified response stream");
+    assert_eq!(downloaded_bytes, replacement_bytes);
     assert_eq!(
         download
             .headers
@@ -4834,6 +5059,7 @@ fn multipart_upload_commits_reference_and_removes_file_after_sql_rollback() {
         user_id: 7,
         tenant_id: 0,
         membership_table: Some("zelyra_upload_membership_e2e".into()),
+        delegated_access_table: None,
         membership_has_active: false,
         tenant_owner_table: None,
         tenant_owner_column: None,
@@ -4851,7 +5077,7 @@ fn multipart_upload_commits_reference_and_removes_file_after_sql_rollback() {
         &path_params,
         CrudFileDownloadContext {
             database_url: Some(&database_url),
-            storage_root: Some(&storage_root),
+            storage: Some(&storage_config),
             validation_program: Some(&program),
             actor_user_id: Some(7),
             tenant_context: Some(&tenant_context),
@@ -4875,7 +5101,7 @@ fn multipart_upload_commits_reference_and_removes_file_after_sql_rollback() {
         &path_params,
         CrudFileDownloadContext {
             database_url: Some(&database_url),
-            storage_root: Some(&storage_root),
+            storage: Some(&storage_config),
             validation_program: Some(&program),
             actor_user_id: Some(7),
             tenant_context: Some(&other_tenant),
@@ -4918,7 +5144,7 @@ fn multipart_upload_commits_reference_and_removes_file_after_sql_rollback() {
             &path_params,
             CrudFileDownloadContext {
                 database_url: Some(&database_url),
-                storage_root: Some(&storage_root),
+                storage: Some(&storage_config),
                 validation_program: Some(&program),
                 actor_user_id: Some(8),
                 tenant_context: None,
@@ -5025,7 +5251,7 @@ fn multipart_upload_commits_reference_and_removes_file_after_sql_rollback() {
             remote_addr: None,
         },
         &HashMap::from([("id".into(), id.clone())]),
-        Some(&storage_root),
+        Some(&storage_config),
         CrudMutationContext {
             database_url: Some(&database_url),
             audit_table: None,
@@ -5058,7 +5284,7 @@ fn multipart_upload_commits_reference_and_removes_file_after_sql_rollback() {
             remote_addr: None,
         },
         &HashMap::from([("id".into(), "1".into())]),
-        Some(&storage_root),
+        Some(&storage_config),
         CrudMutationContext {
             database_url: Some(&database_url),
             audit_table: None,
@@ -5164,6 +5390,7 @@ fn logout_requires_csrf() {
         table: "users".into(),
         login_enabled_column: None,
         membership_table: None,
+        delegated_access_table: None,
         tenant_owner_table: None,
         tenant_owner_column: None,
         session_table: None,
@@ -5304,6 +5531,7 @@ fn rotating_memory_session_invalidates_previous_token() {
         table: "users".into(),
         login_enabled_column: None,
         membership_table: None,
+        delegated_access_table: None,
         tenant_owner_table: None,
         tenant_owner_column: None,
         session_table: None,
@@ -5400,6 +5628,7 @@ fn session_administration_preserves_legacy_tables_and_escapes_rows() {
         table: "users".into(),
         login_enabled_column: None,
         membership_table: None,
+        delegated_access_table: None,
         tenant_owner_table: None,
         tenant_owner_column: None,
         session_table: Some("sessions".into()),
@@ -5434,7 +5663,7 @@ fn session_administration_preserves_legacy_tables_and_escapes_rows() {
     };
     assert!(administrable_session_table(&auth).is_none());
     assert!(
-        !render_auth_admin(&auth, &[], &[], &[], &[], &[], UiLanguage::English)
+        !render_auth_admin(&auth, &[], &[], &[], &[], &[], &[], UiLanguage::English)
             .contains("revoke_session")
     );
     auth.schema.tables[0].columns.push(zelyra_database::Column {
@@ -6649,6 +6878,7 @@ fn tenant_access_supports_legacy_membership_rows_and_direct_ownership() {
         user_id: 7,
         tenant_id: 41,
         membership_table: Some("tenant_user".into()),
+        delegated_access_table: None,
         membership_has_active: false,
         tenant_owner_table: Some("tenants".into()),
         tenant_owner_column: Some("user_id".into()),
@@ -6678,6 +6908,7 @@ fn tenant_access_still_requires_active_for_membership_schemas_that_declare_it() 
         user_id: 7,
         tenant_id: 41,
         membership_table: Some("tenant_memberships".into()),
+        delegated_access_table: None,
         membership_has_active: true,
         tenant_owner_table: None,
         tenant_owner_column: None,
@@ -6686,6 +6917,63 @@ fn tenant_access_still_requires_active_for_membership_schemas_that_declare_it() 
     assert!(tenant_access_queries(&context, false, None, false)[0]
         .sql
         .contains("active = true"));
+}
+
+#[test]
+fn delegated_tenant_access_requires_live_grant_and_active_grantee_membership() {
+    let context = TenantContext {
+        user_id: 7,
+        tenant_id: 41,
+        membership_table: Some("tenant_memberships".into()),
+        delegated_access_table: Some("tenant_access_grants".into()),
+        membership_has_active: true,
+        tenant_owner_table: None,
+        tenant_owner_column: None,
+    };
+
+    let predicate = tenant_access_predicate(&context, false);
+    assert!(predicate.contains("zelyra_access_grant.tenant_id = :zelyra_tenant_id"));
+    assert!(predicate.contains("zelyra_access_grant.active = true"));
+    assert!(predicate.contains("zelyra_access_grant.expires_at > CURRENT_TIMESTAMP"));
+    assert!(predicate.contains("zelyra_grantee_membership.active = true"));
+
+    let queries = tenant_access_queries(&context, false, None, false);
+    assert_eq!(queries.len(), 2);
+    assert!(queries[1]
+        .sql
+        .contains("SELECT DISTINCT zelyra_access_grant.tenant_id"));
+    assert!(queries[1]
+        .sql
+        .contains("zelyra_access_grant.grantee_tenant_id"));
+    assert!(queries[1]
+        .sql
+        .contains("zelyra_access_grant.expires_at > CURRENT_TIMESTAMP"));
+    assert!(queries[1]
+        .sql
+        .contains("zelyra_grantee_membership.active = true"));
+}
+
+#[test]
+fn delegated_permissions_are_tenant_specific_and_expire_in_the_database() {
+    let mut auth = account_sessions_test_auth();
+    auth.membership_table = Some("tenant_memberships".into());
+    auth.delegated_access_table = Some("tenant_access_grants".into());
+
+    let query = delegated_access_permissions_query(&auth, 17, Some(41), false)
+        .expect("configured delegated-access query");
+    assert!(query.sql.contains("permission FROM `tenant_access_grants`"));
+    assert!(query.sql.contains("grantee_tenant_id"));
+    assert!(query.sql.contains("tenant_id = :tenant_id"));
+    assert!(query.sql.contains("user_id = :user_id"));
+    assert!(query.sql.contains("active = true"));
+    assert!(query.sql.contains("expires_at > CURRENT_TIMESTAMP"));
+    assert!(query.params.iter().any(|(name, value)| {
+        name == "tenant_id" && matches!(value, zelyra_database::QueryValue::Int(41))
+    }));
+    assert!(query.params.iter().any(|(name, value)| {
+        name == "user_id" && matches!(value, zelyra_database::QueryValue::Int(17))
+    }));
+    assert!(delegated_access_permissions_query(&auth, 17, None, false).is_none());
 }
 
 #[test]
@@ -6741,6 +7029,8 @@ fn database_capability_denies_page_data_before_database_access() {
             collection: false,
             optional: false,
         }],
+        session_user_id: false,
+        public_token: None,
         requires_auth: false,
         permissions: Vec::new(),
     };
@@ -6757,6 +7047,7 @@ fn database_capability_denies_persistent_login() {
         table: "users".into(),
         login_enabled_column: None,
         membership_table: None,
+        delegated_access_table: None,
         tenant_owner_table: None,
         tenant_owner_column: None,
         session_table: Some("sessions".into()),
@@ -6802,6 +7093,8 @@ fn protects_routes_with_authentication_and_permissions() {
         search_columns: Vec::new(),
         filters: Vec::new(),
         data: Vec::new(),
+        session_user_id: false,
+        public_token: None,
         requires_auth: true,
         permissions: vec!["admin.view".into()],
     };
@@ -6825,6 +7118,8 @@ fn protects_routes_with_authentication_and_permissions() {
             search_columns: Vec::new(),
             filters: Vec::new(),
             data: Vec::new(),
+            session_user_id: false,
+            public_token: None,
             requires_auth: true,
             permissions: vec!["admin.delete".into()],
         }],
@@ -6942,6 +7237,34 @@ fn protects_api_routes_with_json_authentication_errors() {
 }
 
 #[test]
+fn email_enqueue_api_checks_permission_before_running_the_handler() {
+    let called = Arc::new(AtomicUsize::new(0));
+    let handler_called = called.clone();
+    let api = ApiRoute::new("POST", "/billing/email", move |_request, _parameters| {
+        handler_called.fetch_add(1, Ordering::Relaxed);
+        Response::json(202, "{\"queued\":true}")
+    })
+    .with_auth(true, vec!["billing.email.send".into()]);
+    let request =
+        parse_request("POST /billing/email HTTP/1.1\r\nAuthorization: Bearer test-token\r\n\r\n")
+            .unwrap();
+
+    let unauthorized = WebApp::new(Vec::new(), Vec::new())
+        .with_auth(Some("test-token".into()), vec!["billing.view".into()])
+        .with_apis(vec![api.clone()]);
+    let response = unauthorized.dispatch(&request);
+    assert_eq!(response.status, 403);
+    assert_eq!(called.load(Ordering::Relaxed), 0);
+
+    let authorized = WebApp::new(Vec::new(), Vec::new())
+        .with_auth(Some("test-token".into()), vec!["billing.email.send".into()])
+        .with_apis(vec![api]);
+    let response = authorized.dispatch(&request);
+    assert_eq!(response.status, 202);
+    assert_eq!(called.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn mutating_api_rejects_cross_origin_browser_requests_unless_cors_allows_them() {
     let route = ApiRoute::new("POST", "/mutate", |_request, _| {
         Response::json(200, "{\"ok\":true}")
@@ -6994,6 +7317,50 @@ fn mutating_api_rejects_cross_origin_browser_requests_unless_cors_allows_them() 
         )
         .unwrap();
     assert_eq!(app.dispatch(&same_origin_get).status, 200);
+}
+
+#[test]
+fn opted_in_read_only_api_accepts_direct_navigation_but_rejects_cross_site_requests() {
+    let route = ApiRoute::new("GET", "/calendar", |_request, _| Response::html(200, "ok"))
+        .with_top_level_navigation();
+    let app = WebApp::new(Vec::new(), Vec::new())
+        .with_apis(vec![route])
+        .with_allowed_hosts(vec!["example.test".into()])
+        .unwrap();
+    let direct = parse_request("GET /calendar HTTP/1.1\r\nHost: example.test\r\nCookie: zelyra_session=session-token\r\nSec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n\r\n").unwrap();
+    assert_eq!(app.dispatch(&direct).status, 200);
+    let default_route = ApiRoute::new("GET", "/calendar", |_request, _| Response::html(200, "ok"));
+    let default_app = WebApp::new(Vec::new(), Vec::new())
+        .with_apis(vec![default_route])
+        .with_allowed_hosts(vec!["example.test".into()])
+        .unwrap();
+    assert_eq!(default_app.dispatch(&direct).status, 403);
+    for (header, value) in [
+        ("sec-fetch-site", "cross-site"),
+        ("sec-fetch-mode", "no-cors"),
+        ("sec-fetch-dest", "iframe"),
+    ] {
+        let mut request = direct.clone();
+        request.headers.insert(header.into(), value.into());
+        assert_eq!(app.dispatch(&request).status, 403);
+    }
+    let mut cross_origin = direct.clone();
+    cross_origin
+        .headers
+        .insert("origin".into(), "https://attacker.test".into());
+    assert_eq!(app.dispatch(&cross_origin).status, 403);
+    let mut missing = direct.clone();
+    missing.headers.remove("sec-fetch-site");
+    assert_eq!(app.dispatch(&missing).status, 403);
+    let post_route = ApiRoute::new("POST", "/calendar", |_request, _| Response::html(200, "ok"))
+        .with_top_level_navigation();
+    let post_app = WebApp::new(Vec::new(), Vec::new())
+        .with_apis(vec![post_route])
+        .with_allowed_hosts(vec!["example.test".into()])
+        .unwrap();
+    let mut post = direct;
+    post.method = "POST".into();
+    assert_eq!(post_app.dispatch(&post).status, 403);
 }
 
 #[test]
@@ -8135,6 +8502,61 @@ fn typed_form_and_crud_action_lowering_binds_fields_route_params_and_session() {
 }
 
 #[test]
+fn typed_form_upload_passes_only_the_published_file_ref_to_domain_code() {
+    let source = r#"
+        table documents {
+            id: Id primary auto
+            attachment: FileRef required attachment {
+                max_size: "20MB"
+                allowed_types: ["application/pdf"]
+            }
+        }
+        fn store_attachment(attachment: FileRef) {
+            stored = attachment
+        }
+        form DocumentUpload -> documents {
+            route: "/documents/upload"
+            field attachment: File {
+                required
+                max_size: "20MB"
+                allowed_types: ["application/pdf"]
+            }
+            action save {
+                execute {
+                    store_attachment(attachment)
+                }
+            }
+        }
+        fn main() {}
+    "#;
+    let program = zelyra_parser::parse(&zelyra_lexer::lex(source).unwrap()).unwrap();
+    let app = WebApp::new(Vec::new(), Vec::new()).with_validation_program(program);
+    let lowered = app
+        .validation_program
+        .as_deref()
+        .expect("validation program should be installed");
+    zelyra_runtime::check(lowered)
+        .expect("typed upload action should receive a FileRef, not raw file bytes");
+
+    assert_eq!(app.form_action_functions.len(), 1);
+    assert_eq!(
+        app.form_action_functions[0].field_params,
+        vec![("attachment".into(), Type::Named("FileRef".into()))]
+    );
+    assert_eq!(
+        runtime_value_for_form_field(
+            lowered,
+            Some(&lowered.tables[0]),
+            "attachment",
+            &Type::Named("FileRef".into()),
+            Some("opaque-file-ref")
+        )
+        .unwrap(),
+        RuntimeValue::String("opaque-file-ref".into())
+    );
+}
+
+#[test]
 fn guarded_state_machine_transition_enforces_predicate_and_reports_business_message() {
     let source = r#"
         table sales_orders {
@@ -8237,4 +8659,70 @@ fn typed_crud_guard_inherits_explicit_action_capabilities() {
             declared
         );
     }
+}
+
+#[derive(Debug)]
+struct MemoryVerifiedStream {
+    metadata: file_storage::StoredFile,
+    bytes: std::io::Cursor<Vec<u8>>,
+}
+
+impl std::io::Read for MemoryVerifiedStream {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        std::io::Read::read(&mut self.bytes, buffer)
+    }
+}
+
+impl file_storage::VerifiedFileStream for MemoryVerifiedStream {
+    fn metadata(&self) -> &file_storage::StoredFile {
+        &self.metadata
+    }
+}
+
+#[test]
+fn verified_file_response_streams_bounded_chunks_with_declared_length() {
+    let payload = vec![0x5a; 200_000];
+    let metadata = file_storage::StoredFile {
+        file_ref: "00000000-0000-4000-8000-000000000001".into(),
+        tenant_id: 7,
+        media_type: "application/pdf",
+        size_bytes: payload.len() as u64,
+        sha256: "a".repeat(64),
+    };
+    let stream = MemoryVerifiedStream {
+        metadata,
+        bytes: std::io::Cursor::new(payload.clone()),
+    };
+    let mut response = Response::streamed_binary(
+        200,
+        "application/pdf",
+        Box::new(stream),
+        payload.len() as u64,
+    )
+    .with_header("Cache-Control", "private, no-store");
+    assert!(response.body_bytes.is_none());
+    assert!(response.to_http().starts_with("HTTP/1.1 500 "));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let writer = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        response
+            .write_to(&mut socket, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+    });
+    let mut client = std::net::TcpStream::connect(address).unwrap();
+    let mut wire = Vec::new();
+    std::io::Read::read_to_end(&mut client, &mut wire).unwrap();
+    writer.join().unwrap();
+
+    let header_end = wire
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("HTTP response headers are terminated");
+    let expected_length = format!("Content-Length: {}", payload.len());
+    assert!(wire[..header_end]
+        .windows(expected_length.len())
+        .any(|window| window == expected_length.as_bytes()));
+    assert_eq!(&wire[header_end + 4..], payload.as_slice());
 }

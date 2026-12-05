@@ -39,7 +39,7 @@ pub use format::{decode, decode_with_limits, encode, encode_with_limits, Bytecod
 mod compiler;
 pub use compiler::compile;
 
-pub const BYTECODE_VERSION: u16 = 30;
+pub const BYTECODE_VERSION: u16 = 31;
 const MAX_BYTECODE_OPERATIONS_PER_EXECUTION: usize = 10_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +68,13 @@ pub struct BytecodeProgram {
 pub struct BytecodeDatabaseExecution<'a> {
     pub url: &'a str,
     pub schema: &'a Result<zelyra_database::Schema, Vec<zelyra_database::SchemaError>>,
+}
+
+/// Bytecode database and tenant context resolved by the trusted API boundary.
+pub struct BytecodeTenantDatabaseExecution<'a> {
+    pub database: BytecodeDatabaseExecution<'a>,
+    /// Tenant ID resolved by the trusted API session.
+    pub trusted_mail_tenant_id: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -114,6 +121,7 @@ pub enum BytecodeTransactionOperation {
         arguments: usize,
         argument_spans: Vec<Span>,
         call_span: Span,
+        account_selected: bool,
     },
 }
 
@@ -477,7 +485,11 @@ pub fn verify_bytecode(program: &BytecodeProgram) -> Result<(), Vec<MirError>> {
                         | "Database"
                         | "Database(read)"
                         | "Database(write)"
-                )
+                ) && !(capability.starts_with("Email(")
+                    && matches!(
+                        zelyra_runtime::parse_capability_spec(capability),
+                        Some(zelyra_runtime::ParsedCapability::EmailScopes { .. })
+                    ))
             })
         {
             return Err(vec![bytecode_error(
@@ -724,21 +736,30 @@ pub fn verify_bytecode(program: &BytecodeProgram) -> Result<(), Vec<MirError>> {
                             BytecodeTransactionOperation::MailQueue {
                                 arguments,
                                 argument_spans,
+                                account_selected,
                                 ..
                             } => {
-                                if !matches!(arguments, 3..=6)
+                                let argument_offset = usize::from(*account_selected);
+                                let email_capability_valid = if *account_selected {
+                                    bytecode_email_account_queue_capability(
+                                        &function.declared_capabilities,
+                                    )
+                                } else {
+                                    zelyra_runtime::project_grants_capability(
+                                        &function.declared_capabilities.iter().cloned().collect(),
+                                        "Email",
+                                    )
+                                };
+                                if !(3 + argument_offset..=6 + argument_offset).contains(arguments)
                                     || *arguments != argument_spans.len()
-                                    || !function
-                                        .declared_capabilities
-                                        .iter()
-                                        .any(|capability| capability == "Email")
+                                    || !email_capability_valid
                                     || !function
                                         .declared_capabilities
                                         .iter()
                                         .any(|capability| capability == "Database(write)")
                                 {
                                     return Err(vec![bytecode_error(
-                                        "bytecode mail_queue has invalid arity, spans, or declared capabilities",
+                            "bytecode mail queue operation has invalid arity, spans, or declared capabilities",
                                         instruction.span,
                                     )]);
                                 }
@@ -1181,12 +1202,15 @@ pub fn verify_bytecode(program: &BytecodeProgram) -> Result<(), Vec<MirError>> {
                             instruction.span,
                         )]);
                     };
-                    if *arguments != expected_arguments
-                        || !function
-                            .declared_capabilities
-                            .iter()
-                            .any(|declared| declared == capability)
-                    {
+                    let authorized = if name == "mail_queue_account" {
+                        bytecode_email_account_queue_capability(&function.declared_capabilities)
+                    } else {
+                        zelyra_runtime::project_grants_capability(
+                            &function.declared_capabilities.iter().cloned().collect(),
+                            capability,
+                        )
+                    };
+                    if *arguments != expected_arguments || !authorized {
                         return Err(vec![bytecode_error(
                             "bytecode host-call preflight has invalid arity or capability",
                             instruction.span,
@@ -1534,8 +1558,16 @@ fn verify_function(function: &BytecodeFunction, span: Span) -> Result<usize, Vec
                 require_stack(height, arguments, instruction.span)?;
                 next_height = height - arguments;
                 for operation in operations.iter().rev() {
-                    if matches!(operation, BytecodeTransactionOperation::MailQueue { .. }) {
-                        for expected in ["mail_queue_db_write", "mail_queue"] {
+                    if let BytecodeTransactionOperation::MailQueue {
+                        account_selected, ..
+                    } = operation
+                    {
+                        let mail_call = if *account_selected {
+                            "mail_queue_account"
+                        } else {
+                            "mail_queue"
+                        };
+                        for expected in ["mail_queue_db_write", mail_call] {
                             let Some((name, pending_arguments)) = pending_host_calls.pop() else {
                                 return Err(vec![bytecode_error(
                                     "bytecode transactional mail_queue is missing a capability preflight",
@@ -1864,10 +1896,21 @@ fn bytecode_host_call_security(name: &str) -> Option<(&'static str, &'static str
         "http_get" => Some(("Network", "network access", 1)),
         "http_request" | "http_json" | "http_result" => Some(("Network", "network access", 4)),
         "mail_deliver" => Some(("Email", "email delivery", 2)),
-        "mail_queue" => Some(("Email", "email outbox", 0)),
+        "mail_queue" | "mail_queue_account" => Some(("Email", "email outbox", 0)),
         "mail_queue_db_write" => Some(("Database(write)", "transactional mail queue write", 0)),
         _ => None,
     }
+}
+
+fn bytecode_email_account_queue_capability(capabilities: &[String]) -> bool {
+    capabilities.iter().any(|capability| {
+        capability == "Email"
+            || matches!(
+                zelyra_runtime::parse_capability_spec(capability),
+                Some(zelyra_runtime::ParsedCapability::EmailScopes { accounts, .. })
+                    if !accounts.is_empty()
+            )
+    })
 }
 
 fn require_vm_capability(
@@ -1877,11 +1920,12 @@ fn require_vm_capability(
     operation: &str,
     span: Span,
 ) -> Result<(), RuntimeError> {
-    if !function
+    let declared = function
         .declared_capabilities
         .iter()
-        .any(|declared| declared == capability)
-    {
+        .cloned()
+        .collect::<HashSet<_>>();
+    if !zelyra_runtime::project_grants_capability(&declared, capability) {
         return Err(runtime_error(
             span,
             format!(
@@ -1969,7 +2013,7 @@ pub fn execute_with_host_services_and_policy_captured(
         limits,
         grants,
         runtime_policy,
-        None,
+        BytecodeDatabaseContext::default(),
         BytecodeHostOutput {
             services: host_services,
             stream_console_output: false,
@@ -1994,7 +2038,38 @@ pub fn execute_with_database_and_host_services_and_policy_captured(
         limits,
         grants,
         runtime_policy,
-        Some(database),
+        BytecodeDatabaseContext {
+            database: Some(database),
+            trusted_mail_tenant_id: None,
+        },
+        BytecodeHostOutput {
+            services: host_services,
+            stream_console_output: false,
+        },
+    )
+}
+
+/// Execute bytecode with database access and tenant context resolved by the
+/// trusted API authentication boundary.
+pub fn execute_with_tenant_database_and_host_services_and_policy_captured(
+    program: &BytecodeProgram,
+    arguments: Vec<Value>,
+    limits: ExecutionLimits,
+    grants: Option<&HashSet<String>>,
+    runtime_policy: Option<&RuntimePolicy>,
+    database: BytecodeTenantDatabaseExecution<'_>,
+    host_services: Arc<dyn HostServices>,
+) -> ExecutionOutcome {
+    execute_with_database_context(
+        program,
+        arguments,
+        limits,
+        grants,
+        runtime_policy,
+        BytecodeDatabaseContext {
+            database: Some(database.database),
+            trusted_mail_tenant_id: Some(database.trusted_mail_tenant_id),
+        },
         BytecodeHostOutput {
             services: host_services,
             stream_console_output: false,
@@ -2019,7 +2094,7 @@ pub fn execute_with_host_services_and_policy_streaming_captured(
         limits,
         grants,
         runtime_policy,
-        None,
+        BytecodeDatabaseContext::default(),
         BytecodeHostOutput {
             services: host_services,
             stream_console_output: true,
@@ -2044,7 +2119,10 @@ pub fn execute_with_database_and_host_services_and_policy_streaming_captured(
         limits,
         grants,
         runtime_policy,
-        Some(database),
+        BytecodeDatabaseContext {
+            database: Some(database),
+            trusted_mail_tenant_id: None,
+        },
         BytecodeHostOutput {
             services: host_services,
             stream_console_output: true,
@@ -2058,7 +2136,7 @@ fn execute_with_database_context(
     limits: ExecutionLimits,
     grants: Option<&HashSet<String>>,
     runtime_policy: Option<&RuntimePolicy>,
-    database: Option<BytecodeDatabaseExecution<'_>>,
+    database_context: BytecodeDatabaseContext<'_>,
     host_output: BytecodeHostOutput,
 ) -> ExecutionOutcome {
     let limits = bounded_execution_limits(limits);
@@ -2070,7 +2148,8 @@ fn execute_with_database_context(
             limits,
             grants,
             runtime_policy,
-            database,
+            database: database_context.database,
+            trusted_mail_tenant_id: database_context.trusted_mail_tenant_id,
             host_services: host_output.services,
             stream_console_output: host_output.stream_console_output,
             shared_steps: StepBudget::new(Some(limits.max_steps)),
@@ -2084,12 +2163,19 @@ struct BytecodeHostOutput {
     stream_console_output: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+struct BytecodeDatabaseContext<'a> {
+    database: Option<BytecodeDatabaseExecution<'a>>,
+    trusted_mail_tenant_id: Option<i64>,
+}
+
 #[derive(Clone)]
 struct BytecodeExecutionContext<'a> {
     limits: ExecutionLimits,
     grants: Option<&'a HashSet<String>>,
     runtime_policy: Option<&'a RuntimePolicy>,
     database: Option<BytecodeDatabaseExecution<'a>>,
+    trusted_mail_tenant_id: Option<i64>,
     host_services: Arc<dyn HostServices>,
     stream_console_output: bool,
     shared_steps: StepBudget,
@@ -2154,6 +2240,7 @@ fn execute_bytecode_entry(
         grants,
         runtime_policy,
         database,
+        trusted_mail_tenant_id,
         host_services,
         stream_console_output,
         mut shared_steps,
@@ -2630,6 +2717,7 @@ fn execute_bytecode_entry(
                                                 grants,
                                                 runtime_policy,
                                                 database,
+                                                trusted_mail_tenant_id,
                                                 host_services,
                                                 stream_console_output: interactive,
                                                 shared_steps,
@@ -3103,13 +3191,30 @@ fn execute_bytecode_entry(
                             format!("bytecode host-call preflight `{name}` has invalid arity"),
                         ));
                     }
-                    require_vm_capability(
-                        function,
-                        grants,
-                        capability,
-                        operation,
-                        instruction.span,
-                    )?;
+                    if name == "mail_queue_account" {
+                        let declared = bytecode_email_account_queue_capability(
+                            &function.declared_capabilities,
+                        );
+                        let granted = grants.is_some_and(|grants| {
+                            bytecode_email_account_queue_capability(
+                                &grants.iter().cloned().collect::<Vec<_>>(),
+                            )
+                        });
+                        if !declared || !granted {
+                            return Err(runtime_error(
+                                instruction.span,
+                                format!("runtime capability denied: {operation} requires an email account scope in the current function and project grants"),
+                            ));
+                        }
+                    } else {
+                        require_vm_capability(
+                            function,
+                            grants,
+                            capability,
+                            operation,
+                            instruction.span,
+                        )?;
+                    }
                     pending_host_calls.push((function_index, name, arguments));
                 }
                 BytecodeOp::Sql {
@@ -3290,8 +3395,14 @@ fn execute_bytecode_entry(
                                 arguments,
                                 argument_spans,
                                 call_span,
+                                account_selected,
                             } => {
-                                for expected in ["mail_queue_db_write", "mail_queue"] {
+                                let mail_call = if account_selected {
+                                    "mail_queue_account"
+                                } else {
+                                    "mail_queue"
+                                };
+                                for expected in ["mail_queue_db_write", mail_call] {
                                     let Some((
                                         preflight_function,
                                         preflight_name,
@@ -3329,11 +3440,62 @@ fn execute_bytecode_entry(
                                             "transactional mail_queue arguments are missing",
                                         )
                                     })?;
-                                queries.push(zelyra_runtime::prepare_mail_queue_query(
+                                let selected_account = if account_selected {
+                                    let Some(Value::String(account_id)) = mail_values.first()
+                                    else {
+                                        return Err(runtime_error(
+                                            call_span,
+                                            "mail_queue_account account ID must be a String",
+                                        ));
+                                    };
+                                    if !zelyra_runtime::is_safe_email_account_id(account_id) {
+                                        return Err(runtime_error(
+                                            call_span,
+                                            "mail_queue_account received an invalid account ID",
+                                        ));
+                                    }
+                                    let capability = format!("Email(accounts: [{account_id}])");
+                                    require_vm_capability(
+                                        function,
+                                        grants,
+                                        &capability,
+                                        "selected tenant email account",
+                                        call_span,
+                                    )?;
+                                    let tenant_id = trusted_mail_tenant_id.ok_or_else(|| {
+                                        runtime_error(
+                                            call_span,
+                                            "mail_queue_account requires a verified tenant session",
+                                        )
+                                    })?;
+                                    let configured = runtime_policy
+                                        .and_then(|policy| policy.mail.as_ref())
+                                        .and_then(|mail| mail.tenant_accounts.get(&tenant_id))
+                                        .is_some_and(|accounts| accounts.contains_key(account_id));
+                                    if !configured {
+                                        return Err(runtime_error(
+                                            call_span,
+                                            "selected SMTP account is not configured for the verified tenant",
+                                        ));
+                                    }
+                                    Some((tenant_id, account_id.as_str()))
+                                } else {
+                                    None
+                                };
+                                let (trusted_tenant_id, selected_account_id) = selected_account
+                                    .map_or(
+                                        (trusted_mail_tenant_id, None),
+                                        |(tenant_id, account_id)| {
+                                            (Some(tenant_id), Some(account_id))
+                                        },
+                                    );
+                                queries.push(zelyra_runtime::prepare_mail_queue_query_for_account(
                                     mail_values,
                                     &argument_spans,
                                     call_span,
                                     host_services.as_ref(),
+                                    trusted_tenant_id,
+                                    selected_account_id,
                                 )?);
                                 value_cursor = end;
                             }

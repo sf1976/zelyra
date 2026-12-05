@@ -18,10 +18,101 @@ allowed. The proleptic Gregorian calendar supports years 0001 through 9999;
 rules are validated. Out-of-range arithmetic returns `Err`; invalid dates
 are not normalized to another month.
 
+## Calendar-month arithmetic in the local 1.9.6 working candidate
+
+`date_add_months_result(date, months)` adds calendar months and clamps the day
+to the final valid day in the target month: `2026-01-31` plus one month is
+`2026-02-28`, while `2024-01-31` plus one month is `2024-02-29` in a leap
+year. Negative month steps are allowed. Invalid inputs and results outside
+years 0001 through 9999 return `Err`. This function was added to the local
+1.9.6 candidate for native contract renewals; this does not describe the
+published release.
+
 `Date` uses only `YYYY-MM-DD`; `Time` uses only `HH:MM:SS` between `00:00:00`
 and `23:59:59`. The `date`/`time` constructors and JSON decoding validate them.
 Leap seconds, time zones, DST, and local wall-clock conversions are not
 implemented. Calendar-day arithmetic is separate from UTC duration arithmetic.
+
+## Local wall times in the 1.9.7 working branch
+
+The unreleased calendar foundation adds
+`resolve_local_datetime_result(date, time, zone, policy) -> Result<Timestamp,
+String>`. `zone` is a supported IANA time-zone name such as `"Europe/Berlin"`;
+the server runtime timezone is never consulted. `"reject"` rejects repeated
+and nonexistent wall times. For a repeated time, `"earlier"` or `"later"`
+selects the earlier or later UTC instant. `"next_valid"` advances a wall time
+inside a DST gap minute by minute to the first valid local minute; if that
+advance encounters a repeated time, it returns an error. Invalid IANA names,
+policies, and time values also return `Err`. The result is a UTC Timestamp in
+milliseconds. This resolver is a language building block, not a complete
+calendar, recurrence, or booking system, and it is not a stable release promise
+before Zelyra 1.9.7 is published.
+
+The 1.9.7 working branch also adds
+`calendar_free_windows_result(start, end, occupied, buffer_before,
+buffer_after) -> Result<Tuple<Timestamp, Timestamp>[], String>`. It accepts a
+non-empty half-open UTC search interval and up to 100,000 already-selected
+occupied `(start, end)` intervals. Non-negative millisecond buffers expand
+each occupied interval; results are clipped, sorted, and merged. Invalid or
+out-of-range intervals and buffer overflow return `Err`. This calculation
+does not query the database or enforce tenant, resource, permission, or state
+filters: its caller must supply only the authorized calendar's occupied rows.
+It is a shared availability building block, not yet a complete calendar query
+or booking operation.
+
+Calendar declarations can also load the occupied intervals safely through
+`calendar_occupied_intervals("Appointments", tenant_id, resource_id, start,
+end) -> Tuple<Timestamp, Timestamp>[]`. The calendar name must be a literal
+compiler-checked binding. The query always binds the event table's tenant
+column, resource, occupying states, and half-open time overlap; all values are
+parameters. The caller needs `Database(read)` or a matching table-scoped
+read capability. In an authenticated API, `tenant_id` must equal the verified
+session tenant. MariaDB/MySQL and PostgreSQL are supported; SQLite is rejected.
+The query returns sorted event intervals and rejects results above 100,000.
+Passing these rows to `calendar_free_windows_result` provides the shared
+buffered free-window calculation. Weekly schedules, exceptions, capacity,
+atomic reservations, and browser views remain outside this query operation.
+
+For a transactional reservation check, use
+`calendar_reserve_lock_intervals("Appointments", tenant_id, resource_id,
+start, end)`. This builtin is allowed only inside an active
+`transaction { ... }` block or a caller-provided active transaction. It first
+locks the tenant-owned resource row, then reads overlapping occupying events
+with a current `FOR UPDATE` query. The lock remains until that same transaction
+ends. It requires read access to the calendar and resource tables and write
+access to the calendar table. An authenticated API must pass the verified
+session tenant.
+
+The builtin does not decide conflicts or insert an event. The application must
+check conflicts and insert the event in the same transaction before it ends.
+It serializes callers that reserve the same resource through this builtin.
+PostgreSQL transactions are accepted only at `READ COMMITTED`, because higher
+isolation levels can retain a stale snapshot for the following conflict check.
+Capacity rules, idempotency, and a complete booking flow remain separate work.
+
+`calendar_capacity_available_result(start, end, occupied_intervals, capacity,
+requested_units) -> Result<Bool, String>` checks a half-open request against a
+positive resource capacity. Each supplied occupied event interval consumes
+one unit; adjacent intervals do not consume capacity at the same instant. The
+pure builtin accepts at most 100,000 valid UTC intervals, does not query the
+database, and does not enforce permissions. Load capacity and events first
+from an authorized tenant and resource context.
+
+`calendar_weighted_capacity_available_result(start, end, occupied_events,
+capacity, requested_units) -> Result<Bool, String>` accepts preloaded
+`(start, end, units)` tuples. Each event's positive `units` value contributes
+to capacity while it overlaps the request. It uses the same interval and
+100,000-event limits and does not load or authorize records. The runnable
+booking example persists these weights and includes them in both reservation
+and rescheduling checks.
+
+`calendar_icalendar_result(events, generated_at) -> Result<String, String>`
+builds a read-only UTC feed from prechecked `(uid, start, end, summary,
+description)` tuples. UIDs must be unique; TEXT values are escaped and UTF-8
+lines are folded to at most 75 octets per physical line. Limits are 10,000
+events, 16 KiB per summary and description, and 8 MiB total output. The builtin
+does not load or authorize records and does not manage feed tokens. It emits
+UTC event data in the format defined by [RFC 5545](https://www.rfc-editor.org/rfc/rfc5545.html).
 
 ## Timestamp and Duration
 

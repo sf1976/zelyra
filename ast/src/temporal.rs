@@ -36,6 +36,41 @@ pub fn epoch_days_date(days: i64) -> Option<String> {
     Some(format!("{year:04}-{month:02}-{day:02}"))
 }
 
+/// Adds calendar months and clamps the day to the last valid day of the
+/// destination month (for example, January 31 plus one month is February 28).
+pub fn date_add_months(value: &str, months: i64) -> Option<String> {
+    if !valid_date(value) {
+        return None;
+    }
+    let (year, month_day) = value.split_once('-')?;
+    let (month, day) = month_day.split_once('-')?;
+    let year = year.parse::<i64>().ok()?;
+    let month = month.parse::<i64>().ok()?;
+    let day = day.parse::<i64>().ok()?;
+    let absolute_month = year
+        .checked_sub(1)?
+        .checked_mul(12)?
+        .checked_add(month - 1)?
+        .checked_add(months)?;
+    if !(0..(9_999_i64 * 12)).contains(&absolute_month) {
+        return None;
+    }
+    let target_year = absolute_month / 12 + 1;
+    let target_month = absolute_month % 12 + 1;
+    let leap = target_year % 4 == 0 && (target_year % 100 != 0 || target_year % 400 == 0);
+    let last_day = match target_month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    Some(format!(
+        "{target_year:04}-{target_month:02}-{:02}",
+        day.min(last_day)
+    ))
+}
+
 pub fn timestamp_bounds_millis() -> Option<(i64, i64)> {
     let first = date_epoch_days("0001-01-01")?.checked_mul(86_400_000)?;
     let last = date_epoch_days("9999-12-31")?

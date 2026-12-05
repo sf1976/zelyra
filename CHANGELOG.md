@@ -1,5 +1,42 @@
 ## Unreleased
 
+## 1.9.7 — Shared Business Capabilities
+
+- Add calendar bindings, availability and capacity primitives, tenant-scoped
+  views, and a transactional booking example. / Kalenderbindungen,
+  Verfügbarkeits- und Kapazitätsfunktionen, mandantengebundene Ansichten und
+  ein transaktionales Buchungsbeispiel ergänzen.
+- Add opt-in token-bound JSON endpoints for public booking, cancellation,
+  rescheduling, and bounded iCalendar feeds. The interactive public calendar
+  UI, direct feed subscriptions, and complete provider worker remain open. /
+  Optionale, tokengebundene JSON-Endpunkte für öffentliche Buchung, Stornierung,
+  Umbuchung und begrenzte iCalendar-Feeds ergänzen. Öffentliche Kalender-UI,
+  direkte Feed-Abonnements und vollständiger Provider-Worker bleiben offen.
+- Extend tenant storage, privacy and retention operations, email delivery
+  administration, tenant authorization, SQL checking, and bilingual
+  diagnostics. / Mandantenspeicher, Datenschutz und Aufbewahrung,
+  E-Mail-Verwaltung, Mandantenrechte, SQL-Prüfung und zweisprachige Diagnosen
+  erweitern.
+
+## 1.9.6 — Tenant-Aware Business Actions and Public Pages
+
+- Add read-only public-token pages with verified tenant and record identity,
+  strict SQL predicates, and cache protection. /
+  Schreibgeschützte Public-Token-Seiten mit geprüfter Mandanten- und
+  Datensatzidentität, strengen SQL-Bedingungen und Cache-Schutz ergänzen.
+- Add transaction-only `validated_insert<Table>` for checked server-side
+  computed fields and table rules in domain actions. /
+  Transaktionsgebundenes `validated_insert<Table>` für geprüfte berechnete
+  Felder und Tabellenregeln in Fachaktionen ergänzen.
+- Pass the server-verified session user ID to authenticated API handlers and
+  preserve tenant-boundary checks for business operations. /
+  Die serverseitig geprüfte Sitzungs-Benutzer-ID an authentifizierte
+  API-Handler übergeben und Mandantengrenzen für Fachaktionen sichern.
+- Support verified upload references in typed form actions and add
+  calendar-month date arithmetic. /
+  Geprüfte Upload-Referenzen in typisierten Formularaktionen und
+  monatsgenaue Kalenderdatumsrechnung ergänzen.
+
 ## 1.9.5 — Transactional Auto-Sequence Validation
 
 - Validate table rules against generated `auto_sequence` values inside the

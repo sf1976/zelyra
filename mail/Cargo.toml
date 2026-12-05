@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 lettre.workspace = true
+rustls.workspace = true

@@ -167,6 +167,16 @@ pub fn analyze_table_access(
         Ok(split) => split,
         Err(_) => return (None, Vec::new()),
     };
+    // A non-recursive CTE may read a physical table with its own name. Do
+    // not erase that access when excluding virtual CTE names below: reject
+    // the ambiguous name before capabilities or tenant checks can skip it.
+    if ctes.iter().any(|(name, _)| {
+        known_tables
+            .iter()
+            .any(|table| table.eq_ignore_ascii_case(name))
+    }) {
+        return (None, Vec::new());
+    }
     let Some(SqlToken::Word(command)) = main_tokens.first() else {
         return (None, Vec::new());
     };
@@ -470,6 +480,23 @@ pub fn check_program(program: &zelyra_ast::Program, schema: &Schema) -> Result<(
             .collect::<HashMap<_, _>>();
         for input in &page.inputs {
             environment.insert(input.name.clone(), input.ty.clone());
+        }
+        if page.session_user_id {
+            environment.insert("user_id".into(), Type::Int);
+        }
+        if let Some(public_token) = &page.public_token {
+            if let Some(target) = program
+                .tables
+                .iter()
+                .find(|table| table.name.eq_ignore_ascii_case(&public_token.table))
+            {
+                if let Some(primary) = target.columns.iter().find(|column| column.primary_key) {
+                    environment.insert("public_record_id".into(), primary.ty.clone());
+                }
+                if let Some(scope) = &target.tenant_scope {
+                    environment.insert("public_tenant_id".into(), scope.tenant_type.clone());
+                }
+            }
         }
         for data in &page.data {
             if let Some(record_name) = result_record_name(&data.result_type) {
@@ -2073,13 +2100,22 @@ fn check_query(
     environment: &HashMap<String, Type>,
     span: Span,
 ) -> Vec<SqlError> {
-    let tokens = tokenize(query);
+    check_query_tokens(&tokenize(query), result_type, schema, environment, span)
+}
+
+fn check_query_tokens(
+    tokens: &[SqlToken],
+    result_type: &Type,
+    schema: &Schema,
+    environment: &HashMap<String, Type>,
+    span: Span,
+) -> Vec<SqlError> {
     let mut errors = Vec::new();
     let Some(SqlToken::Word(first_cmd)) = tokens.first() else {
         return vec![sql_error(span, "SQL query must not be empty")];
     };
     let (ctes, main_tokens) = if first_cmd.eq_ignore_ascii_case("WITH") {
-        match split_with_ctes(&tokens) {
+        match split_with_ctes(tokens) {
             Ok(split) => split,
             Err(message) => {
                 errors.push(sql_error(span, message));
@@ -2087,7 +2123,7 @@ fn check_query(
             }
         }
     } else {
-        (Vec::new(), tokens.as_slice())
+        (Vec::new(), tokens)
     };
     let Some(SqlToken::Word(command)) = main_tokens.first() else {
         return vec![sql_error(span, "SQL query must not be empty")];
@@ -2111,16 +2147,36 @@ fn check_query(
 
     let mut cte_table_maps = Vec::with_capacity(ctes.len());
     for (cte_name, cte_tokens) in &ctes {
-        let cte_tables = query_tables(
-            cte_tokens,
-            &extended_schema,
-            &active_table_names,
-            span,
-            &mut errors,
-        );
-        check_select_columns(cte_tokens, &cte_tables, &extended_schema, span, &mut errors);
-        cte_table_maps.push(cte_tables.clone());
-        let raw_projections = select_projections(cte_tokens).unwrap_or_default();
+        if real_table_names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(cte_name))
+        {
+            return vec![sql_error(
+                span,
+                format!("CTE `{cte_name}` shadows a declared table; use a distinct CTE name"),
+            )];
+        }
+        let branches = match split_top_level_union(cte_tokens) {
+            Ok(branches) => branches,
+            Err(message) => return vec![sql_error(span, message)],
+        };
+        let mut branch_maps = Vec::new();
+        for branch in &branches {
+            let tables = query_tables(
+                branch,
+                &extended_schema,
+                &active_table_names,
+                span,
+                &mut errors,
+            );
+            check_select_columns(branch, &tables, &extended_schema, span, &mut errors);
+            branch_maps.push(tables);
+        }
+        // A UNION exposes the first SELECT's column names, never a merged
+        // namespace from unrelated branches or aliases.
+        let cte_tables = branch_maps[0].clone();
+        cte_table_maps.extend(branches.iter().copied().zip(branch_maps));
+        let raw_projections = select_projections(branches[0]).unwrap_or_default();
         let has_star = raw_projections.iter().any(|proj| {
             matches!(proj.as_slice(), [SqlToken::Star])
                 || matches!(
@@ -2161,6 +2217,46 @@ fn check_query(
         });
     }
 
+    if command == "SELECT" {
+        let branches = match split_top_level_union(main_tokens) {
+            Ok(branches) => branches,
+            Err(message) => return vec![sql_error(span, message)],
+        };
+        if branches.len() > 1 {
+            for branch in branches {
+                errors.extend(check_query_tokens(
+                    branch,
+                    result_type,
+                    &extended_schema,
+                    environment,
+                    span,
+                ));
+            }
+            // Validate CTE parameters too; main SELECT recursion sees only the
+            // already checked virtual CTE schema.
+            for (branch, tables) in &cte_table_maps {
+                check_parameter_types(
+                    branch,
+                    tables,
+                    &extended_schema,
+                    environment,
+                    span,
+                    &mut errors,
+                );
+            }
+            for token in tokens {
+                if let SqlToken::Parameter(name) = token {
+                    if !environment.contains_key(name) {
+                        errors.push(sql_error(
+                            span,
+                            format!("SQL parameter `:{name}` is not available in this scope"),
+                        ));
+                    }
+                }
+            }
+            return errors;
+        }
+    }
     let tables = query_tables(
         main_tokens,
         &extended_schema,
@@ -2168,7 +2264,7 @@ fn check_query(
         span,
         &mut errors,
     );
-    for token in &tokens {
+    for token in tokens {
         let SqlToken::Parameter(name) = token else {
             continue;
         };
@@ -2179,49 +2275,23 @@ fn check_query(
             ));
         }
     }
-    for (index, token) in main_tokens.iter().enumerate() {
-        let SqlToken::Parameter(name) = token else {
-            continue;
-        };
-        let Some(actual) = environment.get(name) else {
-            continue;
-        };
-        let Some((column_name, expected)) =
-            parameter_column_type(main_tokens, index, &tables, &extended_schema)
-        else {
-            continue;
-        };
-        if !sql_types_compatible(&expected, actual) {
-            errors.push(sql_error(
-                span,
-                format!(
-                    "SQL parameter `:{name}` has type `{actual}`, but column `{column_name}` expects `{expected}`"
-                ),
-            ));
-        }
-    }
-    for ((_, cte_tokens), cte_tables) in ctes.iter().zip(cte_table_maps.iter()) {
-        for (index, token) in cte_tokens.iter().enumerate() {
-            let SqlToken::Parameter(name) = token else {
-                continue;
-            };
-            let Some(actual) = environment.get(name) else {
-                continue;
-            };
-            let Some((column_name, expected)) =
-                parameter_column_type(cte_tokens, index, cte_tables, &extended_schema)
-            else {
-                continue;
-            };
-            if !sql_types_compatible(&expected, actual) {
-                errors.push(sql_error(
-                    span,
-                    format!(
-                        "SQL parameter `:{name}` has type `{actual}`, but column `{column_name}` expects `{expected}`"
-                    ),
-                ));
-            }
-        }
+    check_parameter_types(
+        main_tokens,
+        &tables,
+        &extended_schema,
+        environment,
+        span,
+        &mut errors,
+    );
+    for (branch, tables) in &cte_table_maps {
+        check_parameter_types(
+            branch,
+            tables,
+            &extended_schema,
+            environment,
+            span,
+            &mut errors,
+        );
     }
 
     if command == "SELECT" {
@@ -2239,6 +2309,33 @@ fn check_query(
         }
     }
     errors
+}
+
+fn check_parameter_types(
+    tokens: &[SqlToken],
+    tables: &HashMap<String, String>,
+    schema: &Schema,
+    environment: &HashMap<String, Type>,
+    span: Span,
+    errors: &mut Vec<SqlError>,
+) {
+    for (index, token) in tokens.iter().enumerate() {
+        let SqlToken::Parameter(name) = token else {
+            continue;
+        };
+        let Some(actual) = environment.get(name) else {
+            continue;
+        };
+        let Some((column_name, expected)) = parameter_column_type(tokens, index, tables, schema)
+        else {
+            continue;
+        };
+        if !sql_types_compatible(&expected, actual) {
+            errors.push(sql_error(span, format!(
+                "SQL parameter `:{name}` has type `{actual}`, but column `{column_name}` expects `{expected}`"
+            )));
+        }
+    }
 }
 
 struct TableViewProjection<'a> {
@@ -2297,9 +2394,31 @@ fn check_record_projection(
     schema: &Schema,
     span: Span,
 ) -> Vec<SqlError> {
-    let tokens = tokenize(query);
+    check_record_projection_tokens(&tokenize(query), record, columns, row_fields, schema, span)
+}
+
+fn check_record_projection_tokens(
+    tokens: &[SqlToken],
+    record: &zelyra_ast::RecordDef,
+    columns: &[String],
+    row_fields: &[String],
+    schema: &Schema,
+    span: Span,
+) -> Vec<SqlError> {
     let mut errors = Vec::new();
-    let Some(projections) = select_projections(&tokens) else {
+    let branches = match split_top_level_union(tokens) {
+        Ok(branches) => branches,
+        Err(message) => return vec![sql_error(span, message)],
+    };
+    if branches.len() > 1 {
+        for branch in branches {
+            errors.extend(check_record_projection_tokens(
+                branch, record, columns, row_fields, schema, span,
+            ));
+        }
+        return errors;
+    }
+    let Some(projections) = select_projections(tokens) else {
         errors.push(sql_error(
             span,
             "tableview struct results require an explicit SELECT projection",
@@ -2312,7 +2431,7 @@ fn check_record_projection(
         .map(|table| table.name.clone())
         .collect::<HashSet<_>>();
     let mut table_errors = Vec::new();
-    let tables = query_tables(&tokens, schema, &table_names, span, &mut table_errors);
+    let tables = query_tables(tokens, schema, &table_names, span, &mut table_errors);
     let mut names = HashSet::new();
     for projection in projections {
         let Some(name) = projection_name(&projection) else {
@@ -2931,7 +3050,11 @@ fn check_select_columns(
             continue;
         };
         let lower = word.to_ascii_lowercase();
-        if sql_keyword(word) || tables.contains_key(&lower) {
+        if sql_keyword(word)
+            || is_group_concat_separator(tokens, index)
+            || is_timestampdiff_unit(tokens, index)
+            || tables.contains_key(&lower)
+        {
             continue;
         }
         if matches!(tokens.get(index + 1), Some(SqlToken::OpenParen)) {
@@ -3007,6 +3130,66 @@ fn check_select_columns(
             ));
         }
     }
+}
+
+/// MariaDB/MySQL TIMESTAMPDIFF takes its first argument from a fixed set of
+/// unit keywords. They are syntax only in this exact function-argument
+/// position; elsewhere they remain ordinary identifiers subject to checks.
+fn is_timestampdiff_unit(tokens: &[SqlToken], index: usize) -> bool {
+    let Some(SqlToken::Word(unit)) = tokens.get(index) else {
+        return false;
+    };
+    if !matches!(
+        unit.to_ascii_uppercase().as_str(),
+        "MICROSECOND"
+            | "SECOND"
+            | "MINUTE"
+            | "HOUR"
+            | "DAY"
+            | "WEEK"
+            | "MONTH"
+            | "QUARTER"
+            | "YEAR"
+    ) {
+        return false;
+    }
+    matches!(tokens.get(index.wrapping_sub(1)), Some(SqlToken::OpenParen))
+        && matches!(tokens.get(index.wrapping_sub(2)), Some(SqlToken::Word(name)) if name.eq_ignore_ascii_case("TIMESTAMPDIFF"))
+}
+
+/// `SEPARATOR` is a clause keyword in MariaDB/MySQL's GROUP_CONCAT syntax,
+/// rather than a column reference. Keep it contextual so a real column named
+/// `separator` elsewhere in a query is still checked against the schema.
+fn is_group_concat_separator(tokens: &[SqlToken], index: usize) -> bool {
+    if !matches!(tokens.get(index), Some(SqlToken::Word(word)) if word.eq_ignore_ascii_case("SEPARATOR"))
+        || !matches!(tokens.get(index + 1), Some(SqlToken::String(_)))
+    {
+        return false;
+    }
+
+    for (start, token) in tokens.iter().enumerate().take(index) {
+        if !matches!(token, SqlToken::Word(word) if word.eq_ignore_ascii_case("GROUP_CONCAT"))
+            || !matches!(tokens.get(start + 1), Some(SqlToken::OpenParen))
+        {
+            continue;
+        }
+
+        let mut depth = 1_u32;
+        for nested in start + 2..=index {
+            match tokens.get(nested) {
+                Some(SqlToken::OpenParen) => depth += 1,
+                Some(SqlToken::CloseParen) => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+            if nested == index {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn check_result_mapping(
@@ -3392,7 +3575,8 @@ struct TenantTableRef {
 /// Returns:
 /// - `Ok(None)` if the query does not reference any table in `tenant_tables`.
 /// - `Ok(Some(param_name))` if the query is a verified tenant-isolated `SELECT`.
-/// - `Err(reason)` fail-closed on any write, subquery, CTE, set operation,
+/// - `Err(reason)` fail-closed on any write, subquery, recursive CTE,
+///   parenthesized set operation, `INTERSECT`/`EXCEPT`,
 ///   quoted/schema-qualified table, unsupported join, missing/`OR`-weakened
 ///   predicate, multi-tenant parameter mismatch, or wrong nominal type.
 pub fn verify_tenant_scoped_select(
@@ -3403,11 +3587,84 @@ pub fn verify_tenant_scoped_select(
     verify_tenant_scoped_inner(query, tenant_tables, param_types, false)
 }
 
+/// Verify a read-only public-token page query. Every scoped table must use the
+/// token-resolved tenant parameter, and the token target table's primary key
+/// must be directly constrained by the token-resolved record parameter.
+pub fn verify_public_token_page_select(
+    query: &str,
+    tenant_tables: &[TenantScopeRequirement],
+    target_table: &str,
+    target_id_column: &str,
+    param_types: &HashMap<String, Type>,
+) -> Result<(), String> {
+    if tokenize(query).iter().any(|token| {
+        matches!(token, SqlToken::Word(word)
+        if matches!(word.to_ascii_uppercase().as_str(), "UNION" | "INTERSECT" | "EXCEPT"))
+    }) {
+        return Err("set operations are not supported in public token page queries".into());
+    }
+    let bound_tenant = verify_tenant_scoped_select(query, tenant_tables, Some(param_types))?;
+    if bound_tenant.as_deref() != Some("public_tenant_id") {
+        return Err(
+            "public token page query must bind tenant isolation to `:public_tenant_id`".into(),
+        );
+    }
+    let known_tables = tenant_tables
+        .iter()
+        .map(|requirement| requirement.table.clone())
+        .collect::<Vec<_>>();
+    let (operation, accesses) = analyze_table_access(query, &known_tables);
+    if !operation.is_some_and(|operation| operation.eq_ignore_ascii_case("SELECT"))
+        || !accesses.iter().any(|access| {
+            access.table.eq_ignore_ascii_case(target_table) && access.mode == SqlAccessMode::Read
+        })
+    {
+        return Err(
+            "public token page query must SELECT from its configured token target table".into(),
+        );
+    }
+    if accesses.iter().any(|access| {
+        !tenant_tables
+            .iter()
+            .any(|requirement| requirement.table.eq_ignore_ascii_case(&access.table))
+    }) {
+        return Err("public token page queries may read only declared tenant-scoped tables".into());
+    }
+    let tokens = tokenize(query);
+    let Some(where_index) = tokens.iter().position(
+        |token| matches!(token, SqlToken::Word(word) if word.eq_ignore_ascii_case("WHERE")),
+    ) else {
+        return Err(
+            "public token page query must constrain the token target record in WHERE".into(),
+        );
+    };
+    let where_tokens = &tokens[where_index + 1..];
+    let where_end = where_tokens
+        .iter()
+        .position(|token| {
+            matches!(token, SqlToken::Word(word) if matches!(word.to_ascii_uppercase().as_str(), "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "OFFSET" | "FOR" | "LOCK"))
+        })
+        .unwrap_or(where_tokens.len());
+    let equalities = extract_conjunctive_tenant_equalities(&where_tokens[..where_end], None);
+    if !equalities.iter().any(|(qualifier, column, parameter)| {
+        qualifier.eq_ignore_ascii_case(target_table)
+            && column.eq_ignore_ascii_case(target_id_column)
+            && parameter == "public_record_id"
+    }) {
+        return Err(format!(
+            "public token page query must include the conjunctive predicate `{}.{} = :public_record_id`",
+            target_table, target_id_column
+        ));
+    }
+    Ok(())
+}
+
 /// Extended fail-closed tenant SQL algebra verifier (`1.7.0`).
 ///
 /// Accepts:
 /// - `SELECT` and non-recursive `WITH` CTEs with `INNER`/`LEFT [OUTER] JOIN`,
-///   `GROUP BY`, and `HAVING` (rejects `WITH RECURSIVE`, subqueries, `UNION`,
+///   `GROUP BY`, `HAVING`, and top-level `UNION`/`UNION ALL` with a separate
+///   isolation proof for each branch (rejects `WITH RECURSIVE`, subqueries,
 ///   `RIGHT`/`FULL`/`CROSS` joins, quoted/schema-qualified identifiers).
 /// - Single-table tenant-safe `UPDATE`, `DELETE`, and single- or multi-row
 ///   `VALUES` `INSERT` in `program.functions` bound to a matching nominal
@@ -3418,6 +3675,218 @@ pub fn verify_tenant_scoped_sql(
     param_types: Option<&HashMap<String, Type>>,
 ) -> Result<Option<String>, String> {
     verify_tenant_scoped_inner(query, tenant_tables, param_types, true)
+}
+
+/// Verify the narrow page query used to list a signed-in user's active tenant
+/// memberships. It must join the configured membership table directly to its
+/// tenant table, bind the membership `user_id` to the server-injected
+/// `:user_id`, and require `active = true`. Aliases, extra tables, subqueries,
+/// and additional predicates are intentionally unsupported here.
+pub fn verify_session_membership_page_select(
+    query: &str,
+    membership_table: &str,
+    tenant_table: &str,
+) -> Result<(), String> {
+    let known_tables = vec![membership_table.to_owned(), tenant_table.to_owned()];
+    let (operation, accesses) = analyze_table_access(query, &known_tables);
+    if !operation.is_some_and(|operation| operation.eq_ignore_ascii_case("SELECT")) {
+        return Err("session membership page data must be a read-only SELECT".into());
+    }
+    if accesses.len() != 2
+        || accesses.iter().any(|access| {
+            access.mode != SqlAccessMode::Read
+                || access.table.is_empty()
+                || !known_tables
+                    .iter()
+                    .any(|table| table.eq_ignore_ascii_case(&access.table))
+        })
+        || !accesses
+            .iter()
+            .any(|access| access.table.eq_ignore_ascii_case(membership_table))
+        || !accesses
+            .iter()
+            .any(|access| access.table.eq_ignore_ascii_case(tenant_table))
+    {
+        return Err(
+            "session membership page data may read only the membership and tenant tables".into(),
+        );
+    }
+    if has_quoted_identifier_outside_strings(query) {
+        return Err("quoted identifiers are not supported in session membership page data".into());
+    }
+
+    let tokens = tokenize(query);
+    reject_nested_subqueries_or_set_ops(&tokens, false)?;
+    let direct_inner_join = [
+        vec![
+            SqlToken::Word("FROM".into()),
+            SqlToken::Word(membership_table.into()),
+            SqlToken::Word("INNER".into()),
+            SqlToken::Word("JOIN".into()),
+            SqlToken::Word(tenant_table.into()),
+            SqlToken::Word("ON".into()),
+            SqlToken::Word(tenant_table.into()),
+            SqlToken::Dot,
+            SqlToken::Word("id".into()),
+            SqlToken::Operator("=".into()),
+            SqlToken::Word(membership_table.into()),
+            SqlToken::Dot,
+            SqlToken::Word("tenant_id".into()),
+        ],
+        vec![
+            SqlToken::Word("FROM".into()),
+            SqlToken::Word(membership_table.into()),
+            SqlToken::Word("JOIN".into()),
+            SqlToken::Word(tenant_table.into()),
+            SqlToken::Word("ON".into()),
+            SqlToken::Word(tenant_table.into()),
+            SqlToken::Dot,
+            SqlToken::Word("id".into()),
+            SqlToken::Operator("=".into()),
+            SqlToken::Word(membership_table.into()),
+            SqlToken::Dot,
+            SqlToken::Word("tenant_id".into()),
+        ],
+    ]
+    .iter()
+    .any(|sequence| {
+        tokens.windows(sequence.len()).any(|window| {
+            window
+                .iter()
+                .zip(sequence)
+                .all(|(found, expected)| match (found, expected) {
+                    (SqlToken::Word(found), SqlToken::Word(expected)) => {
+                        found.eq_ignore_ascii_case(expected)
+                    }
+                    _ => found == expected,
+                })
+        })
+    });
+    let reverse_join = [
+        vec![
+            SqlToken::Word("FROM".into()),
+            SqlToken::Word(membership_table.into()),
+            SqlToken::Word("INNER".into()),
+            SqlToken::Word("JOIN".into()),
+            SqlToken::Word(tenant_table.into()),
+            SqlToken::Word("ON".into()),
+            SqlToken::Word(membership_table.into()),
+            SqlToken::Dot,
+            SqlToken::Word("tenant_id".into()),
+            SqlToken::Operator("=".into()),
+            SqlToken::Word(tenant_table.into()),
+            SqlToken::Dot,
+            SqlToken::Word("id".into()),
+        ],
+        vec![
+            SqlToken::Word("FROM".into()),
+            SqlToken::Word(membership_table.into()),
+            SqlToken::Word("JOIN".into()),
+            SqlToken::Word(tenant_table.into()),
+            SqlToken::Word("ON".into()),
+            SqlToken::Word(membership_table.into()),
+            SqlToken::Dot,
+            SqlToken::Word("tenant_id".into()),
+            SqlToken::Operator("=".into()),
+            SqlToken::Word(tenant_table.into()),
+            SqlToken::Dot,
+            SqlToken::Word("id".into()),
+        ],
+    ]
+    .iter()
+    .any(|sequence| {
+        tokens.windows(sequence.len()).any(|window| {
+            window
+                .iter()
+                .zip(sequence)
+                .all(|(found, expected)| match (found, expected) {
+                    (SqlToken::Word(found), SqlToken::Word(expected)) => {
+                        found.eq_ignore_ascii_case(expected)
+                    }
+                    _ => found == expected,
+                })
+        })
+    });
+    if !direct_inner_join && !reverse_join {
+        return Err(format!(
+            "session membership query must join `{membership_table}.tenant_id` to `{tenant_table}.id`"
+        ));
+    }
+
+    let where_index = tokens
+        .iter()
+        .position(
+            |token| matches!(token, SqlToken::Word(word) if word.eq_ignore_ascii_case("WHERE")),
+        )
+        .ok_or_else(|| "session membership query requires a WHERE clause".to_owned())?;
+    let where_end = tokens[where_index + 1..]
+        .iter()
+        .position(|token| {
+            matches!(token, SqlToken::Word(word) if ["GROUP", "ORDER", "LIMIT", "OFFSET", "FOR", "LOCK"].iter().any(|clause| word.eq_ignore_ascii_case(clause)))
+        })
+        .map_or(tokens.len(), |offset| where_index + 1 + offset);
+    let predicate = &tokens[where_index + 1..where_end];
+    let mut conjuncts = Vec::new();
+    let mut start = 0;
+    for (index, token) in predicate.iter().enumerate() {
+        if matches!(token, SqlToken::Word(word) if word.eq_ignore_ascii_case("AND")) {
+            conjuncts.push(&predicate[start..index]);
+            start = index + 1;
+        }
+        if matches!(token, SqlToken::Word(word) if word.eq_ignore_ascii_case("OR") || word.eq_ignore_ascii_case("NOT"))
+            || matches!(token, SqlToken::OpenParen | SqlToken::CloseParen)
+        {
+            return Err("session membership filters must use simple conjunctive predicates".into());
+        }
+    }
+    conjuncts.push(&predicate[start..]);
+    let user_filter = |term: &[SqlToken]| {
+        matches!(term,
+            [SqlToken::Word(table), SqlToken::Dot, SqlToken::Word(column), SqlToken::Operator(op), SqlToken::Parameter(param)]
+                if table.eq_ignore_ascii_case(membership_table)
+                    && column.eq_ignore_ascii_case("user_id")
+                    && op == "="
+                    && param == "user_id")
+            || matches!(term,
+                [SqlToken::Parameter(param), SqlToken::Operator(op), SqlToken::Word(table), SqlToken::Dot, SqlToken::Word(column)]
+                    if table.eq_ignore_ascii_case(membership_table)
+                        && column.eq_ignore_ascii_case("user_id")
+                        && op == "="
+                        && param == "user_id")
+    };
+    let active_filter = |term: &[SqlToken]| {
+        matches!(term,
+            [SqlToken::Word(table), SqlToken::Dot, SqlToken::Word(column), SqlToken::Operator(op), SqlToken::Word(value)]
+                if table.eq_ignore_ascii_case(membership_table)
+                    && column.eq_ignore_ascii_case("active")
+                    && op == "="
+                    && value.eq_ignore_ascii_case("true"))
+            || matches!(term,
+                [SqlToken::Word(value), SqlToken::Operator(op), SqlToken::Word(table), SqlToken::Dot, SqlToken::Word(column)]
+                    if table.eq_ignore_ascii_case(membership_table)
+                        && column.eq_ignore_ascii_case("active")
+                        && op == "="
+                        && value.eq_ignore_ascii_case("true"))
+    };
+    if conjuncts.len() != 2
+        || !conjuncts.iter().any(|term| user_filter(term))
+        || !conjuncts.iter().any(|term| active_filter(term))
+    {
+        return Err(
+            "session membership query must require `user_id = :user_id` and `active = true`".into(),
+        );
+    }
+    let param_types = HashMap::from([("user_id".into(), Type::Int)]);
+    verify_tenant_scoped_select(
+        query,
+        &[TenantScopeRequirement {
+            table: membership_table.into(),
+            column: "user_id".into(),
+            tenant_type: Type::Int,
+        }],
+        Some(&param_types),
+    )?;
+    Ok(())
 }
 
 fn verify_tenant_scoped_inner(
@@ -3569,7 +4038,76 @@ fn reject_nested_subqueries_or_set_ops(
     Ok(())
 }
 
+/// Split only the set algebra whose isolation proof we support. Never strip
+/// parentheses: that would erase subquery/precedence boundaries. Individual
+/// branches still pass through the existing fail-closed SELECT verifier.
+fn split_top_level_union(tokens: &[SqlToken]) -> Result<Vec<&[SqlToken]>, String> {
+    let mut branches = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index < tokens.len() {
+        match &tokens[index] {
+            SqlToken::OpenParen => depth += 1,
+            SqlToken::CloseParen => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or("unbalanced parentheses in SQL")?;
+            }
+            SqlToken::Word(word) if word.eq_ignore_ascii_case("UNION") => {
+                if depth != 0 {
+                    return Err(
+                        "parenthesized set operations are not supported in checked SQL".into(),
+                    );
+                }
+                branches.push(&tokens[start..index]);
+                index += 1;
+                if matches!(tokens.get(index), Some(SqlToken::Word(word)) if word.eq_ignore_ascii_case("ALL"))
+                {
+                    index += 1;
+                }
+                start = index;
+                continue;
+            }
+            SqlToken::Word(word)
+                if word.eq_ignore_ascii_case("INTERSECT")
+                    || word.eq_ignore_ascii_case("EXCEPT") =>
+            {
+                return Err(format!(
+                    "`{word}` is not supported in checked SQL set operations"
+                ));
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if depth != 0 {
+        return Err("unbalanced parentheses in SQL".into());
+    }
+    branches.push(&tokens[start..]);
+    if branches.len() > 1 && branches.iter().any(|branch|
+        !matches!(branch.first(), Some(SqlToken::Word(word)) if word.eq_ignore_ascii_case("SELECT"))) {
+        return Err("each UNION branch must be an unparenthesized SELECT; only UNION and UNION ALL are supported".into());
+    }
+    Ok(branches)
+}
+
 fn verify_tenant_select_tokens(
+    tokens: &[SqlToken],
+    tenant_tables: &[TenantScopeRequirement],
+    param_types: Option<&HashMap<String, Type>>,
+    allowed_ctes: &HashSet<String>,
+) -> Result<Option<String>, String> {
+    let mut bound = None;
+    for branch in split_top_level_union(tokens)? {
+        let incoming =
+            verify_tenant_single_select_tokens(branch, tenant_tables, param_types, allowed_ctes)?;
+        merge_bound_tenant_param(&mut bound, incoming)?;
+    }
+    Ok(bound)
+}
+
+fn verify_tenant_single_select_tokens(
     tokens: &[SqlToken],
     tenant_tables: &[TenantScopeRequirement],
     param_types: Option<&HashMap<String, Type>>,
@@ -4330,6 +4868,71 @@ mod tests {
     }
 
     #[test]
+    fn mariadb_group_concat_separator_is_not_checked_as_a_column() {
+        let program = parse(&lex(
+            "database main { engine: mariadb } table documents { id: Id primary auto reference: String? } fn main() {}",
+        )
+        .unwrap())
+        .unwrap();
+        let schema = build_schema(&program).unwrap();
+        let query = "SELECT GROUP_CONCAT(DISTINCT NULLIF(reference, '') ORDER BY reference SEPARATOR ', ') AS invoice_references FROM documents";
+        let errors = check_query(
+            query,
+            &Type::String,
+            &schema,
+            &HashMap::new(),
+            Span::default(),
+        );
+        assert!(
+            errors.is_empty(),
+            "valid GROUP_CONCAT syntax produced SQL diagnostics: {errors:?}"
+        );
+
+        let unknown_column = check_query(
+            "SELECT separator FROM documents",
+            &Type::String,
+            &schema,
+            &HashMap::new(),
+            Span::default(),
+        );
+        assert!(unknown_column
+            .iter()
+            .any(|error| error.message.contains("column `separator` does not exist")));
+    }
+
+    #[test]
+    fn mariadb_timestampdiff_unit_is_not_checked_as_a_column() {
+        let program = parse(&lex(
+            "database main { engine: mariadb } table documents { id: Id primary auto } fn main() {}",
+        )
+        .unwrap())
+        .unwrap();
+        let schema = build_schema(&program).unwrap();
+        let valid_unit = check_query(
+            "SELECT TIMESTAMPDIFF(DAY, '2026-01-01', '2026-01-02') AS day_count FROM documents",
+            &Type::Int,
+            &schema,
+            &HashMap::new(),
+            Span::default(),
+        );
+        assert!(
+            valid_unit.is_empty(),
+            "valid TIMESTAMPDIFF syntax produced SQL diagnostics: {valid_unit:?}"
+        );
+
+        let unknown_column = check_query(
+            "SELECT day FROM documents",
+            &Type::Int,
+            &schema,
+            &HashMap::new(),
+            Span::default(),
+        );
+        assert!(unknown_column
+            .iter()
+            .any(|error| error.message.contains("column `day` does not exist")));
+    }
+
+    #[test]
     fn computed_columns_reject_raw_inserts_and_updates_to_inputs_or_outputs() {
         let source = r#"
             table invoice_items {
@@ -4690,6 +5293,53 @@ mod tests {
     }
 
     #[test]
+    fn public_token_page_requires_tenant_and_record_identity_predicates() {
+        let requirements = vec![TenantScopeRequirement {
+            table: "quotes".into(),
+            column: "tenant_id".into(),
+            tenant_type: Type::Named("TenantId".into()),
+        }];
+        let params = HashMap::from([
+            ("public_record_id".into(), Type::Named("Id".into())),
+            ("public_tenant_id".into(), Type::Named("TenantId".into())),
+        ]);
+        let valid = "SELECT quotes.id FROM quotes WHERE quotes.id = :public_record_id AND quotes.tenant_id = :public_tenant_id";
+        assert!(
+            verify_public_token_page_select(valid, &requirements, "quotes", "id", &params,).is_ok()
+        );
+
+        let union_escape = format!("{valid} UNION ALL SELECT quotes.id FROM quotes WHERE quotes.tenant_id = :public_tenant_id");
+        assert!(verify_public_token_page_select(
+            &union_escape,
+            &requirements,
+            "quotes",
+            "id",
+            &params
+        )
+        .is_err());
+
+        let missing_record_scope =
+            "SELECT quotes.id FROM quotes WHERE quotes.tenant_id = :public_tenant_id";
+        assert!(verify_public_token_page_select(
+            missing_record_scope,
+            &requirements,
+            "quotes",
+            "id",
+            &params,
+        )
+        .is_err());
+        let weakened_tenant_scope = "SELECT quotes.id FROM quotes WHERE quotes.id = :public_record_id OR quotes.tenant_id = :public_tenant_id";
+        assert!(verify_public_token_page_select(
+            weakened_tenant_scope,
+            &requirements,
+            "quotes",
+            "id",
+            &params,
+        )
+        .is_err());
+    }
+
+    #[test]
     fn checks_page_collection_sql_against_schema() {
         let program = parse(&lex(
             "table customers { id: Id primary auto name: String(100) } page \"/customers\" { load customers = sql<Customer[]> { SELECT id, name FROM customers } html { <h1>Customers</h1> } }",
@@ -4707,6 +5357,64 @@ mod tests {
         .unwrap())
         .unwrap();
         assert!(check_program(&program, &source_schema()).is_ok());
+    }
+
+    #[test]
+    fn checks_authenticated_page_identity_as_a_typed_sql_parameter() {
+        let source = r#"
+            table tenants { id: Id primary auto name: String(100) required }
+            table tenant_memberships {
+                id: Id primary auto
+                user_id: Id required
+                tenant_id: Id required
+                active: Bool required
+            }
+            struct TenantOption { id: Id name: String }
+            page "/" {
+                requires auth
+                session { user_id }
+                load tenants = sql<TenantOption[]> {
+                    SELECT tenants.id, tenants.name
+                    FROM tenant_memberships
+                    INNER JOIN tenants ON tenants.id = tenant_memberships.tenant_id
+                    WHERE tenant_memberships.user_id = :user_id
+                      AND tenant_memberships.active = true
+                }
+                html { <h1>Tenants</h1> }
+            }
+        "#;
+        let program = parse(&lex(source).unwrap()).unwrap();
+        let schema = build_schema(&program).unwrap();
+        assert!(program.pages[0].session_user_id);
+        assert!(check_program(&program, &schema).is_ok());
+    }
+
+    #[test]
+    fn verifies_only_direct_active_membership_session_page_queries() {
+        let query = "SELECT tenants.id, tenants.name FROM tenant_memberships INNER JOIN tenants ON tenants.id = tenant_memberships.tenant_id WHERE tenant_memberships.user_id = :user_id AND tenant_memberships.active = true ORDER BY tenants.name";
+        assert!(
+            verify_session_membership_page_select(query, "tenant_memberships", "tenants").is_ok()
+        );
+
+        let unscoped = query.replace(
+            "tenant_memberships.user_id = :user_id AND ",
+            "tenant_memberships.user_id = 7 AND ",
+        );
+        assert!(
+            verify_session_membership_page_select(&unscoped, "tenant_memberships", "tenants")
+                .is_err()
+        );
+
+        let permissive = query.replace(
+            "AND tenant_memberships.active = true",
+            "OR tenant_memberships.active = true",
+        );
+        assert!(verify_session_membership_page_select(
+            &permissive,
+            "tenant_memberships",
+            "tenants"
+        )
+        .is_err());
     }
 
     #[test]
@@ -5040,6 +5748,156 @@ mod tests {
                 .any(|error| error.message.contains("default value `unknown`")),
             "errors: {errors:?}"
         );
+    }
+
+    #[test]
+    fn union_tableview_projection_checks_every_branch_type_and_nullability() {
+        let source = r#"
+            table customers { id: Id primary auto name: String(100)? }
+            struct IdRow { id: Id }
+            tableview Ids {
+                source sql<IdRow[]> {
+                    SELECT id FROM customers
+                    UNION ALL SELECT id FROM customers
+                }
+                columns { id }
+            }
+        "#;
+        let program = parse(&lex(source).unwrap()).unwrap();
+        let schema = build_schema(&program).unwrap();
+        assert!(check_program(&program, &schema).is_ok());
+        let invalid = source.replace("UNION ALL SELECT id", "UNION ALL SELECT name AS id");
+        let program = parse(&lex(&invalid).unwrap()).unwrap();
+        let errors = check_program(&program, &schema).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("SQL produces `String`")),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.message.contains("may be NULL")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn cte_names_cannot_hide_declared_table_access_or_tenant_requirements() {
+        let requirement = TenantScopeRequirement {
+            table: "customers".into(),
+            column: "tenant_id".into(),
+            tenant_type: Type::Named("TenantId".into()),
+        };
+        let query =
+            "WITH customers AS (SELECT id, tenant_id FROM customers) SELECT id FROM customers";
+        assert!(verify_tenant_scoped_select(query, &[requirement], None).is_err());
+        assert_eq!(analyze_table_access(query, &["customers".into()]).0, None);
+        let errors = check_query(
+            query,
+            &Type::Int,
+            &source_schema(),
+            &HashMap::new(),
+            Span::default(),
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("shadows a declared table")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn unions_verify_each_branch_and_share_one_nominal_tenant_parameter() {
+        let ty = Type::Named("TenantId".into());
+        let requirements = ["customers", "visits"].map(|table| TenantScopeRequirement {
+            table: table.into(),
+            column: "tenant_id".into(),
+            tenant_type: ty.clone(),
+        });
+        let params = HashMap::from([
+            ("tid".into(), ty.clone()),
+            ("other".into(), ty),
+            ("raw".into(), Type::Int),
+        ]);
+        let left = "SELECT id FROM customers WHERE tenant_id = :tid";
+        let right = "SELECT id FROM visits WHERE tenant_id = :tid";
+        for query in [
+            format!("{left} UNION {right}"),
+            format!("{left} UNION ALL {right} UNION {left}"),
+            format!("WITH items AS ({left} UNION ALL {right}) SELECT id FROM items"),
+            format!("WITH items AS ({left}) SELECT id FROM items UNION ALL {right}"),
+            format!("{left} AND 'UNION SELECT' = 'UNION SELECT' UNION ALL {right}"),
+        ] {
+            assert_eq!(
+                verify_tenant_scoped_sql(&query, &requirements, Some(&params)),
+                Ok(Some("tid".into())),
+                "{query}"
+            );
+            assert_eq!(
+                verify_tenant_scoped_select(&query, &requirements, Some(&params)),
+                Ok(Some("tid".into())),
+                "{query}"
+            );
+        }
+        for branch in [
+            "SELECT id FROM visits",
+            "SELECT id FROM visits WHERE tenant_id = :other",
+            "SELECT id FROM visits WHERE tenant_id = :raw",
+            "SELECT id FROM visits WHERE tenant_id = :tid OR 1 = 1",
+            "SELECT v.id FROM visits v LEFT JOIN customers c ON c.id = v.id WHERE v.tenant_id = :tid",
+            "SELECT id FROM visits WHERE tenant_id = :tid AND id IN (SELECT id FROM customers)",
+        ] {
+            for query in [format!("{left} UNION ALL {branch}"), format!("WITH items AS ({left} UNION {branch}) SELECT id FROM items")] {
+                assert!(verify_tenant_scoped_sql(&query, &requirements, Some(&params)).is_err(), "{query}");
+            }
+        }
+        for query in [
+            format!("{left} INTERSECT {right}"),
+            format!("{left} EXCEPT {right}"),
+            format!("{left} UNION ({right})"),
+            format!("({left}) UNION {right}"),
+            format!("{left} UNION ALL"),
+            format!("{left} UNION DISTINCT {right}"),
+            format!("{left} UNION ALL DELETE FROM visits WHERE tenant_id = :tid"),
+            format!("{left}; {right}"),
+        ] {
+            assert!(
+                verify_tenant_scoped_sql(&query, &requirements, Some(&params)).is_err(),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn union_schema_and_parameter_checks_keep_branch_aliases_separate() {
+        let program = parse(&lex(r#"
+            table customers { id: Id primary auto tenant_id: Int required email: String(100) required }
+            table visits { id: Id primary auto tenant_id: Int required started: Timestamp required }
+            fn main() {}
+        "#).unwrap()).unwrap();
+        let schema = build_schema(&program).unwrap();
+        let params = HashMap::from([("tid".into(), Type::Int), ("wrong".into(), Type::String)]);
+        let check = |sql: &str| check_query(sql, &Type::Int, &schema, &params, Span::default());
+        for sql in [
+            "SELECT r.id FROM customers r WHERE r.tenant_id = :tid UNION ALL SELECT r.id FROM visits r WHERE r.tenant_id = :tid",
+            "WITH items AS (SELECT r.id FROM customers r WHERE r.tenant_id = :tid UNION ALL SELECT r.id FROM visits r WHERE r.tenant_id = :tid) SELECT id FROM items",
+        ] {
+            assert!(check(sql).is_empty(), "{sql}: {:?}", check(sql));
+        }
+        for sql in [
+            "SELECT r.email FROM customers r WHERE r.tenant_id = :tid UNION ALL SELECT r.email FROM visits r WHERE r.tenant_id = :tid",
+            "SELECT r.started FROM customers r WHERE r.tenant_id = :tid UNION ALL SELECT r.started FROM visits r WHERE r.tenant_id = :tid",
+            "WITH items AS (SELECT r.id FROM customers r WHERE r.tenant_id = :tid UNION ALL SELECT r.missing FROM visits r WHERE r.tenant_id = :tid) SELECT id FROM items",
+        ] {
+            assert!(check(sql).iter().any(|e| e.message.contains("does not exist")), "{sql}: {:?}", check(sql));
+        }
+        for sql in [
+            "SELECT r.id FROM customers r WHERE r.tenant_id = :wrong UNION ALL SELECT r.id FROM visits r WHERE r.tenant_id = :tid",
+            "WITH items AS (SELECT r.id FROM customers r WHERE r.tenant_id = :tid UNION ALL SELECT r.id FROM visits r WHERE r.tenant_id = :wrong) SELECT id FROM items UNION SELECT id FROM customers WHERE tenant_id = :tid",
+        ] {
+            assert!(check(sql).iter().any(|e| e.message.contains("expects `Int`")), "{sql}: {:?}", check(sql));
+        }
     }
 
     #[test]

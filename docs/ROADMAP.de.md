@@ -130,7 +130,185 @@ Anwendungen mit jedem Schritt konkret verbessert:
 | 1.9.3 🧪 | **Optionale Formularbeziehungen** | Generierte Formulare zeigen optionale Beziehungen als Auswahlliste und prüfen Eingaben im aktiven Mandanten. Siehe die [Release-Notizen 1.9.3](release-notes/1.9.3.de.md). |
 | 1.9.4 🧪 | **Typisierte CRUD-Aktionen für Beziehungen** | Aktionen erhalten Beziehungsschlüssel als IDs und laden Felder über das geprüfte Datenbankschema. [Release-Notizen](release-notes/1.9.4.de.md). |
 | 1.9.5 🧪 | **Transaktionale Validierung automatischer Nummern** | Generierte Nummern innerhalb der Erstelltransaktion validieren; weitere Laravel-Runtime-Anforderungen bleiben Folgearbeit. [Release-Notizen](release-notes/1.9.5.de.md). |
+| 1.9.6 🧪 | **Geprüfter Produktivbetrieb, Geschäftsregeln & Datensicherheit** | Dreißig priorisierte Vorschläge betreffen signierte Produktionsstarts, abgesicherte Updates, Runtime- und Protokollintegrität, befristete Rechte, Idempotenz, Schreib-/Schemasicherheit, tabellenübergreifende Regeln, Prozess- und Widerspruchsanalyse, Datenschutz, Ausfallsicherheit, Isolation, Backend-Parität und Beweispflichten. Der erste begrenzte Fix verhindert, dass Pflichtfelder mit automatisch erzeugten Nummern im Formular vom Benutzer verlangt werden. Vorhandene Teile, offene Lücken und Arbeitsstand stehen in der [1.9.6-Bestandsaufnahme](release-plans/1.9.6-scope.de.md); die übrigen Vorschläge sind noch nicht geliefert. |
+| 1.9.7 🧪 | **Kalender, Speicher, E-Mail, sichere Rechte und Compilerdiagnosen** | Compiler- und Runtime-Fehler außergewöhnlich verständlich und handlungsorientiert machen: stabile Codes, genaue Quellorte, klare Ursachen, relevanter Regelkontext und konkrete Lösungen. Englisch ist Standard; `--error-language en|de` soll die Sprache wählen. Das gewünschte [Abnahmemuster für `E-BUSINESS-014`](release-plans/1.9.7-diagnostics.de.md) zeigt eine Verletzung des Vier-Augen-Prinzips. Die SQL-Prüfung muss außerdem gültige MariaDB-Klauseln wie `GROUP_CONCAT(... ORDER BY ... SEPARATOR ...)` und Einheiten in `TIMESTAMPDIFF` kontextuell erkennen, ohne echte unbekannte Spalten ungeprüft durchzulassen; die [SQL-Kompatibilitätsfehler](release-plans/1.9.7-sql-compat.de.md) sind durch Regressionstests abzusichern. Außerdem sollen `UNION`/`UNION ALL` nur nach separater Tenant-Prüfung jedes SELECT-Zweigs unterstützt werden. Eine eingeschränkte öffentliche Slug-Auflösung für tenant-scoped Datensätze soll eine globale Eindeutigkeit beweisen und interne Tenant-/Record-IDs binden; [Sicherheits- und Abnahmekriterien](release-plans/1.9.7-tenant-authorization.de.md). Bis dahin bleibt der öffentliche Terminpfad mit expliziter Mandanten-ID fail-closed. Die typisierte API muss `text/calendar` als nicht ausführbaren String-Medientyp annehmen, damit iCalendar-Feeds standardkonform ausgeliefert werden können; [Abnahmekriterien](release-plans/1.9.7-content-types.de.md) sichern Compiler-, Laufzeit- und Dokumentationsparität. Zusätzlich muss die Autorisierung pro Mandant rollen- und berechtigungsabhängig funktionieren; [Abnahmekriterien](release-plans/1.9.7-tenant-authorization.de.md) decken Datenmodell, Laufzeitpfade, Admin-Oberfläche, Migration und Ende-zu-Ende-Isolation ab. Kalender werden als gemeinsame native Business-Fähigkeit für Ressourcen, Zeitfenster, Konfliktprüfung, atomare Buchung, Zeitzonen/DST, Ansichten und iCalendar integriert; [Ziel und Abnahme](release-plans/1.9.7-calendar.de.md). Der abgenommene Teilumfang 1.9.7 umfasst die implementierten typisierten Kalenderbindungen und Hilfen sowie die live geprüften Buchungs-, Plan-, Token- und Feedpfade des Beispiels. Ein dauerhafter Google-/Microsoft-Synchronisationsworker ist gemäß Umfangsänderung vom 05.12.2026 ausgeschlossen; umgesetzt sind begrenzte einmalige Provider-Schreibadapter, ein Worker bleibt Folgearbeit. |
 | 2.0.0 🗺️ | **The Proof-Carrying Business Language (LTS)** | Stabile Sprachlinie `1.0` (3-Jahres-LTS-Pflege); **verbindliche unabhängige Beweisprüfung** über den eigenständigen Proof Checker im Release- und Deployment-Pfad; versionierte Verträge für `reflect`, `certify`, `diff-verify`, `lsp`, `zelyra.lock` und Zelyra-UI-CSS; vollständige MariaDB-/PostgreSQL-Parität im definierten Umfang; reproduzierbare Mini-ERP-Referenz mit unabhängig verifiziertem `zelyra-proof.json`; positive und negative Regression-Gates für endliche verschachtelte Payload-Exhaustivität (einschließlich einzelnem `None`) verbindlich erhalten; zusätzlich die verbindliche Projektinitialisierungs- und Datenbankkonfigurations-Gate im folgenden Abschnitt. |
+
+**1.9.7 Speicher:** Das [gemeinsame Speichermodul](release-plans/1.9.7-storage.de.md)
+hat einen backend-neutralen FileRef-Vertrag, ein streamendes lokales Backend,
+serverseitige Mandantenzuordnung und einen S3-Grundadapter für private
+FileRefs. S3-Versionierungsstatus und Object-Lock-Bucketkonfiguration können
+schreibgeschützt abgefragt werden; Manifest und Inhalt werden auf gemeldete
+Objektversionen festgelegt. Versionsgebundene Retention und Legal-Hold-Bausteine
+setzen Sperren ohne Governance-Bypass und lesen den bestätigten Zustand zurück.
+Ein begrenztes, schreibgeschütztes Auflisten der Versionen einer
+Mandanten-FileRef einschließlich Delete-Markern ist implementiert. Änderung,
+Wiederherstellung und dauerhaftes Löschen von Versionen bleiben offen. FileRef-
+weite Vorschau/Bestätigung, Rollenprüfung, Audit und Abnahme der Anbieter-
+Garantien bleiben ebenfalls offen.
+`zelyra serve` kann ein serverseitiges gemeinsames S3-Konto oder getrennte
+lokale/S3-/SFTP-Konten je Mandant aus einer restriktiv berechtigten TOML-Datei
+auswählen. Rollenprüfung, Audit, Rotation und Deaktivierung dieser Konten
+bleiben offen.
+Ein Regression-Fixture bestätigt, dass lokale FileRef-Manifeste und Dateien aus
+v1.9.6 ohne Migration weiter lesbar sind. Die Abnahme von Produktionsdatenbank-
+Upgrades bleibt offen.
+Lokales Backend und S3 unterstützen begrenzten Metadatenzugriff und
+cursorbasiertes Auflisten. Der S3-In-Memory-Vertragstest und der lokale
+S3Mock-Test der Versionshistorie bestehen; externe S3-Abnahme bleibt offen.
+Ein SFTP-Mandantenadapter unterstützt jetzt FileRef-Transfers mit gepinntem
+Hostschlüssel, Metadaten, Löschen und begrenztem Listing. Weitere
+S3-Abnahmedienste, CI- und
+Produktionsabnahme für SFTP, HTTPS-WebDAV, FTPS, explizites Legacy-FTP und
+optionales `rclone` sind offen. Zur Abnahme gehören Transferstatus, Backup/Restore und Datenschutzanforderungen;
+der verlinkte Plan dokumentiert geprüfte Fähigkeiten und Grenzen.
+
+Das Speicherziel umfasst außerdem Datenschutz durch Voreinstellungen,
+Verschlüsselung/Schlüsselverwaltung, Aufbewahrung/Löschung einschließlich
+Versionen und Restore, Auskunftsexport und dokumentierte Anbieter-/Standortfreigaben.
+Die [Datenschutz-Abnahme](release-plans/1.9.7-storage.de.md) ist offen;
+eine pauschale DSGVO-Konformität wird nicht zugesagt.
+
+Ein erster S3-Routenanteil im Zweig bietet jetzt eine tenant- und
+sessionautorisierte, auditierte FileRef-weite Vorschau und Anwendung von
+Retention/Legal Hold. Der Fingerprint bindet die aufgelisteten Versionen und
+ihren aktuellen Sperrzustand. Live-Abnahme von Provider, Rechten, Auditfehlern
+und Browser bleibt offen, ebenso Löschung, Export, Schlüsselverwaltung,
+Wiederherstellung und Speicherkonten-Lifecycle.
+
+**1.9.7 E-Mail:** Feste HTTPS-Versandadapter für Mailjet v3.1 und Mailchimp
+Transactional v1.4 verwenden nun dieselbe Mandantenkonten-Konfiguration und
+den Public-only-Hosttransport. Anbieterantworten sind begrenzt, Fehlerdetails
+redigiert. Mocktests prüfen unterschiedliche Anbieter für zwei verifizierte
+Mandanten, ohne Anbieter zu kontaktieren. API-Anfragen übertragen außerdem die
+opake Outbox-Ereignis-ID als Mailjet-`CustomID` oder Mandrill-Metadatum zur
+späteren Korrelation; Mocktests prüfen diese Request-Felder. Mandrill besitzt
+eine konfigurierte HTTPS-Callback-Route mit HMAC-Signaturprüfung, genauer
+Tenant-/Konto-/Empfängerzuordnung, idempotenter Wiederholung und payloadfreiem
+Zustellstatus. Die datenbankgestützte HTTP-Abnahme besteht lokal auf MariaDB
+und PostgreSQL, einschließlich ungültiger Signaturen und Ablehnung
+tenantfremder Callbacks. Mailjet-Callbacks bleiben mangels dokumentierter
+Request-Signatur nicht unterstützt. Für Callback-Metadaten gibt es nun einen
+Vorschau-/Bestätigungsbefehl, der nach serverseitiger Empfangszeit löscht; er
+entfernt keine eingereihten Outbox-Nachrichten und setzt keine Standardfrist.
+Zum Anwenden verlangt der Befehl eine unverknüpfte Audit-Tabelle und
+protokolliert Stichtag sowie gelöschte Zeilenzahl atomar. Umfassendere
+Aufbewahrungsregeln bleiben offen. Ein datenbankgestützter HTTP-Abnahmetest
+besteht lokal mit MariaDB 11.4.13 und PostgreSQL 16.15: Er prüft
+mandantenspezifische Rollen und sofortigen Widerruf, Ablehnung vor dem Einreihen,
+die Auswahl zwischen zwei Konten eines Mandanten, ein anderes Konto für einen
+zweiten Mandanten, kontenübergreifende Ablehnung sowie Mandanten- und Konto-ID
+angenommener Outbox-Einträge. Die eingebaute API
+`GET /__zelyra/mail/delivery` verlangt den verifizierten Tenant,
+`mail.delivery.view` und eine konfigurierte Audit-Tabelle. Die begrenzte Antwort
+enthält weder Nachricht-Payload noch Empfängerdaten; erfolgreiche Abrufe werden
+protokolliert. PostgreSQL nutzt wie derzeit unterstützt ein unverknüpftes Audit.
+Die erweiterte Prüfung zu Tenant-Rechten, Isolation und Audit
+besteht lokal mit MariaDB 11.4.13 und PostgreSQL 16.15; die erneute PR-CI läuft
+noch aus. Die separate Route `POST /__zelyra/mail/delivery/{event_id}/retry`
+verlangt `mail.delivery.retry`; Live-Abnahmen auf beiden Datenbanken prüfen
+Audit, sofortige Rechteprüfung, Tenant-Isolation und Wiederholungen ausschließlich
+erschöpfter Ereignisse. Echte Anbieterabnahme, Mailjet-Callbacks, Aufbewahrung
+der Callback-Ereignisse, grafische Verwaltung und breite Abnahme bleiben offen;
+siehe
+[E-Mail-Umfang](release-plans/1.9.7-email.de.md).
+
+**1.9.7 globale CLI-Rollen:** Globale NULL-Vergaben sind von lokalen
+Zuordnungen getrennt, auf MariaDB/PostgreSQL geprüft und pro Zieltabelle bis
+zum Commit serialisiert. Livefälle decken acht parallele Prozesse, gemeinsame
+Ziele verschiedener Projektzuordnungen und Audit-Rollback ab. Fehler/Panic/
+Budgetablauf lösen Rollback und Sperrfreigabe aus; siehe [CLI-Konfiguration](auth-role-cli.de.md).
+CLI-Rollen- und Rollenrechte-Entzüge schützen jetzt den letzten globalen
+Administrator und jeden zuvor vorhandenen Mandantenadmin; ein gültiger Ersatz
+erlaubt den Entzug. Produktionsdaten-Upgrades und Lastmessung bleiben offen.
+
+**1.9.7 globale Rollen-Webaktionen:** Grant/Revoke von Rollen und Rollenrechten
+prüfen Sitzung und globales Adminrecht in der Schreibtransaktion erneut, erhalten
+lokale Einträge und serialisieren pro Zieltabelle mit der CLI. HTTP-Livefälle
+auf MariaDB/PostgreSQL prüfen Entzug, veraltetes Modell und Audit-Rollback.
+Rollen-/Rechteentzüge schützen jetzt den letzten aktiven globalen Admin anhand
+des Endzustands. Globale Konto-, Sitzungs- und Mitgliedschafts-Grants werden
+jetzt in der Schreibtransaktion erneut autorisiert; Kontodeaktivierung schützt
+den letzten globalen Admin. Globale Rollenentzüge und Kontodeaktivierung
+prüfen auch den Mandantenadmin-Endzustand. Die Betreiber-CLI verwendet für
+Rollenentzüge dieselben Endzustandsprüfungen.
+
+**1.9.7 Mandantenadmin-Endzustand:** Rollen-, Rollenrechte- und
+Mitgliedschaftsentzug prüfen nach der Änderung aktive Konten/Mitgliedschaften
+und direkte wie rollenbasierte Adminrechte in derselben Transaktion.
+MariaDB-/PostgreSQL-Fälle decken Ersatzrecht, zweite Rolle, inaktives Backup,
+globalen Rollenentzug, Kontodeaktivierung und Betreiber-CLI-Entzüge ab.
+
+**1.9.7 Mandantenadmin-Transaktionen:** Sitzung, Rechte und Mandantenzugang
+werden im Schreibpfad erneut unter Sperren geprüft; Rollenvergabe prüft auch
+Zielmitgliedschaft und Rolle. MariaDB-/PostgreSQL-Livefälle belegen Ablehnung
+nach Entzug, gemeinsamen Audit-Rollback und echte Lock-Waits. Das native
+[Beispiel und die Konfiguration](tenant-administration.de.md) sind dokumentiert.
+Produktions-Upgrade, Lastmessung bei großen Konto-/Mandantenbeständen und breite
+HTTP-/Browser-Abnahme bleiben offen.
+
+**1.9.7 Rechteabfrage:** Der gemeinsame Query-Builder ist mit einer isolierten
+MariaDB für globale/lokale Rechte, gleichnamige Rollen zweier Mandanten und
+Rechteentzug geprüft und in die CI aufgenommen. Die kritischen Web- und
+Betreiber-Schreibpfade prüfen Autorisierung und Admin-Endzustand transaktional.
+
+**1.9.7 Arbeitsstand:** Die Schema-Prüfung für Rechtetabellen (`E-AUTH-043`)
+ist implementiert und durch positive sowie negative CLI-Tests abgesichert.
+Globale Konto-, Sitzungs-, Mitgliedschafts- und Rollenänderungen sowie der
+letzte globale/Mandantenadmin sind im Web- und Betreiberpfad transaktional
+geschützt. Produktions-Upgrade, Sperr-Lastmessung und breite HTTP-/Browser-
+Abnahme bleiben offen. Das gemeinsame [E-Mail-Modul](release-plans/1.9.7-email.de.md)
+ist auf SMTP, Relays, mandantengebundene Versandkonten, Vorlagen, Anhänge und
+Versandstatus ausgelegt. Die bestehende Outbox akzeptiert nun auch begrenzte,
+validierte `.ics`-Anhänge neben gerenderten PDFs. Mandantenauswahl,
+Provider-API-Adapter und die tenant-autorisierte, auditierte
+Versandübersicht-API und der berechtigungsgeschützte Retry erschöpfter
+Mail-Ereignisse sind umgesetzt. Signierte Anbieterereignisse und eine grafische
+Verwaltungsoberfläche bleiben offen.
+
+**1.9.7 Kalender:** Der Compiler prüft verschachtelte `calendar`-Bindungen,
+Mandanten- und Ressourcenidentität, UTC-Zeitfelder und belegende Zustände.
+Typisierte Hilfen lösen lokale Zeiten mit expliziter IANA-Zeitzone/DST-Strategie
+auf, expandieren wiederkehrende Wochenregeln und Datums-Ausnahmen, berechnen
+Freifenster und gewichtete Kapazitäten, sperren Ressourcen/Ereignisse und
+rendern begrenztes iCalendar. Das ausführbare Buchungsbeispiel speichert Pläne
+und Kapazitäten und verbindet Buchung, Idempotenz, Stornierung,
+ressourcenübergreifende Umbuchung, Bestätigungs-/Storno-/Änderungsmails sowie
+eine Erinnerungsaufgabe in MariaDB-/PostgreSQL-Transaktionen. Live-Tests prüfen
+Nebenläufigkeit, Rollback, Retry, Mandantenisolation, gewichtete Kapazität,
+Wiederholungen, Ausnahmen und DST-Verhalten auf beiden Backends.
+
+Authentifizierte serverseitige Monats-/Wochen-/Tages-/Listen-/Druckansichten und
+ein mandantenauditierter iCalendar-Export sind vorhanden. Optionale öffentliche
+Token-Endpunkte bieten Buchung, Stornierung, Umbuchung und begrenzte Feeds.
+Eine optionale serverseitige Aktionsseite bietet für Buchungen einen
+Zeitzonen-basierten Slot-Picker sowie Formulare für Stornierung und Umbuchung.
+Die tokengebundene Slot-API wertet Wochenpläne, Datums-Ausnahmen, manuelle
+Fenster und gewichtete Belegung aus; die Buchung prüft unter Sperre erneut.
+Feed-Tokens sind gehasht, widerrufbar und als kurze Abruf-Tokens oder
+30-Tage-Abonnement-Tokens verfügbar. Der direkte GET-Feed nutzt opake Event-UIDs,
+`no-store`/`no-referrer` und enthält keine Kundendaten. Chromium prüft die
+öffentlichen HTTP-Routen auf beiden Datenbanken, einschließlich direktem
+Feed-Download und alle drei Aktionsformulare. Buchungen verwenden lokale
+Slot-Vorschläge; Umbuchungen behalten die UTC-Eingabe.
+
+Eine authentifizierte Verwaltung von Wochenregeln und Datums-Ausnahmen nutzt
+jetzt `calendar.manage`, verifizierten Sitzungsmandanten und Betreiber-ID sowie
+transaktionales Plan-Audit. Chromium-/Serverabnahme deckt die Oberfläche auf
+MariaDB und PostgreSQL ab, einschließlich verweigerter Berechtigungen,
+Mandantenisolation, Konfliktregeln und Audit-Rollback. Bestätigung, Storno,
+Änderung und Erinnerung verwenden die projektdefinierte typisierte View
+`BookingNotificationMail`, deren HTML im Quelltext anpassbar ist; der Renderer
+entfernt den leeren Content-Slot. Das Kalender-Gate 1.9.7 umfasst die im [Releaseplan](release-plans/1.9.7-calendar.de.md)
+aufgeführten, live geprüften Beispielpfade. Die Laufzeit hat begrenzte
+einmalige Provider-Schreibadapter, aber keinen dauerhaften Provider-Worker.
+Gemäß Umfangsänderung vom 05.12.2026 sind Synchronisierung, Retries, Abgleich
+und Audit durch einen Worker Folgearbeit außerhalb von 1.9.7. Eine authentifizierte
+Verwaltung gibt Buchungs-, Storno-, Umbuchungs- und Feed-Tokens aus und widerruft
+sie mit transaktionalem Betreiber-Audit. Die Laufzeit enthält begrenzte
+Provider-Schreibadapter, aber keinen Provider-Worker. Die übrigen lokalen
+Tokenverwaltungsaufgaben des Beispiels authentifizieren keinen Betreiber. Siehe
+den [Kalenderplan](release-plans/1.9.7-calendar.de.md).
 
 ### Zusätzliche verbindliche 2.0.0-Gate: Projektinitialisierung & Datenbankkonfiguration
 
@@ -2707,3 +2885,140 @@ auf dem Merge-Commit bestanden. Das Release enthält geprüfte Linux- und
 Windows-Artefakte, SHA-256-Dateien, SPDX-SBOMs und Attestierungen.
 
 - 🧪 Lokale unveröffentlichte Korrektur: Typisierte CRUD-Guards übernehmen explizite Aktions-Capabilities; Regression prüft deklarierte und fehlende Datenbank-Leserechte. HTTP-Suite mit temporärer MariaDB für inaktive/archivierte Artikel bestanden (409, unveränderte Summen).
+
+**1.9.7 Lieferprüfung:** Der festgelegte Umfang hat jetzt verbindliche zweisprachige Release-Gates. Bestehende grüne CI belegt keinen Abschluss von Speicher, E-Mail, Kalender, SQL oder Diagnosen. Die Release-Prüfung weist fehlende, offene oder erlassene Umfangs-Gates zurück.
+
+**1.9.7 SQL-Set-Abfragen:** Top-Level-`UNION`/`UNION ALL` einschließlich nichtrekursiver CTEs prüfen Tenant-Filter und nominale Parameteridentität jetzt separat in jedem Zweig. Spaltenaliase, Parametertypen und Tableview-Projektionsprüfungen bleiben je Zweig getrennt. Öffentliche Datensatz-Token-Abfragen weisen Set-Operationen weiter zurück; parenthesierte Sets, Unterabfragen und `INTERSECT`/`EXCEPT` bleiben ununterstützt.
+
+**1.9.7 Diagnosesprache und Katalog:** Die CLI akzeptiert global `--error-language en|de`; ungültige, fehlende oder mehrfache Angaben werden mit `E-CLI-002` abgewiesen (ungültige Eingaben werden nicht ins Terminal gespiegelt). Der geprüfte zweisprachige Katalog deckt `E-IO-001`, `E-LEX-001`, `E-PARSE-001`, `E-NAME-001`, `E-TYPE-001`, `E-CAP-001`, `E-PRIVACY-001`, `E-TENANT-003`, `E-SQL-004`, `E-RUNTIME-001` und `E-BUSINESS-014` inklusive evidenzbasierter Lösungshinweise (`Solution:`/`Lösung:` und JSON-`remedy`) ab; unbekannte Meldungen bleiben unverändert und ohne spekulative Empfehlung. JSON-Codes, Dateien und Quellspannen sind sprachunabhängig, und die Laufzeitdiagnose `E-RUNTIME-001: division by zero` ist über `ast`, `mir` und `bytecode` in beiden Sprachen gleichwertig geprüft. Die dynamische Vier-Augen-Selbstfreigabe meldet `E-BUSINESS-014` lokalisiert in Formularen und als strukturierten 422-JSON-Umschlag (`code`, `message`, `field`, `remedy`). Damit ist das `diagnostics`-Release-Gate abgeschlossen.
+
+**1.9.7 PostgreSQL-Mail-Outbox (Folgeänderung):** Laufzeit-`mail_queue` und
+Operator-Outbox-CLI verwenden jetzt den PostgreSQL-Pfad des gemeinsamen
+Datenbank-Backends. Ein ignorierter Live-CLI-Integrationstest und ein CI-Job
+prüfen explizites Setup, transaktionale Einreihung durch ein Zelyra-Programm
+und JSON-Inspektion in einer PostgreSQL-Wegwerfdatenbank. Der bestehende
+PostgreSQL-Outbox-Test deckt Worker-Wiederholung und Recovery ab; auch der
+vollständige lokale TLS-SMTP-Sink-Ablauf einschließlich zugestelltem `.ics`-
+Anhang läuft gegen MariaDB und PostgreSQL. Das umfassendere E-Mail-Gate bleibt
+offen.
+
+**1.9.7 öffentlicher HTTPS-Transport:** Der System-Connector bestand einen
+Live-Aufruf von `https://example.com/` mit geprüftem TLS und DNS-Pinning auf
+öffentliche Adressen. CI führt denselben Integrationstest aus; deterministische
+Negativtests decken unsichere URL-Formen, DNS-Antworten, Adressbereiche und
+Redirects ab. Das Netzwerk-Release-Gate ist abgehakt.
+
+**1.9.7 Kalender-Benachrichtigung (Teilumfang):** Das ausführbare
+Buchungsbeispiel verwendet für Bestätigung, Storno, Änderung und Erinnerung
+die projektdefinierte typisierte View `BookingNotificationMail`. Anwendungen
+können deren escaped HTML im Quelltext anpassen; die Runtime entfernt den
+leeren Content-Slot. Live-Abnahmen auf MariaDB und PostgreSQL prüfen Rendering,
+keine Duplikat-Mail beim Idempotenz-Retry und Rollback der Outbox-Einträge
+zusammen mit der Fachtransaktion. Erinnerungen müssen Betreiber oder externer
+Scheduler ausdrücklich starten. Vollständige Providersynchronisierung und
+Provider-Worker sind gemäß Beschluss vom 05.12.2026 auf nach 1.9.7 verschoben;
+siehe Kalenderkorrekturen unten.
+
+**1.9.7 Speicher-Lebenszyklus (`storage-lifecycle`):** Mandantenkonten
+unterstützen `provider_label`, `location`, `operator`, `quota_bytes` und
+`active` samt Vorlagen für Wasabi S3, Google Drive und Microsoft OneDrive.
+Geschützte HTTP-Routen (`/__zelyra/storage/account`, `/status` und
+`/versions/restore`), die persistente Transfertabelle `_zelyra_storage_transfers`
+samt `zelyra files transfers setup|list|recover` sowie S3-Versionswiederherstellung
+ohne Object-Lock-Bypass sind auf MariaDB und PostgreSQL abgenommen.
+
+**1.9.7 Datenschutz und Aufbewahrung (`privacy-retention`):** Persistente
+Ledger-Tabellen (`_zelyra_privacy_file_subjects`,
+`_zelyra_privacy_erasure_tombstones`, `_zelyra_privacy_keys` via
+`zelyra privacy setup-ledger`), tenant-/auditgeschützte Endpunkte
+(`/__zelyra/privacy/subjects/{subject_id}/export|erase`,
+`/__zelyra/privacy/keys/rotate|revoke`), explizites `502`-Teilfehlerverhalten
+bei Object-Lock-Schreibfehlern sowie Tombstone-durchsetzende
+Backup-Wiederherstellung (`zelyra files restore`) sind auf MariaDB und
+PostgreSQL abgenommen.
+
+**1.9.7 Gemeinsames E-Mail-Modul (`email`):** Auswählbare Mandantenkonten,
+Rollenprüfung, Mailjet-/Mandrill-Adapter-Mocks, signierte Mandrill-Callbacks,
+lokaler TLS-SMTP-Sink mit `.ics`-Anhang, grafische Verwaltungsansicht
+(`GET /__zelyra/mail/delivery/ui`) sowie selektive Outbox-/Callback-Bereinigung
+(`zelyra outbox prune-retention`) sind auf MariaDB und PostgreSQL abgenommen.
+
+**1.9.7 Kalenderkorrekturen:** Das Buchungsbeispiel bindet die Kundenadresse an
+den Idempotenz-Hash. Monatszahlen verwenden die deklarierten belegenden Zustände;
+Ereignisse über Tagesgrenzen zeigen Datumsangaben. Bestehende Beispiel-Hashes
+erfordern eine Upgrade-Betrachtung; Anbietersynchronisierung bleibt offen.
+Chromium prüft authentifizierte Ansichten ohne JavaScript, öffentliche JSON-
+Routen sowie Buchungs-, Storno- und Umbuchungsformulare auf beiden Datenbanken.
+Das Buchungsformular bietet jetzt lokale Terminvorschläge; Umbuchungen
+verwenden weiterhin manuelle UTC-Eingaben.
+
+Das Kalenderbeispiel akzeptiert über `queue_booking_reminders_with_message`
+auch vom Aufrufer gelieferte Betreff- und Erinnerungstexte; ein Vorlageneditor
+ist damit nicht enthalten.
+
+Authentifizierte Kalenderansichten exportieren ihren Zeitraum mit `format=ical`;
+der Export nutzt Mandantenrechte und Audit, lässt Kundendaten weg und ersetzt
+nicht den optionalen tokengebundenen öffentlichen Feed oder die Anbietersynchronisierung.
+
+Das Kalenderbeispiel kann mandantengebundene Wochenregeln unter derselben
+Ressourcensperre wie Buchungen anlegen und deaktivieren. Die aufrufende
+Anwendung muss Administratorrechte und Audit durchsetzen; HTTP/UI bleiben offen.
+Datums-Ausnahmen ersetzt das Beispiel ebenfalls atomar unter derselben Sperre;
+eine leere Fensterliste schließt den Tag, bestehende Buchungen bleiben erhalten.
+Ausnahmen können entfernt werden, damit wieder die Wochenregeln gelten.
+Das Beispiel enthält Token-Bausteine für geprüfte Mandanten: Hashspeicherung,
+15 Minuten Gültigkeit, Widerruf und einmalige transaktionale Buchung.
+Ein optionaler öffentlicher Buchungsendpunkt löst den Mandanten aus dem Hash
+auf und prüft Verbrauch, Buchung und Audit in einer Transaktion auf MariaDB
+und PostgreSQL. Separate Stornotoken-Bausteine für geprüfte Mandanten binden
+eine Buchung und verbrauchen das Token atomar mit Stornierung, Audit und Outbox.
+Betreiber können Stornotokens lokal ausgeben, auflisten und per ID widerrufen;
+die lokalen Befehle authentifizieren den Betreiber nicht. Eine serverseitige
+Aktionsseite bietet nun eine tokengebundene Terminauswahl für Buchungen sowie
+Storno- und Umbuchungsformulare. Ausgabe und Widerruf aller Tokenfamilien sind
+authentifiziert und auditiert. Umbuchungen verwenden
+weiter manuelle UTC-Eingaben. Direkte
+Feed-Abonnements nutzen eine GET-URL
+mit einem separat ausgegebenen, widerrufbaren 30-Tage-Token.
+Der [Anbieteradapter](calendar-provider.de.md) bietet Embedding-Aufrufern
+begrenzte Google-/Microsoft-Terminanlage und bedingte Google-Änderungen mit
+Mock-Host-Abnahme. Ein vollständiger synchronisierender, auditierter Worker fehlt.
+
+Ein unabhängig aktivierbarer öffentlicher Stornierungsendpunkt löst eine Buchung
+aus einem einmaligen Token auf und committet Stornierung, Tokenverbrauch und
+Audit gemeinsam. Die Aktionsseite bietet nun ein Stornoformular; direkte
+Feed-Abonnements sind über den GET-Feed-Endpunkt verfügbar.
+
+Umbuchungstokens für geprüfte Mandanten binden eine Buchung und verbrauchen das
+Token gemeinsam mit geprüfter Umbuchung, Audit und Outbox. Lokale Befehle
+geben Tokens aus, listen sie auf und widerrufen sie; die Aktionsseite bietet
+nun ein Umbuchungsformular.
+
+Umbuchungstokens binden nun die Ressource bei der Ausgabe und lehnen geänderte
+Ressourcen ab; ältere unveröffentlichte Beispielschemata brauchen eine geprüfte
+Migration.
+
+Ein unabhängig aktivierbarer öffentlicher Endpunkt erlaubt zeitliche Umbuchung
+auf die im Einmal-Token gebundene Ressource; Mandanten-, Buchungs- und
+Ressourcen-IDs werden serverseitig ermittelt. Umbuchungen verwenden weiterhin
+manuell eingegebene UTC-Werte. Buchungen bieten tokengebundene freie Vorschläge
+in der Raumzeitzone; vollständige Anbietersynchronisierung bleibt offen.
+
+Feed-Token-Betreiberbausteine geben ressourcengebundene Tokens mit
+Hashspeicherung, 15 Minuten Ablauf für einzelne Abrufe und auditiertem Widerruf
+aus. Eine separate Betreiberaufgabe gibt 30-Tage-Abonnement-Tokens aus. Die
+GET-URL wird auditiert, ist widerrufbar und begrenzt; sie enthält keine
+Kundendaten. Bearer in Query-URLs müssen geschützt und Request-Ziel-Logs
+deaktiviert werden.
+
+Optionale token-authentifizierte POST- und GET-Routen liefern einen begrenzten,
+auditierten iCalendar-Feed einer Ressource ohne Kundendaten. Das 15-Minuten-
+Token gilt für Einzelabrufe; das separate 30-Tage-Token für Abonnements.
+
+Die direkte authentifizierte Kalendernavigation akzeptiert eng geprüfte Fetch
+Metadata für Aufrufe auf oberster Ebene; fremde und schreibende Anfragen bleiben
+geschützt. Chromium prüft Ansichten, Druck und Mandantentrennung ohne JavaScript
+auf beiden Datenbanken und öffentliche Buchungs-, Umbuchungs-, Stornierungs-
+und Feed-Anfragen in einem echten Browser. Zusätzlich übermittelt Chromium alle
+drei öffentlichen Aktionsformulare auf beiden Datenbanken; Buchungen prüfen
+Slot-Auswahl und das Verwerfen alter Vorschläge nach einer Änderung.

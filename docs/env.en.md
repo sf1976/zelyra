@@ -20,6 +20,56 @@ process environment → .env → zelyra.toml → safe defaults
 
 Secrets are never printed by `zelyra config`.
 
+## Optional public calendar booking (1.9.7 working branch)
+
+`[calendar] public_booking` in `zelyra.toml` is a boolean, defaults to `false`,
+and has no environment override. It affects `zelyra check` and `zelyra serve`.
+Setting it to `true` enables an unauthenticated bearer-token booking endpoint
+for the native booking example's checked schema and handler; it requires the
+`web` and `api` features and the example's `Database`, `Email`, `Clock`, and
+`Random` capabilities. Invalid types, missing contract fields, disabled
+features or incompatible schema/handler signatures fail closed. The project
+owner must review the handler's behavior; the signature check is not a proof.
+This is a security-sensitive
+operator choice; the token itself is a secret and must not be stored in this
+setting. The project owner controls issuance, permissions and transport.
+See the [booking guide](calendar-booking.en.md#optional-public-booking-endpoint)
+for the body format, tenant binding, audit limits, TLS, rate limits and tests.
+
+
+`[calendar] public_cancellation` is an independent boolean switch, defaults to
+`false`, has no environment override, and affects `zelyra check` and `zelyra
+serve`. It enables `POST /__zelyra/calendar/cancel` for the native booking
+example contract, requiring `web`, `api`, Database, Email and Clock. This is a
+security-sensitive operator decision: the handler and transport must be reviewed
+and bearer tokens kept secret. See the [booking guide](calendar-booking.en.md#optional-public-cancellation)
+for request format, tenant binding, limits and tests.
+
+`[calendar] public_rescheduling` independently enables
+`POST /__zelyra/calendar/reschedule`. It defaults to `false`, has no environment
+override and affects `zelyra check` and `zelyra serve`. The native example
+contract, `web`, `api`, Database, Email and Clock are required. This is a
+security-sensitive operator choice: review the handler and protect bearer
+tokens and transport. See the [booking guide](calendar-booking.en.md#optional-public-rescheduling).
+
+`[calendar] public_feed` independently enables `POST /__zelyra/calendar/feed`. It is a boolean, defaults to `false`, has no
+environment override, and affects `zelyra check` and `zelyra serve`. It
+requires the native example contract, `web`, `api` and database read/write
+capabilities. This security-sensitive switch exposes resource occupancy to
+feed-token holders; protect tokens and transport. See the [booking guide](calendar-booking.en.md#optional-public-feed).
+
+`ZELYRA_CALENDAR_BROWSER_E2E` is a test-only process environment flag. It
+defaults to disabled; exactly `1` enables the optional Chromium check inside
+the ignored live calendar-view test. It contains no secret, does not alter
+production commands, and requires the disposable test database and the locked
+`editor` Playwright dependencies. CI sets it for both database backends.
+
+`ZELYRA_CALENDAR_PUBLIC_BROWSER_E2E` is a separate test-only process flag. It
+defaults to disabled; exactly `1` enables Chromium requests to the public
+booking, rescheduling, feed, and cancellation routes in the ignored live
+calendar integration test. Tokens are piped to the test process and sent only
+in JSON request bodies. CI sets it for both database backends.
+
 ## Project-wide CLI `.env` support
 
 `zelyra init` creates a protected, initially empty `.env`, a placeholder-only
@@ -235,20 +285,31 @@ automatically.
 
 ## Application email in 0.9.5
 
-The Zelyra email API uses the same SMTP variables as password recovery. Set
-`[capabilities].email = true` as well, and add the exact SMTP host to
-`[network].allowed_hosts`. The 0.9.5 mail outbox supports MariaDB and must be
-created explicitly with `zelyra outbox setup main.zyl`.
+The Zelyra email API uses the SMTP variables below for SMTP and supports
+server-owned SMTP, Mailjet, or Mailchimp Transactional accounts through the
+private tenant account file. Set `[capabilities].email = true` as well, and add
+the exact SMTP or provider host to `[network].allowed_hosts`. The 0.9.5 mail outbox supports MariaDB, MySQL, and
+PostgreSQL and must be created explicitly with
+`zelyra outbox setup main.zyl`.
+`ZELYRA_MAIL_ACCOUNTS_FILE` applies only to application email; password
+recovery continues to use the individual SMTP variables.
 
 | Variable | Default | Use and security classification |
 |---|---:|---|
-| `ZELYRA_SMTP_HOST` | none | Required SMTP host for delivery. |
+| `ZELYRA_MAIL_ACCOUNTS_FILE` | none | Optional path to a private TOML file with server-owned SMTP or API accounts per tenant. Application email only; disables `ZELYRA_SMTP_*`. Regular non-symlink file, mode `0600` or stricter, at most 64 KiB. |
+| `ZELYRA_SMTP_HOST` | none | Required SMTP host when no tenant account file is set. |
 | `ZELYRA_SMTP_PORT` | `465` / `587` / `25` | Port for `implicit_tls` / `starttls` / `local_plaintext`; plaintext is limited to loopback without authentication. |
 | `ZELYRA_SMTP_SECURITY` | `implicit_tls` | `implicit_tls`, `starttls`, or `local_plaintext`; TLS failure never falls back to plaintext. |
-| `ZELYRA_SMTP_FROM` | none | Required sender address. |
+| `ZELYRA_SMTP_FROM` | none | Required sender address when no tenant account file is set. |
 | `ZELYRA_SMTP_USERNAME` | none | Optional SMTP user; must be set together with the password. Secret. |
 | `ZELYRA_SMTP_PASSWORD` | none | SMTP password. Secret; never print or commit it. |
 | `ZELYRA_SMTP_CA_CERT` | none | Optional PEM root certificate, relative to the project or absolute; regular non-symlink file up to 128 KiB. Public trust material; hostname checks remain enabled. |
+
+See the [email configuration](mail.en.md#tenant-bound-smtp-accounts) for the
+TOML schema, provider-specific credentials, tenant binding, examples, and
+Compose paths. API providers use fixed HTTPS endpoints and require the exact
+provider host in the project network allow-list. Keep the secret-bearing file
+outside version control.
 
 Set up the table and explicitly run a delivery worker:
 
@@ -258,9 +319,218 @@ zelyra outbox run main.zyl --handler zelyra.mail.send=deliver_mail --once
 ```
 
 `mail_queue` writes the message to the outbox inside a database transaction.
-The worker later sends it over SMTP. Delivery is at least once and may produce
+The worker later sends it over the configured SMTP relay or fixed provider API.
+Delivery is at least once and may produce
 duplicates. Configuration and a complete example are in
 [`mail.en.md`](mail.en.md).
+
+## Private FileRef storage in 1.9.7
+
+`zelyra serve` uses private local storage under `storage/zelyra` by default.
+Optionally, configure one S3-compatible storage account shared by all tenants.
+The server separates objects with fixed tenant and FileRef namespaces.
+Application requests cannot select an account, endpoint or bucket. Operators
+can instead configure separate local or S3 accounts per tenant. Selection uses
+only the server-authenticated tenant ID; an unmapped tenant has no fallback to
+a global account. The config file does not grant management permissions and is
+not yet connected to a role/audit interface.
+
+```dotenv
+ZELYRA_STORAGE_BACKEND=s3
+ZELYRA_STORAGE_S3_ENDPOINT=https://s3.eu-central-1.amazonaws.com
+ZELYRA_STORAGE_S3_REGION=eu-central-1
+ZELYRA_STORAGE_S3_BUCKET=company-private-files
+ZELYRA_STORAGE_S3_ACCESS_KEY_ID=replace-with-server-secret
+ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY=replace-with-server-secret
+# Optional: defaults are shown.
+ZELYRA_STORAGE_S3_PREFIX=zelyra
+ZELYRA_STORAGE_S3_ALLOW_PRIVATE_ENDPOINT=false
+ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP=false
+# ZELYRA_STORAGE_S3_CA_CERT=/run/secrets/s3-ca.pem
+```
+
+| Variable | Default and allowed values | Classification and effect |
+|---|---|---|
+| `ZELYRA_STORAGE_BACKEND` | `local` (default), `s3`, or `tenant_accounts` | Operator setting for `zelyra serve` and the managed service. Unknown values fail startup. `tenant_accounts` requires the file below. |
+| `ZELYRA_STORAGE_ACCOUNTS_FILE` | Required for `tenant_accounts`; TOML file path | Operator file, at most 64 KiB, regular file without symlinks. Unix permissions must be `0600` or stricter. Relative paths start at the project directory. TOML errors never print file contents. |
+| `ZELYRA_STORAGE_S3_ENDPOINT` | Required for `s3`; HTTPS URL | No path, URL credentials, query or fragment. Private IP addresses require the explicit opt-in below. |
+| `ZELYRA_STORAGE_S3_REGION` | Required for `s3`; ASCII letters, digits and `-` | Not a secret. Region expected by the S3 service. |
+| `ZELYRA_STORAGE_S3_BUCKET` | Required for `s3`; 3–63 lowercase letters, digits, `.` and `-` | Not a secret. Cannot start/end with `.` or `-` or contain `..`. |
+| `ZELYRA_STORAGE_S3_ACCESS_KEY_ID` | Required for `s3` | Operator secret. Keep it in ignored `.env`, the process environment or a secret store. |
+| `ZELYRA_STORAGE_S3_SECRET_ACCESS_KEY` | Required for `s3` | High-sensitivity operator secret; never commit or print it. Debug output redacts credentials. |
+| `ZELYRA_STORAGE_S3_PREFIX` | Defaults to `zelyra`; non-empty path segments of ASCII letters, digits, `-`, `_` | Not a secret. `.` and `..` segments are rejected. |
+| `ZELYRA_STORAGE_S3_ALLOW_PRIVATE_ENDPOINT` | Boolean `true`/`false`; defaults to `false` | Enable only for an approved private, ULA or loopback endpoint. Link-local, unspecified and multicast addresses remain blocked. |
+| `ZELYRA_STORAGE_S3_ALLOW_LOCAL_HTTP` | Boolean `true`/`false`; defaults to `false` | Plain HTTP only for test endpoints whose DNS answers are all loopback addresses. |
+| `ZELYRA_STORAGE_S3_CA_CERT` | Optional PEM file path; at most 64 KiB | Trust material, not a secret. Relative paths start at the project directory. For Compose, mount it read-only into the container. TLS certificate and hostname checks remain enabled. |
+
+The file supports at most 1,000 unique tenant accounts. Unknown keys, duplicate
+tenant IDs, and missing required values fail startup. Local `root` and
+`ca_certificate` paths can be project-relative; SFTP `root` must be absolute.
+An S3 account
+uses the same endpoint, bucket, TLS and DNS rules as shared S3 configuration.
+Parse errors do not include TOML values. The read buffer and parsed keys are
+zeroized after use; active S3 and SFTP backends retain only credentials needed
+for requests.
+
+For AWS, the S3 policy should allow only the data actions the deployment needs.
+Before logical deletion, Zelyra checks `s3:GetBucketObjectLockConfiguration`.
+When Object Lock is enabled, deletion also requires `s3:GetBucketVersioning`,
+`s3:GetObjectRetention` and `s3:GetObjectLegalHold` for the affected versions.
+Deletion fails closed if any status is denied or unsupported. Low-level lock
+changes require `s3:PutObjectRetention` and `s3:PutObjectLegalHold`; a
+role-authorized and audited FileRef management workflow is still open. See the
+AWS [Object Lock permissions guide](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock-managing.html)
+and the [S3 IAM actions reference](https://docs.aws.amazon.com/service-authorization/latest/reference/list_s3.html).
+
+| TOML key | Allowed values and meaning |
+| --- | --- |
+| `accounts` | Required list with 1 to 1,000 entries. |
+| `tenant_id` | Non-negative integer, unique within the file; maps to the authenticated tenant. |
+| `backend` | `local`, `s3`, `sftp`, `webdav` or `ftps`; unknown values fail startup. |
+| `root` | Required for `local`, `sftp`, `webdav` and `ftps`; a dedicated project-relative or absolute local directory, or an absolute safe remote root. The project root and its parents are rejected for local storage. Existing local directories must already be `0700` or stricter. Forbidden for `s3`. |
+| `endpoint`, `region`, `bucket` | Required for `s3`; same validation and DNS rules as the shared S3 backend. |
+| `access_key_id`, `secret_access_key` | Required for `s3`; operator secrets. |
+| `prefix` | Optional S3 object prefix; defaults to `zelyra`. |
+| `allow_private_endpoint`, `allow_local_http` | Optional booleans; both default to `false`. HTTP remains limited to loopback test endpoints. |
+| `ca_certificate` | Optional PEM file path, project-relative or absolute, up to 64 KiB. |
+| `sftp_host`, `sftp_port`, `sftp_username`, `sftp_password` | Required for `sftp`; server-owned endpoint and credentials. |
+| `sftp_host_key_sha256` | Required for `sftp`; verified SHA-256 SSH host-key fingerprint. DNS is pinned at setup; there is no unverified fallback. |
+| `webdav_endpoint`, `webdav_username`, `webdav_password` | Required for `webdav`; operator-owned endpoint and credentials. HTTPS is required in production, redirects are disabled, and DNS answers are pinned during setup. |
+| `webdav_allow_local_http` | Optional, defaults to `false`; only permits HTTP when every resolved address is loopback. For local acceptance services only. |
+| `ftps_host`, `ftps_port`, `ftps_username`, `ftps_password` | Required for `ftps`; explicit FTPS with mandatory TLS certificate verification, server-owned endpoint and credentials. DNS is pinned at setup; passive data connections must use the pinned host addresses. |
+| `ftps_ca_certificate` | Optional PEM bundle path, project-relative or absolute, up to 64 KiB; adds private trust roots for self-hosted FTPS certificates. |
+| `ZELYRA_STORAGE_ALLOW_INSECURE_FTP` | Boolean; default `false`; only with `tenant_accounts` | Explicit operator opt-in for legacy FTP. Credentials and file bytes are sent without encryption. Use only on a trusted isolated network; prefer FTPS/SFTP/WebDAV. |
+| `ftp_host`, `ftp_port`, `ftp_username`, `ftp_password` | Required for `ftp`; only loaded when `ZELYRA_STORAGE_ALLOW_INSECURE_FTP=true` | Operator-owned account; DNS is pinned and passive data connections are restricted to those host addresses. This does not authenticate the server or encrypt transport. |
+| `ZELYRA_STORAGE_RCLONE_ENABLED` | Boolean; default `false`; only with `tenant_accounts` | Explicit process grant. It starts only the configured absolute program with the private remote config, without a shell, with a cleared environment, a fixed timeout and a 100 MiB transfer limit. |
+| `rclone_program`, `rclone_config_file`, `rclone_remote` | Required for `rclone`; `root` is the remote prefix | Fixed absolute executable with safe permissions; private regular config file without a symlink, at most 64 KiB and Unix mode `0600`; remote name is one safe token. Keep credentials only in the config file. |
+
+```toml
+[[accounts]]
+tenant_id = 7
+backend = "s3"
+endpoint = "https://s3.eu-central-1.amazonaws.com"
+region = "eu-central-1"
+bucket = "company-private-files"
+access_key_id = "replace-with-operator-key"
+secret_access_key = "replace-with-operator-secret"
+prefix = "tenant-7"
+allow_private_endpoint = false
+allow_local_http = false
+
+[[accounts]]
+tenant_id = 8
+backend = "local"
+root = "storage/tenant-8"
+
+[[accounts]]
+tenant_id = 9
+backend = "sftp"
+root = "/upload/zelyra"
+sftp_host = "sftp.internal.example"
+sftp_port = 22
+sftp_username = "tenant-nine"
+sftp_password = "replace-with-operator-secret"
+sftp_host_key_sha256 = "SHA256:replace-with-verified-fingerprint"
+
+[[accounts]]
+tenant_id = 10
+backend = "webdav"
+root = "/zelyra/private"
+webdav_endpoint = "https://webdav.internal.example/dav/"
+webdav_username = "tenant-ten"
+webdav_password = "replace-with-operator-secret"
+webdav_allow_local_http = false
+
+[[accounts]]
+tenant_id = 12
+backend = "ftps"
+root = "/zelyra/private"
+ftps_host = "ftps.internal.example"
+ftps_port = 21
+ftps_username = "tenant-twelve"
+ftps_password = "replace-with-operator-secret"
+ftps_ca_certificate = "secrets/ftps-ca.pem"
+
+# Insecure legacy FTP is disabled by default.
+# In an isolated test/legacy environment, also set this in .env:
+# ZELYRA_STORAGE_ALLOW_INSECURE_FTP=true
+# [[accounts]]
+# tenant_id = 13
+# backend = "ftp"
+# root = "/zelyra"
+# ftp_host = "legacy-ftp.internal.example"
+# ftp_port = 21
+# ftp_username = "tenant-thirteen"
+# ftp_password = "replace-with-operator-secret"
+
+# Optional rclone remote, only after explicit operator opt-in:
+# ZELYRA_STORAGE_RCLONE_ENABLED=true
+# [[accounts]]
+# tenant_id = 14
+# backend = "rclone"
+# root = "zelyra"
+# rclone_program = "/usr/bin/rclone"
+# rclone_config_file = "/run/zelyra-secrets/rclone.conf"
+# rclone_remote = "company-private"
+```
+
+`/run/zelyra-secrets/rclone.conf` must be an operator-owned regular file with no
+symlink, at most 64 KiB and Unix mode `0600`. Enter secrets in rclone's obscured
+format using `rclone obscure`. Example for a self-hosted WebDAV remote:
+
+```ini
+[company-private]
+type = webdav
+url = https://webdav.internal.example/dav/
+vendor = other
+user = tenant-account
+pass = <output of rclone obscure>
+```
+
+The remote is fixed by operator configuration. Requests cannot change its name,
+paths or credentials. Zelyra calls the absolute rclone program without a shell
+and with a cleared environment; operations have a five-minute deadline and a
+100 MiB transfer limit. This adapter supports metadata, upload/download, bounded
+listing and deletion; versioning, immutable retention and atomic publication
+are unavailable.
+
+```dotenv
+ZELYRA_STORAGE_BACKEND=tenant_accounts
+ZELYRA_STORAGE_ACCOUNTS_FILE=secrets/storage-accounts.toml
+```
+
+Each entry in `storage-accounts.toml` also accepts optional governance metadata:
+`provider_label` (for example `"wasabi"`, `"gdrive"`, or `"onedrive"`),
+`location`, `operator`, `quota_bytes` (`> 0`), and `active` (default `true`).
+Deactivating an account (`active = false` or via
+`POST /__zelyra/storage/account/status` with `storage.accounts.manage` and audit)
+blocks even existing authenticated sessions immediately. For interrupted remote
+transfers, `zelyra files transfers setup|list|recover` manages `_zelyra_storage_transfers`.
+
+For Compose, place the file in the ignored `./secrets` directory. The generated
+service mounts this directory read-only at `/run/zelyra-secrets` and maps the
+host `ZELYRA_STORAGE_ACCOUNTS_FILE` setting to a fixed in-container path. The
+TOML is never copied into the image or changed by application requests.
+`secrets/*.toml` is excluded from Git and the Docker build context by default;
+the `.example.toml` template contains placeholders only.
+
+The process environment overrides project `.env`. Generated Compose passes
+the variables to the server; `.env`, storage account files and PEM/key files are excluded from the
+build context. DNS is checked at setup and pinned. Proxy environment variables
+are not used. S3 downloads are capped at 100 MiB, streamed to a private
+temporary file, and checked against the hash and metadata before release. The
+HTTP response path still buffers the content; end-to-end streaming to the
+client remains open. For versioned buckets, Zelyra pins each manifest and file
+to the version returned by `HEAD`; the role needs `s3:GetObjectVersion` in
+addition to ordinary object read access. Removing a FileRef sends a regular `DeleteObject` without
+a version ID. In versioned buckets, S3 hides older versions behind a delete
+marker but does not physically erase them. Full version-history erasure is not
+implemented. These settings do not enable bucket versioning or Object Lock.
+Signed backend operations can apply and verify retention/Legal Hold on an exact
+object version, but there is not yet a FileRef-wide confirmation screen or an
+authorized, audited application workflow. Separate storage accounts and GDPR
+workflows are also open. See
+[storage scope and limits](release-plans/1.9.7-storage.en.md).
 
 ## Password recovery
 
@@ -627,6 +897,17 @@ max_stack_depth = 100
 scheduler_job_timeout_seconds = 300
 ```
 
+`[network].allowed_hosts` defaults to an empty list, which blocks outbound HTTP
+requests. Normal entries are exact hostnames or host-and-port values without a
+scheme. The sole entry `allowed_hosts = ["*"]` enables public HTTPS requests
+on port 443 only. The runtime rejects credentials, fragments, local hostnames,
+any private or reserved DNS address, and HTTP redirects; it connects only to
+the DNS addresses it checked. `timeout_ms` is a positive integer (default
+5,000); `max_response_bytes` is a positive integer (default 1,048,576). Both
+limits apply in public mode. This also requires `network = true` under
+`[capabilities]` and `uses Network` on the calling handler. Unknown or mixed
+`"*"` host lists are rejected.
+
 `[runtime].max_steps` is optional and must be a positive integer representable
 on the platform. If unset, AST evaluation through `zelyra run` and regular web
 handlers has no evaluation-step limit; MIR and bytecode CLI runs use their
@@ -739,3 +1020,33 @@ the scheduler: Zelyra also verifies that the systemd unit for this exact
 project is active. Without the marker, or outside that service, `serve` does
 not execute schedules. Affected commands are `zelyra service install|change`
 and `zelyra serve`; the Linux scheduler integration test verifies this gate.
+
+## Tenant administration and persistent sessions (1.9.7)
+
+The [configuration guide](tenant-administration.en.md) explains `auth` source
+declarations, grant/session storage, active membership, global versus local
+grants and HTTP failures in transactional tenant-administration writes. No
+environment switch disables reauthorization. This path requires persistent
+database sessions; process settings and `.env` never replace `auth` table mappings.
+
+The live test uses the existing `ZELYRA_TEST_DATABASE_URL` test variable
+(process environment only, no default, confidential connection data, not a
+production feature). It accepts only database `zelyra_admin197_test`; CI creates
+it separately on MariaDB/PostgreSQL. See test
+`live_admin_mutations_revalidate_session_membership_and_permissions`.
+
+## Global CLI roles and locks (1.9.7)
+
+The [CLI guide](auth-role-cli.en.md) explains the first auth declaration, global
+NULL grants, unchanged local rights and `E-AUTH-044` for non-nullable tenant
+context. Commands support MariaDB/MySQL and PostgreSQL. No setting disables
+scope checks or locks. `ZELYRA_DB_QUERY_TIMEOUT_SECS` (default 30 seconds,
+process environment) also bounds advisory-lock acquisition; existing request
+budgets can be stricter. PostgreSQL uses READ COMMITTED for these CLI writes
+regardless of the server default, without changing ordinary DecisionTransaction
+isolation. Locks require neither extra tables nor a second pool connection.
+
+Live tests use only `zelyra_auth_cli197_test` through the existing process-test
+variable `ZELYRA_TEST_DATABASE_URL` (no default; confidential connection data).
+They cover real CLI processes and transaction cleanup, including
+`ZELYRA_DB_POOL_MAX_SIZE=1`.

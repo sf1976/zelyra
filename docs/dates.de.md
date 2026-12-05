@@ -18,11 +18,111 @@ zulässig. Der proleptische gregorianische Kalender unterstützt die Jahre
 schon. Monat, Tag und Schaltjahr werden geprüft. Außerhalb des Bereichs liefern
 die Rechenfunktionen `Err`; es gibt keine automatische Monatskorrektur.
 
+## Monatsarithmetik im lokalen 1.9.6-Arbeitskandidaten
+
+`date_add_months_result(date, months)` ergänzt Monate als Kalenderarithmetik.
+Der Kalendertag wird auf den letzten gültigen Tag des Zielmonats begrenzt:
+`2026-01-31` plus einen Monat ergibt `2026-02-28`; im Schaltjahr ergibt
+`2024-01-31` plus einen Monat `2024-02-29`. Negative Monatsschritte sind
+zulässig. Ungültige Eingaben und Ergebnisse außerhalb der Jahre 0001 bis 9999
+liefern `Err`. Diese Funktion ist im lokalen 1.9.6-Kandidaten für native
+Vertragsverlängerungen ergänzt; sie ist keine Aussage über das veröffentlichte
+Release.
+
 `Date` benutzt ausschließlich `YYYY-MM-DD`, `Time` ausschließlich `HH:MM:SS`
 von `00:00:00` bis `23:59:59`. Constructoren `date`/`time` und JSON-Eingaben
 prüfen diese Werte. Schaltsekunden, Zeitzonen, Sommerzeit und lokale
 Uhrzeitumrechnung sind nicht implementiert. Kalender-Tagesrechnung ist von
 UTC-Dauerrechnung getrennt.
+
+## Lokale Uhrzeiten im 1.9.7-Arbeitsstand
+
+Der unveröffentlichte Kalenderbaustein ergänzt
+`resolve_local_datetime_result(date, time, zone, policy) -> Result<Timestamp,
+String>`. `zone` ist ein unterstützter IANA-Zeitzonenname, zum Beispiel
+`"Europe/Berlin"`; die Runtime-Zeitzone des Servers wird nie verwendet.
+`"reject"` lehnt doppelte und nicht existierende Ortszeiten ab. Bei einer
+doppelten Uhrzeit wählt `"earlier"` bzw. `"later"` den früheren bzw. späteren
+UTC-Instant. `"next_valid"` rückt eine Uhrzeit in einer Sommerzeitlücke
+minutenweise bis zur ersten gültigen lokalen Minute vor; trifft der Weg auf
+eine doppelte Uhrzeit, liefert die Funktion einen Fehler. Ungültige IANA-Namen,
+Strategien und Zeitwerte liefern ebenfalls `Err`. Das Ergebnis ist ein UTC-
+Timestamp in Millisekunden. Der eingebaute Resolver ist ein Sprachbaustein,
+noch kein vollständiges Kalender-, Wiederholungs- oder Buchungssystem und ist
+vor Veröffentlichung der 1.9.7 noch keine stabile Release-Zusage.
+
+Der Arbeitszweig 1.9.7 ergänzt außerdem
+`calendar_free_windows_result(start, ende, belegt, puffer_vor,
+puffer_nach) -> Result<Tuple<Timestamp, Timestamp>[], String>`. Die Funktion
+nimmt ein nichtleeres halboffenes UTC-Suchintervall und höchstens 100.000
+bereits ausgewählte belegte `(start, ende)`-Intervalle an. Nichtnegative
+Puffer in Millisekunden erweitern die Belegungen; Ergebnisse werden begrenzt,
+sortiert und zusammengeführt. Ungültige oder außerhalb des Zeitbereichs
+liegende Intervalle sowie Pufferüberläufe ergeben `Err`. Die Funktion fragt
+keine Datenbank ab und erzwingt keine Mandanten-, Ressourcen-, Rechte- oder
+Statusfilter: Aufrufende müssen ausschließlich autorisierte Kalenderdaten
+übergeben. Das ist ein gemeinsamer Verfügbarkeitsbaustein, noch keine
+vollständige Kalenderabfrage oder Buchungsoperation.
+
+Kalenderdeklarationen können belegte Intervalle außerdem sicher mit
+`calendar_occupied_intervals("Appointments", tenant_id, resource_id, start,
+ende) -> Tuple<Timestamp, Timestamp>[]` laden. Der Kalendername muss eine
+literale, compilergeprüfte Bindung sein. Die Abfrage bindet immer die
+Mandantenspalte der Ereignistabelle, Ressource, belegende Zustände und die
+halboffene Zeitüberschneidung; alle Werte sind SQL-Parameter. Der Aufrufer
+benötigt `Database(read)` oder eine passende tabellenbeschränkte Leseberechtigung.
+In einer authentifizierten API muss `tenant_id` dem verifizierten
+Session-Mandanten entsprechen. MariaDB/MySQL und PostgreSQL werden unterstützt;
+SQLite wird abgewiesen. Die Abfrage liefert sortierte Ereignisintervalle und
+lehnt Ergebnisse über 100.000 ab. Zusammen mit
+`calendar_free_windows_result` berechnet sie gepufferte freie Zeitfenster.
+Wochenpläne, Ausnahmen, Kapazität, atomare Buchungen und Browseransichten sind
+noch nicht Teil dieser Abfrageoperation.
+
+Für eine transaktionale Reservierungsprüfung gibt es außerdem
+`calendar_reserve_lock_intervals("Appointments", tenant_id, resource_id,
+start, ende)`. Das Builtin ist nur in einem aktiven `transaction { ... }`-
+Block oder einer vom Aufrufer bereitgestellten aktiven Transaktion erlaubt.
+Es sperrt zuerst die mandantengebundene Ressourcenzeile und liest anschließend
+die überlappenden belegenden Termine mit einer aktuellen `FOR UPDATE`-Abfrage.
+Die Sperre bleibt bis zum Ende derselben Transaktion bestehen. Dafür sind
+Leserechte auf Kalender- und Ressourcentabelle sowie Schreibrecht auf die
+Kalendertabelle erforderlich. In einer authentifizierten API muss der
+Mandantenwert dem verifizierten Session-Mandanten entsprechen.
+
+Das Builtin führt selbst keine Konfliktentscheidung und kein INSERT aus. Die
+Anwendung muss Konflikte prüfen und den Termin in derselben Transaktion
+einfügen, bevor sie endet. Es serialisiert Aufrufer, die dieselbe Ressource
+über dieses Builtin reservieren. Bei PostgreSQL wird die Transaktion nur mit
+`READ COMMITTED` akzeptiert, weil höhere Isolationsstufen einen veralteten
+Snapshot für die anschließende Konfliktprüfung behalten können. Kapazitätsregeln,
+Idempotenz und der vollständige Buchungsablauf bleiben separate Arbeiten.
+
+`calendar_capacity_available_result(start, ende, belegte_intervalle,
+kapazitaet, angeforderte_einheiten) -> Result<Bool, String>` prüft eine
+halboffene Anfrage gegen eine positive Ressourcenkapazität. Jedes übergebene
+belegte Terminintervall zählt als eine Einheit; aneinandergrenzende Intervalle
+belegen nicht gleichzeitig Kapazität. Das pure Builtin akzeptiert höchstens
+100.000 validierte UTC-Intervalle, fragt keine Datenbank ab und erzwingt keine
+Rechte. Kapazität und Termine müssen zuvor aus dem autorisierten Mandanten- und
+Ressourcenkontext geladen worden sein.
+
+`calendar_weighted_capacity_available_result(start, ende, belegte_ereignisse,
+kapazitaet, angeforderte_einheiten) -> Result<Bool, String>` verarbeitet
+vorgeladene Tupel `(start, ende, einheiten)`. Der positive Wert `einheiten`
+zählt während der Überschneidung zur Kapazität. Intervall- und Limit von
+100.000 Ereignissen entsprechen dem ungewichteten Builtin; Datensätze werden
+nicht geladen oder autorisiert. Das ausführbare Buchungsbeispiel speichert die
+Gewichte und prüft sie bei Reservierung und Umbuchung.
+
+`calendar_icalendar_result(ereignisse, generiert_am) -> Result<String, String>`
+erstellt einen reinen Lese-Feed mit UTC-Zeiten aus vorgeprüften Tupeln
+`(uid, start, ende, titel, beschreibung)`. UIDs müssen eindeutig sein;
+TEXT-Werte werden escaped und UTF-8-sicher auf höchstens 75 Oktette pro
+physischer Zeile gefaltet. Limits: 10.000 Ereignisse, je 16 KiB Titel und
+Beschreibung sowie 8 MiB Gesamtausgabe. Das Builtin lädt oder autorisiert
+keine Datensätze und verwaltet keine Feed-Token. Es implementiert die
+UTC-Ereignisdarstellung aus [RFC 5545](https://www.rfc-editor.org/rfc/rfc5545.html).
 
 ## Timestamp und Duration
 

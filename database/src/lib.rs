@@ -21,12 +21,19 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use zelyra_ast::*;
 
+mod advisory;
+pub use advisory::{mariadb_advisory_lock_name, with_mariadb_advisory_transaction};
 mod decision;
-pub use decision::{with_decision_transaction, with_rollback_transaction, DecisionTransaction};
+pub use decision::{
+    with_advisory_decision_transaction, with_decision_transaction, with_rollback_transaction,
+    DecisionTransaction,
+};
 pub mod inbox;
 mod numeric;
 pub mod outbox;
+pub mod privacy_retention;
 pub mod sql;
+pub mod storage_transfers;
 mod temporal;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2748,7 +2755,10 @@ fn change_order(description: &str) -> u8 {
     } else if description.starts_with("drop foreign key ") {
         1
     } else if description.starts_with("drop ") && description.contains("index ") {
-        2
+        // Keep old indexes until replacement indexes and foreign keys have
+        // been installed. MariaDB may still need an old index to support an
+        // existing FK even when the desired index has the same leading key.
+        7
     } else if description.starts_with("add column ")
         || description.starts_with("add required column ")
     {
@@ -2759,8 +2769,6 @@ fn change_order(description: &str) -> u8 {
         5
     } else if description.starts_with("add foreign key ") {
         6
-    } else if description.starts_with("drop column ") {
-        7
     } else {
         8
     }
@@ -3446,89 +3454,6 @@ pub fn with_mariadb_schema_lock<T>(
     let result = operation();
     drop(guard);
     result
-}
-
-/// Runs a MariaDB transaction while holding a named server-side advisory lock.
-/// The lock and transaction share one connection, so the closure also works
-/// when the configured connection pool contains only one connection.
-pub fn with_mariadb_advisory_transaction<T>(
-    database_url: &str,
-    lock_name: &str,
-    wait_seconds: u32,
-    operation: impl FnOnce(&mut MariaDbTransaction<'_>) -> Result<T, DatabaseError>,
-) -> Result<T, DatabaseError> {
-    if lock_name.is_empty() || lock_name.len() > 64 || lock_name.chars().any(char::is_control) {
-        return Err(DatabaseError {
-            message: "MariaDB advisory lock name must contain 1 to 64 non-control bytes".into(),
-        });
-    }
-    let settings = MariaDbTimeouts::from_env()?;
-    let tls = MariaDbTlsSettings::from_env()?;
-    let pool = mariadb_pool(database_url, settings, tls)?;
-    let mut connection = acquire_mariadb_connection(&pool, settings)?;
-    let acquired: Option<i64> = connection
-        .connection
-        .exec_first("SELECT GET_LOCK(?, ?)", (lock_name, wait_seconds))
-        .map_err(mariadb_driver_error)?;
-    if acquired != Some(1) {
-        return Err(DatabaseError {
-            message: "timed out waiting for the MariaDB advisory lock".into(),
-        });
-    }
-    let mysql = connection.mysql;
-    let lock_guard = MariaDbSchemaLockGuard {
-        connection: &mut connection.connection,
-        lock_name: lock_name.to_owned(),
-    };
-    if let Err(error) = lock_guard.connection.query_drop("START TRANSACTION") {
-        drop(lock_guard);
-        connection.discard = true;
-        return Err(mariadb_driver_error(error));
-    }
-    let result = {
-        let mut transaction = MariaDbTransaction {
-            connection: lock_guard.connection,
-            mysql,
-            settings,
-        };
-        operation(&mut transaction)
-    };
-    let (result, discard_connection) = match result {
-        Ok(value) => match lock_guard.connection.query_drop("COMMIT") {
-            Ok(()) => (Ok(value), false),
-            Err(error) => (Err(mariadb_driver_error(error)), true),
-        },
-        Err(error) => {
-            let _ = lock_guard.connection.query_drop("ROLLBACK");
-            (Err(error), true)
-        }
-    };
-    drop(lock_guard);
-    connection.discard |= discard_connection;
-    result
-}
-
-/// Produces a stable per-database lock name that coordinates connections
-/// through DNS/IP aliases without embedding the database URL or credentials.
-pub fn mariadb_advisory_lock_name(
-    database_url: &str,
-    scope: &str,
-) -> Result<String, DatabaseError> {
-    if scope.is_empty() || scope.chars().any(char::is_control) {
-        return Err(DatabaseError {
-            message:
-                "MariaDB advisory lock scope must be non-empty and contain no control characters"
-                    .into(),
-        });
-    }
-    let connection = parse_mariadb_url(database_url)?;
-    let database = connection.database.to_ascii_lowercase();
-    let mut input = database.into_bytes();
-    input.push(0);
-    input.extend_from_slice(scope.as_bytes());
-    let digest = Sha256::digest(input);
-    let digest = format!("{digest:x}");
-    Ok(format!("zelyra:app:{}", &digest[..52]))
 }
 
 /// Returns whether a Zelyra schema migration currently holds this database's
@@ -4731,6 +4656,28 @@ impl MariaDbTransaction<'_> {
             .map_err(mariadb_driver_error)
     }
 
+    fn execute_write_affected_rows(&mut self, query: &Query) -> Result<u64, DatabaseError> {
+        if let Some(remaining) = remaining_query_budget()? {
+            let seconds = remaining
+                .as_secs_f64()
+                .min(f64::from(self.settings.query_seconds));
+            if seconds < 0.001 {
+                return Err(DatabaseError {
+                    message: "request deadline exceeded before database statement".into(),
+                });
+            }
+            let timeout_sql = mysql_timeout_statement(self.mysql, seconds)?;
+            self.connection
+                .query_drop(timeout_sql)
+                .map_err(mariadb_driver_error)?;
+        }
+        let (sql, parameters) = prepare_mariadb_query(query)?;
+        self.connection
+            .exec_iter(sql, parameters)
+            .map(|result| result.affected_rows())
+            .map_err(mariadb_driver_error)
+    }
+
     pub fn execute(&mut self, query: &Query) -> Result<QueryResult, DatabaseError> {
         if let Some(remaining) = remaining_query_budget()? {
             let seconds = remaining
@@ -5167,6 +5114,14 @@ fn mariadb_driver_error(error: mysql::Error) -> DatabaseError {
 #[cfg(any(test, feature = "fuzzing"))]
 fn bind_named_parameters(sql: &str) -> Result<(String, Vec<String>), DatabaseError> {
     bind_named_parameters_for(sql, false)
+}
+
+/// Returns the named SQL parameters found outside quoted strings, identifiers,
+/// and comments, using the same scanner as the database binder.
+pub fn named_parameter_names(sql: &str) -> Result<Vec<String>, String> {
+    bind_named_parameters_for(sql, false)
+        .map(|(_, names)| names)
+        .map_err(|error| error.to_string())
 }
 
 fn bind_named_parameters_for(
@@ -5709,6 +5664,7 @@ fn build_postgres_pool(
         let manager = PostgresConnectionManager::new(config, NoTls);
         return build_postgres_pool_inner(manager, settings).map(PostgresPool::Plain);
     }
+    ensure_ring_crypto_provider();
     config.ssl_mode(SslMode::Require);
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -5781,6 +5737,9 @@ fn build_mariadb_pool(
         message: "MariaDB URL has an invalid TCP port".into(),
     })?;
     let ssl_opts = tls.ssl_opts_for_host(&connection.host);
+    if ssl_opts.is_some() {
+        ensure_ring_crypto_provider();
+    }
     let options = OptsBuilder::new()
         .ip_or_hostname(Some(connection.host))
         .tcp_port(port)
@@ -5815,6 +5774,16 @@ fn build_mariadb_pool(
         .map_err(|_| DatabaseError {
             message: "could not initialize the MariaDB connection pool".into(),
         })
+}
+
+fn ensure_ring_crypto_provider() {
+    static INSTALLATION: OnceLock<()> = OnceLock::new();
+    INSTALLATION.get_or_init(|| {
+        // Storage's AWS client enables aws-lc-rs; Zelyra's database TLS and
+        // existing HTTPS clients use ring. Install one process default before
+        // starting a TLS connection so Rustls never has to guess between them.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
 }
 
 fn mysql_timeout_statement(mysql: bool, seconds: f64) -> Result<String, DatabaseError> {
@@ -9210,6 +9179,34 @@ mod tests {
         assert_eq!(removal.changes.len(), 1);
         assert_eq!(removal.changes[0].risk, Risk::RequiresApproval);
         assert!(removal.changes[0].sql.contains("DROP INDEX"));
+    }
+
+    #[test]
+    fn replacement_index_is_installed_before_old_fk_supporting_index_is_dropped() {
+        let current = schema(
+            "database main { engine: mariadb }\ntable users { id: Id primary auto }\ntable tenants { id: Id primary auto }\ntable user_permissions {\n id: Id primary auto\n user: User required\n permission: String(100) required\n unique { user permission }\n}",
+        );
+        let desired = schema(
+            "database main { engine: mariadb }\ntable users { id: Id primary auto }\ntable tenants { id: Id primary auto }\ntable user_permissions {\n id: Id primary auto\n user: User required\n tenant: Tenant?\n permission: String(100) required\n unique { user tenant permission }\n}",
+        );
+        let plan = diff(&desired, &current);
+        let add_index = plan
+            .changes
+            .iter()
+            .position(|change| change.description.starts_with("add unique index"))
+            .expect("replacement unique index is planned");
+        let add_foreign_key = plan
+            .changes
+            .iter()
+            .position(|change| change.description.starts_with("add foreign key"))
+            .expect("tenant foreign key is planned");
+        let drop_index = plan
+            .changes
+            .iter()
+            .position(|change| change.description.starts_with("drop unique index"))
+            .expect("obsolete unique index is planned for removal");
+        assert!(add_index < drop_index);
+        assert!(add_foreign_key < drop_index);
     }
 
     #[test]

@@ -817,8 +817,23 @@ pub struct PageDef {
     pub search: Vec<String>,
     pub filters: Vec<String>,
     pub data: Vec<PageDataDef>,
+    /// Injects the authenticated session's user id as the protected `:user_id`
+    /// SQL parameter for page data queries. The value is never request input.
+    pub session_user_id: bool,
+    /// Resolves an opaque bearer token to one tenant-scoped row before page
+    /// data queries run. The raw token is never supplied to those queries.
+    pub public_token: Option<PagePublicTokenDef>,
     pub requires_auth: bool,
     pub permissions: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PagePublicTokenDef {
+    pub table: String,
+    pub hash_field: String,
+    /// Optional timestamp set once when a valid portal page is viewed.
+    pub viewed_field: Option<String>,
     pub span: Span,
 }
 
@@ -1155,6 +1170,7 @@ pub struct FormActionFunction {
     pub field_params: Vec<(String, Type)>,
     pub path_params: Vec<(String, Type)>,
     pub has_session_param: bool,
+    pub public_token_context: bool,
 }
 
 /// Builds compiler-checkable wrappers for typed CRUD action bodies.
@@ -1303,6 +1319,18 @@ fn crud_action_identity_type(tables: &[TableDef], ty: &Type) -> Type {
 }
 
 fn resolve_form_action_field_type(table: Option<&TableDef>, field: &FormField) -> Type {
+    if matches!(&field.ty, Some(Type::Named(name)) if name == "File") {
+        if let Some(column) = table.and_then(|table| {
+            table
+                .columns
+                .iter()
+                .find(|column| column.name == field.name)
+        }) {
+            if matches!(&column.ty, Type::Named(name) if name == "FileRef") {
+                return column.ty.clone();
+            }
+        }
+    }
     field
         .ty
         .clone()
@@ -1405,6 +1433,34 @@ pub fn build_form_action_functions(program: &Program) -> (Vec<Function>, Vec<For
                 });
                 path_params.push((param_name.clone(), ty));
             }
+            let public_token_context = form.public_token.is_some();
+            if public_token_context {
+                if let Some(table) = table {
+                    if let Some(id) = table.columns.iter().find(|column| column.primary_key) {
+                        for (name, ty) in [
+                            ("public_record_id", id.ty.clone()),
+                            (
+                                "public_tenant_id",
+                                table
+                                    .tenant_scope
+                                    .as_ref()
+                                    .map(|scope| scope.tenant_type.clone())
+                                    .unwrap_or_else(|| Type::Named("Id".into())),
+                            ),
+                        ] {
+                            if seen_params.insert(name.to_owned()) {
+                                params.push(Param {
+                                    name: name.into(),
+                                    ty: ty.clone(),
+                                    privacy: PrivacyClass::Public,
+                                    span: action.span,
+                                });
+                                path_params.push((name.into(), ty));
+                            }
+                        }
+                    }
+                }
+            }
             let session_type_name = unique_crud_internal_name(
                 format!("__ZelyraFormActionSession_{form_index}_{action_index}"),
                 &mut names,
@@ -1442,6 +1498,7 @@ pub fn build_form_action_functions(program: &Program) -> (Vec<Function>, Vec<For
                 field_params,
                 path_params,
                 has_session_param,
+                public_token_context,
             });
         }
     }
@@ -1798,6 +1855,10 @@ pub struct AuthDef {
     /// Optional table with `(user_id, tenant_id)` membership rows and an
     /// optional `active` Boolean column (when present, only active rows count).
     pub membership_table: Option<String>,
+    /// Optional table granting a member of one tenant scoped access to another.
+    /// It must contain `tenant_id`, `grantee_tenant_id`, `permission`,
+    /// `active`, and `expires_at` columns. Grants are checked at request time.
+    pub delegated_access_table: Option<String>,
     /// Optional tenant table and owner foreign-key column, written in source
     /// as `tenant_owner: tenants.user_id`. This is an additional verified
     /// access path for users who own a tenant directly.
@@ -1834,6 +1895,8 @@ pub struct ApiDef {
     pub requires_auth: bool,
     pub permissions: Vec<String>,
     pub input: Vec<ApiField>,
+    /// Appends the authenticated session user's id from server-side session state.
+    pub session_user_id: bool,
     /// Applies the named table's cross-field validation rules to the typed
     /// request values before invoking the API handler.
     pub validates_table: Option<String>,
@@ -1887,6 +1950,7 @@ pub struct DatabaseDef {
 pub struct TableDef {
     pub name: String,
     pub columns: Vec<ColumnDef>,
+    pub calendars: Vec<CalendarDef>,
     pub validations: Vec<TableValidationDef>,
     pub state_machines: Vec<TableStateMachineDef>,
     pub indexes: Vec<IndexDef>,
@@ -1897,6 +1961,22 @@ pub struct TableDef {
     pub tenant_scope: Option<TenantScopeDef>,
     pub is_ledger: bool,
     pub is_auditable: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct CalendarDef {
+    pub name: String,
+    pub resource_field: String,
+    pub resource_span: Span,
+    pub starts_at_field: String,
+    pub starts_at_span: Span,
+    pub ends_at_field: String,
+    pub ends_at_span: Span,
+    pub state_field: String,
+    pub state_span: Span,
+    pub occupying_states: Vec<(String, Span)>,
+    pub occupying_states_span: Span,
     pub span: Span,
 }
 

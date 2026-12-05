@@ -3,12 +3,20 @@
 The Zelyra runtime can obtain selected operating-system services through an
 injected interface. This is a versioned Rust API for embedding code, not a
 stable native ABI or plugin contract. `HOST_SERVICES_API_VERSION` is currently
-`9`; version 2 added injectable process execution, version 3 filesystem
+`10`; version 2 added injectable process execution, version 3 filesystem
 services, version 4 database services, version 5 console input, version 6 HTTP
 transport, version 7 mail delivery, version 8 bounded process stdin and
-structured output, and version 9 immediate console output for streaming runs.
+structured output, version 9 immediate console output for streaming runs, and
+version 10 a public HTTPS transport with checked DNS resolution.
 
 ## Supported services
+
+- `allowed_hosts = ["*"]` enables a separate public HTTPS transport in the
+  system runtime. The host checks every DNS answer and connects directly to the
+  checked public socket addresses; environment-configured HTTP proxies are
+  disabled in this mode so they cannot perform unchecked target resolution.
+  Injected hosts can override
+  `http_request_public` with their own safe transport policy.
 
 - The MIR interpreter supports `http_get`, `http_request`, `http_json`, and
   `http_result` through the same runtime transport and URL, allowlist, header,

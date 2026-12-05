@@ -118,6 +118,13 @@ deferral). Keep the English and German roadmaps semantically synchronized.
   diagnostics, security checks, tests, or acceptance criteria. For instructions
   or prose-only changes, use appropriate diff, consistency, and documentation
   checks rather than rebuilding unaffected compiler or Docker artifacts.
+- During an active release PR, keep the PR CI checks needed for implementation
+  feedback, but avoid rebuilding cross-platform release artifacts on every
+  intermediate commit. Keep release metadata validation on the PR; dispatch a
+  candidate artifact build once the non-artifact release gates are accepted,
+  verify the candidate and its install/update/rollback path, then create the
+  stable tag. Never treat a skipped build or gate as accepted, omit a mandatory
+  final check, or publish an unaccepted candidate.
 - Update the German and English documentation and roadmap together when the
   package's behavior is settled, before committing the completed package.
   Align affected website content at the milestone, using the established
@@ -126,6 +133,50 @@ deferral). Keep the English and German roadmaps semantically synchronized.
 - For each completed package, report what now works, what was verified, and
   what remains for the next release. State blockers and limitations explicitly.
   Estimate remaining effort from identified gaps; do not invent speedup claims.
+
+### Release completion protocol
+
+- At the start of a release task, inspect its frozen scope, acceptance criteria,
+  release plan, open pull request, CI state, and any existing candidate or
+  publication. Preserve that scope unless the project owner changes it.
+- Keep the release plan as the durable checklist. For every gate, record a
+  clear state (open, in progress, accepted, or blocked) and the evidence and
+  revision that support acceptance. Mark whether a gate is mandatory,
+  conditional on changed code or release scope, or informational. A skipped
+  mandatory check, unbuilt artifact, or unverified path remains open; do not
+  infer completion from implementation or from an earlier revision's results.
+- When asked to continue, resume from the current checklist and work through
+  the remaining release items. Reuse valid evidence and the existing audit; do
+  not restart completed work or repeat the full status review without a reason.
+  Do not report the release as finished while required items remain, or stop at
+  a status summary when implementation work is still authorized and possible.
+- Treat follow-up messages such as "continue", "what remains?", or a request
+  for progress as steering within the active release task. Preserve its frozen
+  scope and keep progressing on the next actionable open item after answering
+  briefly. Do not turn a progress question into a pause, a fresh planning
+  exercise, or a request for renewed permission for work already authorized.
+  Pause only when a required decision, external state change, or genuine
+  blocker prevents safe progress; name that dependency and continue independent
+  release work where possible.
+- Use the smallest set of checks that proves each applicable acceptance
+  criterion. Keep every mandatory security, compatibility, data-safety, and
+  release check; efficiency does not waive a gate. Avoid rerunning successful
+  checks when the relevant code and evidence have not changed; rerun them when
+  later changes, failures, or uncertain evidence make them relevant again.
+  Prefer targeted local checks during development and one complete applicable
+  verification on the final candidate.
+- Keep external waiting short and purposeful. Check GitHub and other external
+  gate state when it affects the next decision, batch independent read-only
+  status lookups, and avoid repeated polling without a state change. While
+  required CI or reviews are pending, continue useful authorized work that does
+  not depend on them; do not spend the release task waiting when another open
+  checklist item can progress.
+- Publish only after every mandatory gate is accepted against the final
+  candidate, its actual artifacts and install, update, and rollback paths have
+  been verified, and the candidate has received final acceptance. Only then
+  create/publish the stable release and verify the resulting tag and release
+  artifacts. Keep the release marked in progress while any required gate or
+  acceptance is outstanding.
 
 Keep implementation files organized around cohesive responsibilities. When a
 file grows beyond roughly 8,000 lines, look for bounded feature or layer

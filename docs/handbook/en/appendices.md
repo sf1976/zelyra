@@ -95,6 +95,11 @@ page "/items" {
 | `E-FEATURE-001` | Feature switch | Access to disabled language surface (`web`, `api`, `crud`, `auth`, `audit`) | Enable feature in `zelyra.toml` or `.env` |
 | `E-CAP-001` / `E-CAP-002` | Capabilities | Missing capability permission (e.g. `database`, `network`) | Grant capability in `zelyra.toml` under `[capabilities]` |
 | `E-POLICY-001` / `002` | Policy | Security or audit policy violation | Review security policy declarations |
+| `E-PRIVACY-001` | Privacy | Disallowed flow of `@secret` or unprotected `@pii` data | Remove `@secret` or guard `@pii` with `requires auth` / `redact(...)` |
+| `E-TENANT-001` - `E-TENANT-004` | Tenant isolation | Missing or ambiguous tenant filter or unprotected tenant access | Verify required tenant filter with verified tenant parameter |
+| `E-BUSINESS-014` | Four-eyes principle | Creator attempted self-approval on a guarded state transition | Use an independent approver |
+| `E-STORAGE-002` | Storage administration | Project route shadows reserved file retention endpoint | Rename colliding page, API, or CRUD route |
+| `E-CLI-001` / `E-CLI-002` | CLI invocation | Invalid CLI command, flag, or `--error-language` value | Check invocation flags (`--error-language en|de`) |
 | `E-DB-001` - `E-DB-005` | Database | Database connection or driver error | Verify `DATABASE_URL`, ensure MariaDB is running |
 | `E-SQL-001` - `E-SQL-004` | SQL | Invalid SQL / schema mismatch / unknown column | Check SQL statement against table schema |
 | `E-VIEW-001` - `E-VIEW-009` | Views & Pages | Error in view interpolation, slots, or data binding | Check slot names and binding data types |
@@ -117,6 +122,7 @@ page "/items" {
 | Command | Option / Flag | Description |
 | :--- | :--- | :--- |
 | `zelyra --version` | | Outputs full compiler and package version |
+| (global) | `--error-language en\|de` | Selects English (default) or German for supported diagnostics and remedies |
 | `zelyra new <dir>` | `--template minimal\|mariadb-crud\|...` | Creates a new Zelyra project with template |
 | | `--mariadb` | Generates MariaDB project with Compose, Dockerfile, and `.env` |
 | | `--web-port <p> --host-port <p> --db-host-port <p>` | Configures container and host ports |
@@ -296,6 +302,12 @@ capability.
 
 ### 5. Dates, options, results, and conversions
 
+- `calendar_occupied_intervals(calendar_name, tenant_id, resource_id, start, end) -> Tuple<Timestamp, Timestamp>[]`: Reads at most 100,000 overlapping event intervals from a literal compiler-checked calendar binding. It binds tenant, resource, occupying states, and UTC boundaries; it requires `Database(read)` and rejects SQLite. API requests must pass the verified session tenant.
+- `calendar_reserve_lock_intervals(calendar_name, tenant_id, resource_id, start, end) -> Tuple<Timestamp, Timestamp>[]`: Only runs inside an active transaction. It first locks the tenant-owned resource row, then reads occupying events with a current `FOR UPDATE` query. It requires `Database(read: [event_table, resource_table])` and `Database(write: [event_table])`. Conflict checks and the insert must happen in that same transaction. PostgreSQL requires `READ COMMITTED` and rejects higher isolation levels. The builtin does not perform those steps and does not yet cover capacity or idempotency.
+- `calendar_capacity_available_result(start, end, occupied_intervals, capacity, requested_units) -> Result<Bool, String>`: Checks at most 100,000 valid UTC intervals against positive capacity; each event consumes one unit, and half-open boundaries handle adjacent appointments correctly. This pure calculation does not load data or enforce permissions.
+- `calendar_weighted_capacity_available_result(start, end, occupied_events, capacity, requested_units) -> Result<Bool, String>`: Checks up to 100,000 `(Timestamp, Timestamp, Int)` event tuples; each tuple's positive `Int` is its occupied capacity, and half-open boundaries handle adjacent appointments. The pure calculation does not load events or enforce permissions.
+- `calendar_icalendar_result(events, generated_at) -> Result<String, String>`: Generates a bounded UTC iCalendar feed from preauthorized `(uid, start, end, summary, description)` tuples. UIDs are unique, TEXT values are escaped, and UTF-8 lines are folded at 75 octets. Limits: 10,000 events, 16 KiB per summary/description, and 8 MiB output. The builtin does not check permissions or manage feed tokens.
+- `calendar_free_windows_result(start: Timestamp, end: Timestamp, occupied: List<Tuple<Timestamp, Timestamp>>, buffer_before: Duration, buffer_after: Duration) -> Result<List<Tuple<Timestamp, Timestamp>>, String>`: Computes sorted, clipped half-open UTC free windows from at most 100,000 preselected occupied intervals. Buffers must be non-negative. It does not fetch calendar events or enforce tenant/resource authorization.
 - `date_add_days(date, days) -> Date`: Adds or subtracts calendar days; results
   must remain in years 0001 through 9999.
 - `date_diff_days(start, end) -> Int`: Returns `start - end` in calendar days.
@@ -1070,7 +1082,8 @@ fn finalize_order(order_id: Id, recipient_mail: String) uses Database {
 ```
 
 **Explanation:**
-- `mail_queue` enqueues the message directly into MariaDB's `mail_queue` table inside the active transaction. If the transaction rolls back, no email is sent.
+- `mail_queue` enqueues the message into the configured database outbox (MariaDB, MySQL, or PostgreSQL) inside the active transaction. Create the outbox first with `zelyra outbox setup`.
+- If the transaction rolls back, the queued email is discarded. The explicitly started outbox worker can pick it up only after a successful commit.
 
 ---
 

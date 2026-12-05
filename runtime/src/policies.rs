@@ -32,6 +32,65 @@ pub struct MailPolicy {
     pub password: Option<String>,
     pub ca_certificate_pem: Option<Vec<u8>>,
     pub from: Option<String>,
+    /// Optional server-owned SMTP accounts grouped by tenant and operator
+    /// assigned account ID. When non-empty, delivery requires a verified tenant
+    /// and never falls back to the project account.
+    pub tenant_accounts: HashMap<i64, HashMap<String, MailAccount>>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct MailAccount {
+    pub host: String,
+    pub port: u16,
+    pub security: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub ca_certificate_pem: Option<Vec<u8>>,
+    pub from: String,
+    /// Exact public HTTPS callback URL registered with Mailchimp Transactional.
+    pub mandrill_webhook_url: Option<String>,
+    /// Per-webhook signing key from Mailchimp Transactional, redacted and zeroized.
+    pub mandrill_webhook_key: Option<String>,
+}
+
+impl fmt::Debug for MailAccount {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MailAccount")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("security", &self.security)
+            .field("username", &self.username.as_ref().map(|_| "<redacted>"))
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field(
+                "ca_certificate_pem",
+                &self.ca_certificate_pem.as_ref().map(|_| "<configured>"),
+            )
+            .field("from", &self.from)
+            .field(
+                "mandrill_webhook_url",
+                &self.mandrill_webhook_url.as_ref().map(|_| "<configured>"),
+            )
+            .field(
+                "mandrill_webhook_key",
+                &self.mandrill_webhook_key.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+impl Drop for MailAccount {
+    fn drop(&mut self) {
+        if let Some(username) = &mut self.username {
+            zeroize::Zeroize::zeroize(username);
+        }
+        if let Some(password) = &mut self.password {
+            zeroize::Zeroize::zeroize(password);
+        }
+        if let Some(key) = &mut self.mandrill_webhook_key {
+            zeroize::Zeroize::zeroize(key);
+        }
+    }
 }
 
 impl fmt::Debug for MailPolicy {
@@ -48,15 +107,20 @@ impl fmt::Debug for MailPolicy {
                 &self.ca_certificate_pem.as_ref().map(|_| "<configured>"),
             )
             .field("from", &self.from)
+            .field("tenant_accounts", &self.tenant_accounts)
             .finish()
     }
 }
 
 impl Drop for MailPolicy {
     fn drop(&mut self) {
+        if let Some(username) = &mut self.username {
+            zeroize::Zeroize::zeroize(username);
+        }
         if let Some(password) = &mut self.password {
             zeroize::Zeroize::zeroize(password);
         }
+        self.tenant_accounts.clear();
     }
 }
 

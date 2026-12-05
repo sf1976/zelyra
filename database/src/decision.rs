@@ -7,6 +7,7 @@ trait Executor: Send {
     }
     fn execute(&mut self, query: &Query) -> Result<QueryResult, DatabaseError>;
     fn execute_insert_affected_rows(&mut self, query: &Query) -> Result<u64, DatabaseError>;
+    fn execute_write_affected_rows(&mut self, query: &Query) -> Result<u64, DatabaseError>;
 }
 
 /// One borrowed connection. This handle cannot escape the transaction closure.
@@ -55,6 +56,29 @@ impl DecisionTransaction<'_> {
         }
         result
     }
+
+    /// Execute one validated INSERT, UPDATE, or DELETE and return its affected
+    /// row count inside the current transaction.
+    pub fn execute_write_affected_rows(&mut self, query: &Query) -> Result<u64, DatabaseError> {
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
+        }
+        let result = remaining_query_budget().and_then(|_| {
+            let command = sql::analyze_table_access(&query.sql, &[]).0;
+            if !matches!(command, Some("INSERT" | "UPDATE" | "DELETE")) {
+                return Err(DatabaseError {
+                    message:
+                        "write row counts require one validated INSERT, UPDATE, or DELETE statement"
+                            .into(),
+                });
+            }
+            self.executor.execute_write_affected_rows(query)
+        });
+        if let Err(error) = &result {
+            self.failed = Some(error.clone());
+        }
+        result
+    }
 }
 impl Executor for MariaDbTransaction<'_> {
     fn allows_generated_audit_init(&self) -> bool {
@@ -66,6 +90,10 @@ impl Executor for MariaDbTransaction<'_> {
 
     fn execute_insert_affected_rows(&mut self, query: &Query) -> Result<u64, DatabaseError> {
         self.execute_insert_affected_rows(query)
+    }
+
+    fn execute_write_affected_rows(&mut self, query: &Query) -> Result<u64, DatabaseError> {
+        self.execute_write_affected_rows(query)
     }
 }
 
@@ -83,6 +111,52 @@ pub fn with_decision_transaction<T>(
             Ok(value)
         });
     }
+    with_postgres_decision_transaction(database_url, false, operation)
+}
+
+/// Serialize a trusted application mutation in one database scope. The lock
+/// covers commit/rollback and needs no lock table or additional connection.
+/// PostgreSQL uses READ COMMITTED so reads after a contended lock see commits
+/// from the previous holder even if the server default is REPEATABLE READ.
+pub fn with_advisory_decision_transaction<T>(
+    database_url: &str,
+    scope: &str,
+    operation: impl FnOnce(&mut DecisionTransaction<'_>) -> Result<T, DatabaseError>,
+) -> Result<T, DatabaseError> {
+    if scope.is_empty() || scope.len() > 4096 || scope.chars().any(char::is_control) {
+        return Err(DatabaseError {
+            message: "advisory transaction scope must contain 1 to 4096 non-control bytes".into(),
+        });
+    }
+    remaining_query_budget()?;
+    if !is_postgres_url(database_url) {
+        let name = mariadb_advisory_lock_name(database_url, scope)?;
+        let wait_seconds = MariaDbTimeouts::from_env()?.query_seconds;
+        return with_mariadb_advisory_transaction(
+            database_url,
+            &name,
+            wait_seconds,
+            |transaction| run_operation(transaction, operation),
+        );
+    }
+    let digest = Sha256::digest(scope.as_bytes());
+    let mut key = [0; 8];
+    key.copy_from_slice(&digest[..8]);
+    let key = i64::from_be_bytes(key);
+    with_postgres_decision_transaction(database_url, true, |transaction| {
+        transaction.execute(&Query {
+            sql: "SELECT 1 AS locked FROM pg_advisory_xact_lock(:zelyra_lock_key)".into(),
+            params: vec![("zelyra_lock_key".into(), QueryValue::Int(key))],
+        })?;
+        operation(transaction)
+    })
+}
+
+fn with_postgres_decision_transaction<T>(
+    database_url: &str,
+    read_committed: bool,
+    operation: impl FnOnce(&mut DecisionTransaction<'_>) -> Result<T, DatabaseError>,
+) -> Result<T, DatabaseError> {
     let settings = MariaDbTimeouts::from_env()?;
     let tls = MariaDbTlsSettings::from_env()?;
     let pool = postgres_pool(database_url, settings, tls)?;
@@ -90,11 +164,11 @@ pub fn with_decision_transaction<T>(
     match &pool {
         PostgresPool::Plain(pool) => {
             let mut client = pool.get_timeout(wait).map_err(postgres_pool_error)?;
-            on_postgres_client(&mut client, settings, operation)
+            on_postgres_client(&mut client, settings, read_committed, operation)
         }
         PostgresPool::Tls(pool) => {
             let mut client = pool.get_timeout(wait).map_err(postgres_pool_error)?;
-            on_postgres_client(&mut client, settings, operation)
+            on_postgres_client(&mut client, settings, read_committed, operation)
         }
     }
 }
@@ -185,15 +259,36 @@ impl Executor for PostgresDecision<'_> {
             .execute(&sql, &params)
             .map_err(postgres_driver_error)
     }
+
+    fn execute_write_affected_rows(&mut self, query: &Query) -> Result<u64, DatabaseError> {
+        self.set_timeout()?;
+        let (sql, params) = prepare_postgres_query(query)?;
+        let params = params
+            .iter()
+            .map(|parameter| parameter.as_ref() as &(dyn PostgresToSql + Sync))
+            .collect::<Vec<_>>();
+        self.transaction
+            .execute(&sql, &params)
+            .map_err(postgres_driver_error)
+    }
 }
 fn on_postgres_client<T>(
     client: &mut PostgresClient,
     settings: MariaDbTimeouts,
+    read_committed: bool,
     operation: impl FnOnce(&mut DecisionTransaction<'_>) -> Result<T, DatabaseError>,
 ) -> Result<T, DatabaseError> {
     remaining_query_budget()?;
     let mut executor = PostgresDecision {
-        transaction: client.transaction().map_err(postgres_driver_error)?,
+        transaction: if read_committed {
+            client
+                .build_transaction()
+                .isolation_level(postgres::IsolationLevel::ReadCommitted)
+                .start()
+        } else {
+            client.transaction()
+        }
+        .map_err(postgres_driver_error)?,
         settings,
     };
     let value = run_operation(&mut executor, operation)?;
@@ -243,6 +338,11 @@ mod tests {
             self.calls += 1;
             Ok(self.affected_rows)
         }
+
+        fn execute_write_affected_rows(&mut self, _query: &Query) -> Result<u64, DatabaseError> {
+            self.calls += 1;
+            Ok(self.affected_rows)
+        }
     }
 
     #[test]
@@ -272,6 +372,45 @@ mod tests {
                 .unwrap_err();
             assert_eq!(insert, update);
         }
+        assert_eq!(executor.calls, 0);
+    }
+
+    #[test]
+    fn write_affected_row_api_accepts_delete_and_rejects_select() {
+        let mut executor = InsertCounter {
+            calls: 0,
+            affected_rows: 3,
+        };
+        let mut transaction = DecisionTransaction {
+            executor: &mut executor,
+            failed: None,
+        };
+        let deleted = transaction
+            .execute_write_affected_rows(&Query {
+                sql: "DELETE FROM delivery_events WHERE received_at < :before".into(),
+                params: vec![("before".into(), QueryValue::Timestamp(1_800_000_000_000))],
+            })
+            .unwrap();
+        assert_eq!(deleted, 3);
+        drop(transaction);
+        assert_eq!(executor.calls, 1);
+
+        let mut executor = InsertCounter {
+            calls: 0,
+            affected_rows: 0,
+        };
+        let mut transaction = DecisionTransaction {
+            executor: &mut executor,
+            failed: None,
+        };
+        let select = transaction
+            .execute_write_affected_rows(&Query {
+                sql: "SELECT fingerprint FROM delivery_events".into(),
+                params: Vec::new(),
+            })
+            .unwrap_err();
+        assert!(select.message.contains("INSERT, UPDATE, or DELETE"));
+        drop(transaction);
         assert_eq!(executor.calls, 0);
     }
 

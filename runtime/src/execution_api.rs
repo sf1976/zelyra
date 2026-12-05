@@ -252,6 +252,36 @@ pub fn execute_api_function_with_capabilities_and_policies(
     )
 }
 
+/// Execute a handler for a database outbox event carrying a tenant stamped by
+/// `mail_queue`. This context is deliberately separate from an authenticated
+/// API session: it supplies only the tenant binding needed to select the
+/// server-owned mail account while the trusted outbox worker processes a row.
+pub fn execute_outbox_function_with_capabilities_and_policies(
+    program: &Program,
+    name: &str,
+    args: Vec<Value>,
+    database_url: Option<&str>,
+    grants: Option<&HashSet<String>>,
+    policy: Option<&RuntimePolicy>,
+    tenant_id: i64,
+) -> Result<Value, RuntimeError> {
+    execute_function_with_services(
+        program,
+        name,
+        args,
+        database_url,
+        grants,
+        policy,
+        RuntimeServices {
+            host_services: Arc::new(SystemHostServices),
+            stream_console_output: false,
+            sql_tenant: SqlTenantContext::OutboxWorker(tenant_id),
+            database_transaction: None,
+            transactional_query: None,
+        },
+    )
+}
+
 /// Execute a function using caller-supplied host services.
 pub fn execute_function_with_host_services_and_capabilities_and_policies(
     program: &Program,
@@ -436,19 +466,99 @@ pub fn execute_function_captured_with_transactional_query<'services>(
                         + Send
                         + 'services),
 ) -> FunctionExecutionOutcome {
-    let depth = effective_function_call_depth(policy.and_then(|policy| policy.max_stack_depth));
+    execute_function_captured_with_transactional_query_context(
+        program,
+        name,
+        args,
+        TransactionalExecutionContext {
+            database_url,
+            grants,
+            policy,
+            sql_tenant: SqlTenantContext::Caller,
+        },
+        query,
+    )
+}
+
+/// A tenant identity authenticated by the embedding host, together with the
+/// policies applied while executing on its existing transaction.
+pub struct VerifiedApiTransactionContext<'a> {
+    pub database_url: &'a str,
+    pub grants: Option<&'a HashSet<String>>,
+    pub policy: Option<&'a RuntimePolicy>,
+    pub tenant_id: i64,
+}
+
+struct TransactionalExecutionContext<'a> {
+    database_url: &'a str,
+    grants: Option<&'a HashSet<String>>,
+    policy: Option<&'a RuntimePolicy>,
+    sql_tenant: SqlTenantContext,
+}
+
+/// Execute inside an existing transaction using a tenant identity independently
+/// verified by the embedding host. The host must authenticate that identity;
+/// this function does not validate tokens or sessions itself.
+pub fn execute_api_function_captured_with_transactional_query<'services>(
+    program: &Program,
+    name: &str,
+    args: Vec<Value>,
+    context: VerifiedApiTransactionContext<'_>,
+    query: &'services mut (dyn FnMut(
+        &zelyra_database::Query,
+    ) -> Result<zelyra_database::QueryResult, String>
+                        + Send
+                        + 'services),
+) -> FunctionExecutionOutcome {
+    if context.tenant_id <= 0 {
+        return FunctionExecutionOutcome {
+            output: Vec::new(),
+            value: None,
+            error: Some(RuntimeError {
+                message: "verified tenant must be positive".into(),
+                span: Span::default(),
+            }),
+        };
+    }
+    execute_function_captured_with_transactional_query_context(
+        program,
+        name,
+        args,
+        TransactionalExecutionContext {
+            database_url: context.database_url,
+            grants: context.grants,
+            policy: context.policy,
+            sql_tenant: SqlTenantContext::ApiSession(Some(context.tenant_id)),
+        },
+        query,
+    )
+}
+
+fn execute_function_captured_with_transactional_query_context<'services>(
+    program: &Program,
+    name: &str,
+    args: Vec<Value>,
+    context: TransactionalExecutionContext<'_>,
+    query: &'services mut (dyn FnMut(
+        &zelyra_database::Query,
+    ) -> Result<zelyra_database::QueryResult, String>
+                        + Send
+                        + 'services),
+) -> FunctionExecutionOutcome {
+    let depth =
+        effective_function_call_depth(context.policy.and_then(|policy| policy.max_stack_depth));
     match run_on_runtime_stack(runtime_stack_size_for_depth(depth), move || {
         Ok(execute_function_on_runtime_stack(
             program,
             name,
             args,
-            Some(database_url),
-            grants,
-            policy,
+            Some(context.database_url),
+            context.grants,
+            context.policy,
             RuntimeServices {
                 host_services: Arc::new(SystemHostServices),
                 stream_console_output: false,
-                sql_tenant: SqlTenantContext::Caller,
+                sql_tenant: context.sql_tenant,
                 database_transaction: None,
                 transactional_query: Some(query),
             },

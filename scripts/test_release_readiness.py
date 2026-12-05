@@ -19,6 +19,34 @@ from check_release_readiness import (
 
 
 class ReleaseReadinessTests(unittest.TestCase):
+    def test_197_requires_the_frozen_scope_in_both_languages(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            version = "1.9.7"
+            plans = RELEASE_PLAN_CHECKLISTS[version]
+            gates = sorted(REQUIRED_RELEASE_GATE_IDS[version])
+            items = "".join(f"- [x] `{gate}` Verified evidence\n" for gate in gates)
+            # Missing files previously made this version pass unconditionally.
+            self.assertTrue(unfinished_gates(root, version))
+            for relative_path, heading in plans:
+                path = root / relative_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"{heading}\n\n{items}", encoding="utf-8")
+            self.assertEqual(unfinished_gates(root, version), [])
+            for relative_path, heading in plans:
+                path = root / relative_path
+                for gate in gates:
+                    with self.subTest(path=relative_path, gate=gate):
+                        for changed in (
+                            items.replace(f"[x] `{gate}`", f"[ ] `{gate}`"),
+                            items.replace(f"[x] `{gate}`", f"[w] `{gate}`"),
+                            items.replace(f"- [x] `{gate}` Verified evidence\n", ""),
+                            items + f"- [x] `{gate}` Duplicate\n",
+                        ):
+                            path.write_text(f"{heading}\n\n{changed}", encoding="utf-8")
+                            self.assertTrue(unfinished_gates(root, version))
+                path.write_text(f"{heading}\n\n{items}", encoding="utf-8")
+
     def test_093_requires_complete_bilingual_release_plan_gates(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -321,6 +349,7 @@ class ReleaseReadinessTests(unittest.TestCase):
                 "1.9.0",
                 "1.9.1",
                 "1.9.2",
+                "1.9.7",
             }:
                 self.assertEqual(
                     failures,

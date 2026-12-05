@@ -3,9 +3,68 @@ use zelyra_ast::{Program, Type};
 use zelyra_runtime::Value as RuntimeValue;
 
 use crate::{
-    audit_insert_queries_for, form_audit_details, runtime_value_for_column, runtime_value_for_type,
-    tenant_access_queries, FormRoute, TenantContext,
+    audit_insert_queries_for, form_audit_details, parse_public_token_row, public_token_digest,
+    public_token_select_query, public_token_target, runtime_value_for_column,
+    runtime_value_for_type, tenant_access_queries, FormRoute, TenantContext, UiLanguage,
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BusinessDiagnostic {
+    pub(crate) code: &'static str,
+    pub(crate) creator_field: String,
+    pub(crate) message: String,
+    pub(crate) remedy: String,
+}
+
+pub(crate) fn business_diagnostic(
+    message: &str,
+    language: UiLanguage,
+) -> Option<BusinessDiagnostic> {
+    let creator_field = message
+        .strip_prefix("E-BUSINESS-014: four-eyes rule violation; the authenticated user cannot approve a record they created (creator field `")
+        .and_then(|message| message.strip_suffix("`). Solution: use an independent approver."))?;
+    let (message, remedy) = match language {
+        UiLanguage::English => (
+            "The authenticated user cannot approve a record they created.",
+            "Use an independent approver.",
+        ),
+        UiLanguage::German => (
+            "Eine genehmigende Person darf keinen selbst erstellten Datensatz freigeben.",
+            "Verwende eine unabhängige Genehmigungsinstanz.",
+        ),
+    };
+    Some(BusinessDiagnostic {
+        code: "E-BUSINESS-014",
+        creator_field: creator_field.to_owned(),
+        message: message.to_owned(),
+        remedy: remedy.to_owned(),
+    })
+}
+
+pub(crate) fn localize_business_diagnostic(message: &str, language: UiLanguage) -> String {
+    let Some(diagnostic) = business_diagnostic(message, language) else {
+        return message.to_owned();
+    };
+    let rule = match language {
+        UiLanguage::English => "four-eyes rule violation",
+        UiLanguage::German => "Vier-Augen-Regel verletzt",
+    };
+    format!(
+        "{}: {rule}. {} ({} `{}`). {}: {}",
+        diagnostic.code,
+        diagnostic.message,
+        match language {
+            UiLanguage::English => "creator field",
+            UiLanguage::German => "Erstellerfeld",
+        },
+        diagnostic.creator_field,
+        match language {
+            UiLanguage::English => "Solution",
+            UiLanguage::German => "Lösung",
+        },
+        diagnostic.remedy
+    )
+}
 
 /// Enforce `requires role(...)` and `requires four_eyes(<creator_col>)` rules
 /// on a declarative `states` transition under the `SELECT ... FOR UPDATE` lock.
@@ -58,7 +117,7 @@ pub(crate) fn evaluate_state_transition_policy(
                 .is_some_and(|creator_id| creator_id == actor_id)
         {
             return Some(format!(
-                "four-eyes violation: user `{actor_id}` cannot approve their own record (`{creator_col}`)"
+                "E-BUSINESS-014: four-eyes rule violation; the authenticated user cannot approve a record they created (creator field `{creator_col}`). Solution: use an independent approver."
             ));
         }
     }
@@ -156,7 +215,9 @@ pub(crate) fn runtime_value_for_form_field(
             .iter()
             .find(|column| column.name == field_name)
     }) {
-        if column.ty == *field_ty {
+        let uploaded_file_ref = matches!(field_ty, Type::Named(name) if name == "File")
+            && matches!(&column.ty, Type::Named(name) if name == "FileRef");
+        if column.ty == *field_ty || uploaded_file_ref {
             if submitted.is_none() && matches!(field_ty, Type::Bool) && column.default.is_none() {
                 return Ok(RuntimeValue::Bool(false));
             }
@@ -250,6 +311,35 @@ pub(crate) fn execute_typed_form_action(
     }
     let is_postgres = zelyra_database::is_postgres_url(database_url);
     zelyra_database::with_decision_transaction(database_url, |transaction| {
+        if mapping.public_token_context {
+            let target = public_token_target(form)
+                .map_err(|message| zelyra_database::DatabaseError { message })?;
+            let token_hash = public_token_digest(path_params, &target).ok_or_else(|| {
+                zelyra_database::DatabaseError {
+                    message: "public token is missing".into(),
+                }
+            })?;
+            let locked = public_token_select_query(&target, token_hash, is_postgres, true);
+            let Some((record_id, tenant_id)) =
+                parse_public_token_row(&transaction.execute(&locked)?)
+                    .map_err(|message| zelyra_database::DatabaseError { message })?
+            else {
+                return Err(zelyra_database::DatabaseError {
+                    message: "public token is invalid or expired".into(),
+                });
+            };
+            let supplied_record_id = path_params
+                .get("public_record_id")
+                .and_then(|value| value.parse::<i64>().ok());
+            let supplied_tenant_id = path_params
+                .get("public_tenant_id")
+                .and_then(|value| value.parse::<i64>().ok());
+            if supplied_record_id != Some(record_id) || supplied_tenant_id != Some(tenant_id) {
+                return Err(zelyra_database::DatabaseError {
+                    message: "public token context changed before action execution".into(),
+                });
+            }
+        }
         if let Some(context) = tenant_context {
             let mut authorized = false;
             for query in tenant_access_queries(context, is_postgres, Some(context.tenant_id), true)
@@ -282,6 +372,19 @@ pub(crate) fn execute_typed_form_action(
             &mut query,
         );
         if let Some(error) = outcome.error {
+            for marker in [
+                "ZELYRA_ACTION_GUARD:",
+                "ZELYRA_CHILD_VALIDATION:",
+                "ZELYRA_TENANT_DENIED:",
+                "ZELYRA_NOT_FOUND:",
+                "ZELYRA_CONFLICT:",
+            ] {
+                if let Some(position) = error.message.find(marker) {
+                    return Err(zelyra_database::DatabaseError {
+                        message: error.message[position..].to_owned(),
+                    });
+                }
+            }
             return Err(zelyra_database::DatabaseError {
                 message: format!("typed form action failed: {}", error.message),
             });
@@ -317,6 +420,25 @@ pub(crate) fn execute_typed_form_action(
 mod tests {
     use super::*;
     use zelyra_ast::{Span, TableStateMachineDef, TableStateTransitionDef};
+
+    #[test]
+    fn four_eyes_runtime_diagnostic_is_localized_without_changing_its_code() {
+        let message = "E-BUSINESS-014: four-eyes rule violation; the authenticated user cannot approve a record they created (creator field `created_by`). Solution: use an independent approver.";
+        let german = localize_business_diagnostic(message, UiLanguage::German);
+        assert!(german.starts_with("E-BUSINESS-014:"));
+        assert!(german.contains("Vier-Augen-Regel verletzt"));
+        assert!(german.contains("Erstellerfeld `created_by`"));
+        assert!(german.contains("unabhängige Genehmigungsinstanz"));
+        assert!(german.contains("Lösung:"));
+        let english = localize_business_diagnostic(message, UiLanguage::English);
+        assert!(english.starts_with("E-BUSINESS-014:"));
+        assert!(english.contains("creator field `created_by`"));
+        assert!(english.contains("Solution: Use an independent approver."));
+        assert_eq!(
+            localize_business_diagnostic("unrecognized policy error", UiLanguage::German),
+            "unrecognized policy error"
+        );
+    }
 
     fn sample_machine() -> TableStateMachineDef {
         TableStateMachineDef {
@@ -371,9 +493,11 @@ mod tests {
             &["approver".into()],
         );
         assert!(
-            self_approval
-                .as_deref()
-                .is_some_and(|msg| msg.contains("four-eyes violation")),
+            self_approval.as_deref().is_some_and(|msg| {
+                msg.contains("E-BUSINESS-014")
+                    && msg.contains("independent approver")
+                    && msg.contains("created_by")
+            }),
             "{self_approval:?}"
         );
 

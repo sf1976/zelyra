@@ -1642,6 +1642,959 @@ fn main() {
 }
 
 #[test]
+fn calendar_local_time_resolution_is_typed_and_never_uses_server_timezone() {
+    let source = r#"
+fn main() {
+    match resolve_local_datetime_result(date("2024-10-27"), time("02:30:00"), "Europe/Berlin", "earlier") {
+        Ok(earlier) => {
+            match resolve_local_datetime_result(date("2024-10-27"), time("02:30:00"), "Europe/Berlin", "later") {
+                Ok(later) => { print(later > earlier) }
+                Err(_) => { print(false) }
+            }
+        }
+        Err(_) => { print(false) }
+    }
+    match resolve_local_datetime_result(date("2024-03-31"), time("02:30:00"), "Europe/Berlin", "reject") {
+        Ok(_) => { print("gap-accepted") }
+        Err(_) => { print("gap-rejected") }
+    }
+    match resolve_local_datetime_result(date("2024-03-31"), time("02:30:00"), "Europe/Berlin", "next_valid") {
+        Ok(value) => { print(value) }
+        Err(_) => { print("gap-unresolved") }
+    }
+    match resolve_local_datetime_result(date("2024-01-15"), time("12:00:00"), "Not/A_Time_Zone", "reject") {
+        Ok(_) => { print("unknown-zone-accepted") }
+        Err(_) => { print("unknown-zone-rejected") }
+    }
+}
+"#;
+    assert_eq!(
+        run(source),
+        [
+            "true",
+            "gap-rejected",
+            "1711846800000",
+            "unknown-zone-rejected"
+        ]
+    );
+}
+
+#[test]
+fn calendar_free_windows_apply_buffers_merge_and_clip_occupied_intervals() {
+    let result = pure_builtins::execute_pure_builtin(
+        "calendar_free_windows_result",
+        vec![
+            Value::Timestamp(0),
+            Value::Timestamp(100),
+            Value::Array(vec![
+                Value::Tuple(vec![Value::Timestamp(30), Value::Timestamp(40)]),
+                Value::Tuple(vec![Value::Timestamp(20), Value::Timestamp(35)]),
+                Value::Tuple(vec![Value::Timestamp(80), Value::Timestamp(90)]),
+            ]),
+            Value::Duration(5),
+            Value::Duration(10),
+        ],
+        Span::default(),
+    )
+    .unwrap();
+    let Value::Result(Ok(windows)) = result else {
+        panic!("expected free windows, got {result:?}");
+    };
+    assert_eq!(
+        *windows,
+        Value::Array(vec![
+            Value::Tuple(vec![Value::Timestamp(0), Value::Timestamp(15)]),
+            Value::Tuple(vec![Value::Timestamp(50), Value::Timestamp(75)]),
+        ])
+    );
+}
+
+#[test]
+fn calendar_free_windows_use_half_open_intervals_and_validate_inputs() {
+    let compute = |busy, buffer_before, buffer_after| {
+        pure_builtins::execute_pure_builtin(
+            "calendar_free_windows_result",
+            vec![
+                Value::Timestamp(0),
+                Value::Timestamp(100),
+                busy,
+                Value::Duration(buffer_before),
+                Value::Duration(buffer_after),
+            ],
+            Span::default(),
+        )
+        .unwrap()
+    };
+
+    let Value::Result(Ok(windows)) = compute(
+        Value::Array(vec![
+            Value::Tuple(vec![Value::Timestamp(20), Value::Timestamp(30)]),
+            Value::Tuple(vec![Value::Timestamp(30), Value::Timestamp(40)]),
+        ]),
+        0,
+        0,
+    ) else {
+        panic!("expected half-open free windows");
+    };
+    assert_eq!(
+        *windows,
+        Value::Array(vec![
+            Value::Tuple(vec![Value::Timestamp(0), Value::Timestamp(20)]),
+            Value::Tuple(vec![Value::Timestamp(40), Value::Timestamp(100)]),
+        ])
+    );
+
+    for (busy, before, after, expected_error) in [
+        (
+            Value::Array(vec![Value::Tuple(vec![
+                Value::Timestamp(30),
+                Value::Timestamp(20),
+            ])]),
+            0,
+            0,
+            "must be a non-empty, valid UTC interval",
+        ),
+        (
+            Value::Array(Vec::new()),
+            -1,
+            0,
+            "buffers must be non-negative",
+        ),
+        (
+            Value::Array(vec![Value::String("invalid".into())]),
+            0,
+            0,
+            "must be a (Timestamp, Timestamp) pair",
+        ),
+    ] {
+        let Value::Result(Err(reason)) = compute(busy, before, after) else {
+            panic!("expected a controlled calendar error");
+        };
+        let Value::String(reason) = *reason else {
+            panic!("calendar error must be returned as a String");
+        };
+        assert!(reason.contains(expected_error));
+    }
+}
+
+#[test]
+fn calendar_free_windows_has_a_checked_timestamp_tuple_signature() {
+    let valid = r#"
+fn free_windows(
+    start: Timestamp,
+    end: Timestamp,
+    busy: List<Tuple<Timestamp, Timestamp>>,
+    before: Duration,
+    after: Duration
+) -> Result<List<Tuple<Timestamp, Timestamp>>, String> {
+    return calendar_free_windows_result(start, end, busy, before, after)
+}
+fn main() {}
+"#;
+    let program = parse(&lex(valid).unwrap()).unwrap();
+    check(&program).unwrap();
+
+    let result = execute_function(
+        &program,
+        "free_windows",
+        vec![
+            Value::Timestamp(0),
+            Value::Timestamp(100),
+            Value::Array(vec![Value::Tuple(vec![
+                Value::Timestamp(25),
+                Value::Timestamp(50),
+            ])]),
+            Value::Duration(5),
+            Value::Duration(5),
+        ],
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        Value::Result(Ok(Box::new(Value::Array(vec![
+            Value::Tuple(vec![Value::Timestamp(0), Value::Timestamp(20)]),
+            Value::Tuple(vec![Value::Timestamp(55), Value::Timestamp(100)]),
+        ]))))
+    );
+
+    let invalid = valid.replace(
+        "busy: List<Tuple<Timestamp, Timestamp>>",
+        "busy: List<String>",
+    );
+    let program = parse(&lex(&invalid).unwrap()).unwrap();
+    assert!(check(&program).is_err());
+}
+
+#[test]
+fn calendar_capacity_check_counts_half_open_occupancy_and_validates_units() {
+    let signature = r#"
+fn capacity_available(
+    start: Timestamp,
+    end: Timestamp,
+    busy: List<Tuple<Timestamp, Timestamp>>,
+    capacity: Int,
+    requested: Int
+) -> Result<Bool, String> {
+    return calendar_capacity_available_result(start, end, busy, capacity, requested)
+}
+fn main() {}
+"#;
+    let program = parse(&lex(signature).unwrap()).unwrap();
+    check(&program).expect("capacity checks have a typed interval and unit contract");
+    let typed_result = execute_function(
+        &program,
+        "capacity_available",
+        vec![
+            Value::Timestamp(10),
+            Value::Timestamp(25),
+            Value::Array(vec![Value::Tuple(vec![
+                Value::Timestamp(0),
+                Value::Timestamp(20),
+            ])]),
+            Value::Int(2),
+            Value::Int(1),
+        ],
+        None,
+    )
+    .unwrap();
+    assert_eq!(typed_result, Value::Result(Ok(Box::new(Value::Bool(true)))));
+
+    let calculate = |start, end, busy, capacity, requested| {
+        pure_builtins::execute_pure_builtin(
+            "calendar_capacity_available_result",
+            vec![
+                Value::Timestamp(start),
+                Value::Timestamp(end),
+                Value::Array(busy),
+                Value::Int(capacity),
+                Value::Int(requested),
+            ],
+            Span::default(),
+        )
+        .unwrap()
+    };
+    let adjacent = vec![
+        Value::Tuple(vec![Value::Timestamp(0), Value::Timestamp(20)]),
+        Value::Tuple(vec![Value::Timestamp(20), Value::Timestamp(30)]),
+    ];
+    assert_eq!(
+        calculate(10, 25, adjacent.clone(), 2, 1),
+        Value::Result(Ok(Box::new(Value::Bool(true))))
+    );
+    assert_eq!(
+        calculate(10, 25, adjacent, 1, 1),
+        Value::Result(Ok(Box::new(Value::Bool(false))))
+    );
+    assert_eq!(
+        calculate(
+            10,
+            20,
+            vec![Value::Tuple(vec![
+                Value::Timestamp(0),
+                Value::Timestamp(10)
+            ])],
+            1,
+            1,
+        ),
+        Value::Result(Ok(Box::new(Value::Bool(true))))
+    );
+    assert!(matches!(
+        calculate(10, 20, Vec::new(), 0, 1),
+        Value::Result(Err(_))
+    ));
+}
+
+#[test]
+fn calendar_weighted_capacity_check_sums_persisted_event_units() {
+    let source = r#"
+fn capacity_available(
+    start: Timestamp,
+    end: Timestamp,
+    busy: List<Tuple<Timestamp, Timestamp, Int>>,
+    capacity: Int,
+    requested: Int
+) -> Result<Bool, String> {
+    return calendar_weighted_capacity_available_result(start, end, busy, capacity, requested)
+}
+fn main() {}
+"#;
+    let program = parse(&lex(source).unwrap()).unwrap();
+    check(&program).expect("weighted capacity requires UTC bounds and positive unit counts");
+
+    let event = |start, end, units| {
+        Value::Tuple(vec![
+            Value::Timestamp(start),
+            Value::Timestamp(end),
+            Value::Int(units),
+        ])
+    };
+    let calculate = |busy, requested| {
+        execute_function(
+            &program,
+            "capacity_available",
+            vec![
+                Value::Timestamp(10),
+                Value::Timestamp(20),
+                Value::Array(busy),
+                Value::Int(4),
+                Value::Int(requested),
+            ],
+            None,
+        )
+        .unwrap()
+    };
+
+    assert_eq!(
+        calculate(vec![event(0, 15, 2)], 1),
+        Value::Result(Ok(Box::new(Value::Bool(true)))),
+        "two occupied units leave room for one more"
+    );
+    assert_eq!(
+        calculate(vec![event(0, 15, 2)], 3),
+        Value::Result(Ok(Box::new(Value::Bool(false)))),
+        "two occupied plus three requested units exceed capacity four"
+    );
+    assert_eq!(
+        calculate(vec![event(0, 10, 4)], 4),
+        Value::Result(Ok(Box::new(Value::Bool(true)))),
+        "half-open adjacent intervals do not overlap"
+    );
+    assert!(matches!(
+        calculate(vec![event(0, 15, 0)], 1),
+        Value::Result(Err(_))
+    ));
+    assert!(matches!(
+        calculate(vec![event(0, 15, -1)], 1),
+        Value::Result(Err(_))
+    ));
+
+    let invalid_signature = source.replace(
+        "List<Tuple<Timestamp, Timestamp, Int>>",
+        "List<Tuple<Timestamp, Timestamp>>",
+    );
+    assert!(check(&parse(&lex(&invalid_signature).unwrap()).unwrap()).is_err());
+}
+
+#[test]
+fn calendar_icalendar_feed_escapes_text_folds_utf8_and_rejects_duplicate_uids() {
+    let source = r#"
+fn render(events: List<Tuple<String, Timestamp, Timestamp, String, String>>, generated_at: Timestamp) -> Result<String, String> {
+    return calendar_icalendar_result(events, generated_at)
+}
+fn main() {}
+"#;
+    let program = parse(&lex(source).unwrap()).unwrap();
+    check(&program).expect("iCalendar feed input has a checked tuple signature");
+    let event = |uid: &str, summary: &str, description: &str| {
+        Value::Tuple(vec![
+            Value::String(uid.into()),
+            Value::Timestamp(1_000),
+            Value::Timestamp(2_000),
+            Value::String(summary.into()),
+            Value::String(description.into()),
+        ])
+    };
+    let feed = execute_function(
+        &program,
+        "render",
+        vec![
+            Value::Array(vec![event(
+                "appointment-1@example.test",
+                "Review, v1; \\slot\nNext",
+                "line one\r\nline two",
+            )]),
+            Value::Timestamp(0),
+        ],
+        None,
+    )
+    .unwrap();
+    let Value::Result(Ok(feed)) = feed else {
+        panic!("expected a generated iCalendar feed, got {feed:?}");
+    };
+    let Value::String(feed) = *feed else {
+        panic!("iCalendar feed result must contain a String");
+    };
+    assert!(feed.starts_with(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Zelyra//Native Calendar//EN\r\n"
+    ));
+    assert!(feed.contains("DTSTAMP:19700101T000000Z\r\n"));
+    assert!(feed.contains("DTSTART:19700101T000001Z\r\n"));
+    assert!(feed.contains("DTEND:19700101T000002Z\r\n"));
+    assert!(feed.contains("SUMMARY:Review\\, v1\\; \\\\slot\\nNext\r\n"));
+    assert!(feed.contains("DESCRIPTION:line one\\nline two\r\n"));
+    assert!(feed.ends_with("END:VCALENDAR\r\n"));
+    assert!(!feed.contains("\r\nNext"));
+
+    let long_feed = execute_function(
+        &program,
+        "render",
+        vec![
+            Value::Array(vec![event("long@example.test", &"ü".repeat(80), "")]),
+            Value::Timestamp(0),
+        ],
+        None,
+    )
+    .unwrap();
+    let Value::Result(Ok(long_feed)) = long_feed else {
+        panic!("expected a folded iCalendar feed");
+    };
+    let Value::String(long_feed) = *long_feed else {
+        panic!("iCalendar feed result must contain a String");
+    };
+    assert!(long_feed.contains("\r\n "));
+    assert!(long_feed
+        .split("\r\n")
+        .filter(|line| !line.is_empty())
+        .all(|line| line.len() <= 75));
+
+    let duplicate = pure_builtins::execute_pure_builtin(
+        "calendar_icalendar_result",
+        vec![
+            Value::Array(vec![
+                event("duplicate", "one", ""),
+                event("duplicate", "two", ""),
+            ]),
+            Value::Timestamp(0),
+        ],
+        Span::default(),
+    )
+    .unwrap();
+    assert!(matches!(duplicate, Value::Result(Err(_))));
+}
+
+#[test]
+fn calendar_declaration_checks_tenant_resource_time_and_state_bindings() {
+    let source = r#"
+type TenantId = Id
+table rooms scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+}
+table appointments scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    room: Room required
+    begins_at: Timestamp required
+    finishes_at: Timestamp required
+    status: String(24) required default "Requested"
+    states status {
+        Requested -> Confirmed, Cancelled
+        Confirmed -> Cancelled
+        Cancelled -> final
+    }
+    calendar Appointments {
+        resource: room
+        starts_at: begins_at
+        ends_at: finishes_at
+        state: status
+        occupying_states: [Requested, Confirmed]
+    }
+}
+fn main() {}
+"#;
+    check(&parse(&lex(source).unwrap()).unwrap()).expect("valid tenant calendar declaration");
+
+    let missing_start = source.replace("starts_at: begins_at", "starts_at: starts_missing");
+    let errors = check(&parse(&lex(&missing_start).unwrap()).unwrap())
+        .expect_err("calendar fields must exist in the event table");
+    let error = errors
+        .iter()
+        .find(|error| error.code == "E-CALENDAR-003")
+        .expect("calendar field diagnostic");
+    assert_eq!(
+        error.span.start,
+        missing_start.find("starts_missing").unwrap()
+    );
+
+    let wrong_start_type =
+        source.replace("begins_at: Timestamp required", "begins_at: Date required");
+    let errors = check(&parse(&lex(&wrong_start_type).unwrap()).unwrap())
+        .expect_err("calendar boundaries must use UTC Timestamps");
+    assert!(errors.iter().any(|error| error.code == "E-CALENDAR-003"));
+
+    let unknown_state = source.replace("[Requested, Confirmed]", "[Requested, Unknown]");
+    let errors = check(&parse(&lex(&unknown_state).unwrap()).unwrap())
+        .expect_err("occupying states must belong to the declared state machine");
+    assert!(errors.iter().any(|error| error.code == "E-CALENDAR-004"));
+
+    let no_occupying_states = source.replace("[Requested, Confirmed]", "[]");
+    let errors = check(&parse(&lex(&no_occupying_states).unwrap()).unwrap())
+        .expect_err("a calendar must declare at least one occupying state");
+    let error = errors
+        .iter()
+        .find(|error| error.code == "E-CALENDAR-004")
+        .expect("occupying-state diagnostic");
+    assert_eq!(
+        error.span.start,
+        no_occupying_states.find("occupying_states").unwrap()
+    );
+
+    let unscoped_resource = source.replace(
+        "table rooms scoped by tenant_id: TenantId {",
+        "table rooms {",
+    );
+    let errors = check(&parse(&lex(&unscoped_resource).unwrap()).unwrap())
+        .expect_err("calendar resources must use the event tenant identity");
+    assert!(errors.iter().any(|error| error.code == "E-CALENDAR-002"));
+}
+
+#[test]
+fn calendar_occupied_query_is_typed_and_requires_database_read() {
+    let prefix = r#"
+type TenantId = Id
+table rooms scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+}
+table appointments scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    room: Room required
+    begins_at: Timestamp required
+    finishes_at: Timestamp required
+    status: String(24) required default "Requested"
+    states status {
+        Requested -> Confirmed, Cancelled
+        Confirmed -> Cancelled
+        Cancelled -> final
+    }
+    calendar Appointments {
+        resource: room
+        starts_at: begins_at
+        ends_at: finishes_at
+        state: status
+        occupying_states: [Requested, Confirmed]
+    }
+}
+"#;
+    let valid = format!(
+        "{prefix}\nfn load(tenant: TenantId, room_id: Id, start: Timestamp, end: Timestamp) -> Tuple<Timestamp, Timestamp>[] uses Database(read) {{ return calendar_occupied_intervals(\"Appointments\", tenant, room_id, start, end) }}\nfn main() {{}}"
+    );
+    let program = parse(&lex(&valid).unwrap()).unwrap();
+    check(&program).expect("calendar query inputs match checked binding");
+    check_capabilities(&program).expect("calendar query declares database read");
+
+    let unprivileged = valid.replace(" uses Database(read)", "");
+    let program = parse(&lex(&unprivileged).unwrap()).unwrap();
+    check(&program).expect("ordinary type checking is separate from effects");
+    assert!(check_capabilities(&program).is_err());
+
+    let wrong_resource = valid.replace("room_id: Id", "room_id: String");
+    let program = parse(&lex(&wrong_resource).unwrap()).unwrap();
+    assert!(check(&program).is_err());
+
+    let dynamic_name = valid.replace(
+        "calendar_occupied_intervals(\"Appointments\", tenant",
+        "calendar_occupied_intervals(calendar_name, tenant",
+    );
+    let dynamic_name = dynamic_name.replace(
+        "fn load(tenant: TenantId,",
+        "fn load(calendar_name: String, tenant: TenantId,",
+    );
+    let program = parse(&lex(&dynamic_name).unwrap()).unwrap();
+    assert!(check(&program).is_err());
+}
+
+#[test]
+fn calendar_occupied_query_executes_parameterized_tenant_scoped_sql() {
+    struct CalendarDatabaseHost {
+        query: std::sync::Mutex<Option<zelyra_database::Query>>,
+    }
+
+    impl HostServices for CalendarDatabaseHost {
+        fn unix_time_millis(&self) -> Result<i64, String> {
+            Ok(0)
+        }
+
+        fn environment_variable(&self, _name: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+
+        fn fill_random(&self, output: &mut [u8]) -> Result<(), String> {
+            output.fill(0);
+            Ok(())
+        }
+
+        fn execute_database_query(
+            &self,
+            database_url: &str,
+            query: &zelyra_database::Query,
+        ) -> Result<zelyra_database::QueryResult, String> {
+            assert_eq!(
+                database_url,
+                "mysql://operator:secret@localhost/calendar_test"
+            );
+            *self
+                .query
+                .lock()
+                .map_err(|_| "query capture lock poisoned".to_owned())? = Some(query.clone());
+            Ok(zelyra_database::QueryResult {
+                columns: vec!["calendar_start".into(), "calendar_end".into()],
+                rows: vec![vec![
+                    "1970-01-01 00:00:01.000".into(),
+                    "1970-01-01 00:00:02.000".into(),
+                ]],
+                nulls: vec![vec![false, false]],
+                column_types: vec![
+                    zelyra_database::QueryColumnType::Timestamp,
+                    zelyra_database::QueryColumnType::Timestamp,
+                ],
+            })
+        }
+
+        fn validate_database_storage(
+            &self,
+            _database_url: &str,
+            _schema: &zelyra_database::Schema,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let source = r#"
+database Main { engine: mariadb }
+type TenantId = Id
+table rooms scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+}
+table appointments scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    room: Room required
+    begins_at: Timestamp required
+    finishes_at: Timestamp required
+    status: String(24) required default "Requested"
+    states status {
+        Requested -> Confirmed, Cancelled
+        Confirmed -> Cancelled
+        Cancelled -> final
+    }
+    calendar Appointments {
+        resource: room
+        starts_at: begins_at
+        ends_at: finishes_at
+        state: status
+        occupying_states: [Requested, Confirmed]
+    }
+}
+fn load(tenant: TenantId, room_id: Id, start: Timestamp, end: Timestamp) -> Tuple<Timestamp, Timestamp>[] uses Database(read: [appointments]) {
+    return calendar_occupied_intervals("Appointments", tenant, room_id, start, end)
+}
+fn main() {}
+"#;
+    let program = parse(&lex(source).unwrap()).unwrap();
+    check(&program).unwrap();
+    let host = Arc::new(CalendarDatabaseHost {
+        query: std::sync::Mutex::new(None),
+    });
+    let host_services: Arc<dyn HostServices> = host.clone();
+    let result = execute_function_with_host_services_and_capabilities_and_policies(
+        &program,
+        "load",
+        vec![
+            Value::Int(7),
+            Value::Int(12),
+            Value::Timestamp(500),
+            Value::Timestamp(2_500),
+        ],
+        Some("mysql://operator:secret@localhost/calendar_test"),
+        None,
+        None,
+        host_services,
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        Value::Array(vec![Value::Tuple(vec![
+            Value::Timestamp(1_000),
+            Value::Timestamp(2_000),
+        ])])
+    );
+    let query = host.query.lock().unwrap().clone().unwrap();
+    assert!(query.sql.contains("`tenant_id` = :calendar_tenant_id"));
+    assert!(query.sql.contains("`room_id` = :calendar_resource_id"));
+    assert!(query.sql.contains("`status` IN ("));
+    assert!(query.sql.contains("`begins_at` < :calendar_window_end"));
+    assert!(query.sql.contains("`finishes_at` > :calendar_window_start"));
+    assert!(matches!(
+        query.params[0].1,
+        zelyra_database::QueryValue::Int(7)
+    ));
+    assert!(matches!(
+        query.params[1].1,
+        zelyra_database::QueryValue::Int(12)
+    ));
+
+    let denied_host = Arc::new(CalendarDatabaseHost {
+        query: std::sync::Mutex::new(None),
+    });
+    let denied_host_services: Arc<dyn HostServices> = denied_host.clone();
+    let restricted_source = source.replace(
+        "uses Database(read: [appointments])",
+        "uses Database(read: [rooms])",
+    );
+    let restricted_program = parse(&lex(&restricted_source).unwrap()).unwrap();
+    check(&restricted_program).unwrap();
+    let error = execute_function_with_host_services_and_capabilities_and_policies(
+        &restricted_program,
+        "load",
+        vec![
+            Value::Int(7),
+            Value::Int(12),
+            Value::Timestamp(500),
+            Value::Timestamp(2_500),
+        ],
+        Some("mysql://operator:secret@localhost/calendar_test"),
+        None,
+        None,
+        denied_host_services,
+    )
+    .expect_err("a grant for another table must not authorize calendar access");
+    assert!(error.message.contains("Database(read: [appointments])"));
+    assert!(denied_host.query.lock().unwrap().is_none());
+
+    let api_error = execute_api_function_with_capabilities_and_policies(
+        &program,
+        "load",
+        vec![
+            Value::Int(7),
+            Value::Int(12),
+            Value::Timestamp(500),
+            Value::Timestamp(2_500),
+        ],
+        Some("mysql://operator:secret@localhost/calendar_test"),
+        None,
+        None,
+        Some(8),
+    )
+    .expect_err("API calendar queries must use the verified session tenant");
+    assert!(api_error.message.contains("verified API session"));
+}
+
+#[test]
+fn calendar_reservation_lock_requires_transaction_and_locks_resource_before_reading_events() {
+    let source = r#"
+database Main { engine: mariadb }
+type TenantId = Id
+table rooms scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+}
+table appointments scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    room: Room required
+    begins_at: Timestamp required
+    finishes_at: Timestamp required
+    status: String(24) required default "Requested"
+    states status {
+        Requested -> Confirmed, Cancelled
+        Confirmed -> Cancelled
+        Cancelled -> final
+    }
+    calendar Appointments {
+        resource: room
+        starts_at: begins_at
+        ends_at: finishes_at
+        state: status
+        occupying_states: [Requested, Confirmed]
+    }
+}
+fn reserve(tenant: TenantId, room_id: Id, start: Timestamp, end: Timestamp) -> Tuple<Timestamp, Timestamp>[] uses Database(read: [appointments, rooms]), Database(write: [appointments]) {
+    transaction {
+        return calendar_reserve_lock_intervals("Appointments", tenant, room_id, start, end)
+    }
+}
+fn no_transaction(tenant: TenantId, room_id: Id, start: Timestamp, end: Timestamp) -> Tuple<Timestamp, Timestamp>[] uses Database(read: [appointments, rooms]), Database(write: [appointments]) {
+    return calendar_reserve_lock_intervals("Appointments", tenant, room_id, start, end)
+}
+fn wrong_scope(tenant: TenantId, room_id: Id, start: Timestamp, end: Timestamp) -> Tuple<Timestamp, Timestamp>[] uses Database(read: [appointments]), Database(write: [appointments]) {
+    transaction {
+        return calendar_reserve_lock_intervals("Appointments", tenant, room_id, start, end)
+    }
+}
+fn main() {}
+"#;
+    let program = parse(&lex(source).unwrap()).unwrap();
+    check(&program).unwrap();
+    check_capabilities(&program).expect("calendar reservation lock declares read and write access");
+
+    let no_transaction_error = execute_function_with_capabilities_and_policies(
+        &program,
+        "no_transaction",
+        vec![
+            Value::Int(7),
+            Value::Int(12),
+            Value::Timestamp(500),
+            Value::Timestamp(2_500),
+        ],
+        None,
+        None,
+        None,
+    )
+    .expect_err("calendar reservation locks must not run outside a transaction");
+    assert!(no_transaction_error
+        .message
+        .contains("requires an active database transaction"));
+
+    struct CalendarReservationHost {
+        queries: Arc<std::sync::Mutex<Vec<zelyra_database::Query>>>,
+        postgres_isolation: String,
+    }
+    impl HostServices for CalendarReservationHost {
+        fn unix_time_millis(&self) -> Result<i64, String> {
+            Ok(0)
+        }
+
+        fn environment_variable(&self, _name: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+
+        fn fill_random(&self, output: &mut [u8]) -> Result<(), String> {
+            output.fill(0);
+            Ok(())
+        }
+
+        fn run_database_transaction(
+            &self,
+            _database_url: &str,
+            operation: &mut DatabaseTransactionOperation<'_>,
+        ) -> Result<(), String> {
+            let queries = Arc::clone(&self.queries);
+            let postgres_isolation = self.postgres_isolation.clone();
+            let mut query_executor = move |query: &zelyra_database::Query| {
+                if query.sql == "SELECT current_setting('transaction_isolation')" {
+                    return Ok(zelyra_database::QueryResult {
+                        columns: vec!["transaction_isolation".into()],
+                        rows: vec![vec![postgres_isolation.clone()]],
+                        nulls: vec![vec![false]],
+                        column_types: vec![zelyra_database::QueryColumnType::Text],
+                    });
+                }
+                let mut queries = queries
+                    .lock()
+                    .map_err(|_| "query capture lock poisoned".to_owned())?;
+                queries.push(query.clone());
+                if queries.len() == 1 {
+                    Ok(zelyra_database::QueryResult {
+                        columns: vec!["calendar_resource_id".into()],
+                        rows: vec![vec!["12".into()]],
+                        nulls: vec![vec![false]],
+                        column_types: vec![zelyra_database::QueryColumnType::Integer],
+                    })
+                } else {
+                    Ok(zelyra_database::QueryResult {
+                        columns: vec!["calendar_start".into(), "calendar_end".into()],
+                        rows: vec![vec![
+                            "1970-01-01 00:00:01.000".into(),
+                            "1970-01-01 00:00:02.000".into(),
+                        ]],
+                        nulls: vec![vec![false, false]],
+                        column_types: vec![
+                            zelyra_database::QueryColumnType::Timestamp,
+                            zelyra_database::QueryColumnType::Timestamp,
+                        ],
+                    })
+                }
+            };
+            operation(&mut query_executor)
+        }
+
+        fn validate_database_storage(
+            &self,
+            _database_url: &str,
+            _schema: &zelyra_database::Schema,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let host: Arc<dyn HostServices> = Arc::new(CalendarReservationHost {
+        queries: Arc::clone(&queries),
+        postgres_isolation: "read committed".into(),
+    });
+    let result = execute_function_with_host_services_and_capabilities_and_policies(
+        &program,
+        "reserve",
+        vec![
+            Value::Int(7),
+            Value::Int(12),
+            Value::Timestamp(500),
+            Value::Timestamp(2_500),
+        ],
+        Some("mysql://operator:secret@localhost/calendar_test"),
+        None,
+        None,
+        Arc::clone(&host),
+    );
+    assert_eq!(
+        result,
+        Ok(Value::Array(vec![Value::Tuple(vec![
+            Value::Timestamp(1_000),
+            Value::Timestamp(2_000),
+        ])])),
+    );
+    let captured_queries = queries.lock().unwrap();
+    assert_eq!(captured_queries.len(), 2);
+    assert!(captured_queries[0].sql.contains("FROM `rooms`"));
+    assert!(captured_queries[0].sql.ends_with("LIMIT 1 FOR UPDATE"));
+    assert!(captured_queries[1].sql.ends_with("LIMIT 100001 FOR UPDATE"));
+    assert!(captured_queries[0]
+        .sql
+        .contains("`tenant_id` = :calendar_resource_tenant_id"));
+    assert!(captured_queries[1]
+        .sql
+        .contains("`tenant_id` = :calendar_tenant_id"));
+    drop(captured_queries);
+
+    let restricted_error = execute_function_with_host_services_and_capabilities_and_policies(
+        &program,
+        "wrong_scope",
+        vec![
+            Value::Int(7),
+            Value::Int(12),
+            Value::Timestamp(500),
+            Value::Timestamp(2_500),
+        ],
+        Some("mysql://operator:secret@localhost/calendar_test"),
+        None,
+        None,
+        host,
+    )
+    .expect_err("calendar locks must require a resource-table read scope");
+    assert!(restricted_error.message.contains("Database(read: [rooms])"));
+    assert_eq!(queries.lock().unwrap().len(), 2);
+
+    let postgres_queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let postgres_host: Arc<dyn HostServices> = Arc::new(CalendarReservationHost {
+        queries: Arc::clone(&postgres_queries),
+        postgres_isolation: "repeatable read".into(),
+    });
+    let isolation_error = execute_function_with_host_services_and_capabilities_and_policies(
+        &program,
+        "reserve",
+        vec![
+            Value::Int(7),
+            Value::Int(12),
+            Value::Timestamp(500),
+            Value::Timestamp(2_500),
+        ],
+        Some("postgres://operator:secret@localhost/calendar_test"),
+        None,
+        None,
+        postgres_host,
+    )
+    .expect_err("PostgreSQL repeatable-read cannot provide the required current read");
+    assert!(isolation_error
+        .message
+        .contains("requires READ COMMITTED transaction isolation"));
+    assert!(postgres_queries.lock().unwrap().is_empty());
+}
+
+#[test]
 fn decimal_quantize_rejects_invalid_scale_and_rounding_mode() {
     assert!(quantize_decimal(1, 10, "half_up").is_err());
     assert!(quantize_decimal(1, 2, "bankers_maybe").is_err());
@@ -3445,6 +4398,7 @@ fn performs_http_get_with_network_policy() {
 fn injected_network_host_receives_only_policy_checked_requests() {
     struct NetworkHost {
         calls: AtomicUsize,
+        public_calls: AtomicUsize,
         response_body: Vec<u8>,
         response_headers: Vec<(String, String)>,
     }
@@ -3481,6 +4435,29 @@ fn injected_network_host_receives_only_policy_checked_requests() {
                 body: self.response_body.clone(),
             })
         }
+
+        fn http_request_public(
+            &self,
+            method: &str,
+            url: &str,
+            headers: &[(String, String)],
+            body: Option<&[u8]>,
+            timeout_ms: u64,
+            max_response_bytes: usize,
+        ) -> Result<HostHttpResponse, String> {
+            assert_eq!(method, "POST");
+            assert_eq!(url, "https://api.example.test/customers");
+            assert_eq!(headers, [("x-request-id".into(), "test-7".into())]);
+            assert_eq!(body, Some(b"payload".as_slice()));
+            assert_eq!(timeout_ms, 321);
+            assert_eq!(max_response_bytes, 8);
+            self.public_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(HostHttpResponse {
+                status: 202,
+                headers: self.response_headers.clone(),
+                body: self.response_body.clone(),
+            })
+        }
     }
 
     let program = parse(
@@ -3492,6 +4469,7 @@ fn injected_network_host_receives_only_policy_checked_requests() {
     check_capabilities(&program).unwrap();
     let host = Arc::new(NetworkHost {
         calls: AtomicUsize::new(0),
+        public_calls: AtomicUsize::new(0),
         response_body: b"accepted".to_vec(),
         response_headers: vec![("content-type".into(), "text/plain".into())],
     });
@@ -3525,6 +4503,7 @@ fn injected_network_host_receives_only_policy_checked_requests() {
     assert_eq!(fields.get("status"), Some(&Value::Int(202)));
     assert_eq!(fields.get("body"), Some(&Value::String("accepted".into())));
     assert_eq!(host.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(host.public_calls.load(Ordering::Relaxed), 0);
 
     let denied_grant = execute_function_with_host_services_and_capabilities_and_policies(
         &program,
@@ -3581,6 +4560,7 @@ fn injected_network_host_receives_only_policy_checked_requests() {
 
     let oversized = Arc::new(NetworkHost {
         calls: AtomicUsize::new(0),
+        public_calls: AtomicUsize::new(0),
         response_body: b"too large".to_vec(),
         response_headers: Vec::new(),
     });
@@ -3599,6 +4579,7 @@ fn injected_network_host_receives_only_policy_checked_requests() {
 
     let oversized_headers = Arc::new(NetworkHost {
         calls: AtomicUsize::new(0),
+        public_calls: AtomicUsize::new(0),
         response_body: b"ok".to_vec(),
         response_headers: vec![("x-large".into(), "x".repeat(65_537))],
     });
@@ -3616,7 +4597,159 @@ fn injected_network_host_receives_only_policy_checked_requests() {
         .message
         .contains("headers exceed the 65536 byte limit"));
     assert_eq!(oversized_headers.calls.load(Ordering::Relaxed), 1);
-    assert_eq!(HOST_SERVICES_API_VERSION, 9);
+    assert_eq!(HOST_SERVICES_API_VERSION, 10);
+}
+
+#[test]
+fn wildcard_network_policy_uses_public_https_transport_only() {
+    struct PublicNetworkHost {
+        regular_calls: AtomicUsize,
+        public_calls: AtomicUsize,
+    }
+    impl HostServices for PublicNetworkHost {
+        fn unix_time_millis(&self) -> Result<i64, String> {
+            Ok(0)
+        }
+        fn environment_variable(&self, _name: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn fill_random(&self, output: &mut [u8]) -> Result<(), String> {
+            output.fill(0);
+            Ok(())
+        }
+        fn http_request(
+            &self,
+            _method: &str,
+            _url: &str,
+            _headers: &[(String, String)],
+            _body: Option<&[u8]>,
+            _timeout_ms: u64,
+            _max_response_bytes: usize,
+        ) -> Result<HostHttpResponse, String> {
+            self.regular_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(HostHttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"regular".to_vec(),
+            })
+        }
+        fn http_request_public(
+            &self,
+            _method: &str,
+            _url: &str,
+            _headers: &[(String, String)],
+            _body: Option<&[u8]>,
+            _timeout_ms: u64,
+            _max_response_bytes: usize,
+        ) -> Result<HostHttpResponse, String> {
+            self.public_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(HostHttpResponse {
+                status: 202,
+                headers: Vec::new(),
+                body: b"public".to_vec(),
+            })
+        }
+    }
+
+    let program = parse(
+        &lex("fn request() -> HttpResponse uses Network { return http_request(\"POST\", \"https://api.example.test/customers\", [\"X-Request-ID: test-7\"], Some(\"payload\")) } fn main() {}")
+            .unwrap(),
+    )
+    .unwrap();
+    check(&program).unwrap();
+    check_capabilities(&program).unwrap();
+    let host = Arc::new(PublicNetworkHost {
+        regular_calls: AtomicUsize::new(0),
+        public_calls: AtomicUsize::new(0),
+    });
+    let grants = HashSet::from(["Network".to_owned()]);
+    let policy = RuntimePolicy {
+        filesystem: None,
+        network: Some(NetworkPolicy {
+            allowed_hosts: vec!["*".into()],
+            timeout_ms: 321,
+            max_response_bytes: 8,
+        }),
+        process: None,
+        mail: None,
+        step_budget: None,
+        max_stack_depth: None,
+        package_settings: None,
+    };
+    execute_function_with_host_services_and_capabilities_and_policies(
+        &program,
+        "request",
+        Vec::new(),
+        None,
+        Some(&grants),
+        Some(&policy),
+        host.clone(),
+    )
+    .unwrap();
+
+    let url_checked_by_policy = parse(
+        &lex("fn request(url: String) -> HttpResponse uses Network { return http_request(\"POST\", url, [], None) } fn main() {}")
+            .unwrap(),
+    )
+    .unwrap();
+    check(&url_checked_by_policy).unwrap();
+    check_capabilities(&url_checked_by_policy).unwrap();
+    for public_ip_url in [
+        "https://1.1.1.1/customers",
+        "https://[2001:4860:4860::8888]/customers",
+    ] {
+        execute_function_with_host_services_and_capabilities_and_policies(
+            &url_checked_by_policy,
+            "request",
+            vec![Value::String(public_ip_url.into())],
+            None,
+            Some(&grants),
+            Some(&policy),
+            host.clone(),
+        )
+        .unwrap();
+    }
+    assert_eq!(host.public_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(host.regular_calls.load(Ordering::Relaxed), 0);
+    for (rejected_url, expected_message) in [
+        ("http://api.example.test/customers", "requires an HTTPS URL"),
+        (
+            "https://api.example.test:8443/customers",
+            "requires an HTTPS URL",
+        ),
+        (
+            "https://user:secret@api.example.test/customers",
+            "invalid URL",
+        ),
+        (
+            "https://api.example.test/customers#section",
+            "requires an HTTPS URL",
+        ),
+        ("https://localhost/customers", "requires an HTTPS URL"),
+        ("https://service.local/customers", "requires an HTTPS URL"),
+        (
+            "https://service.localhost/customers",
+            "requires an HTTPS URL",
+        ),
+    ] {
+        let error = execute_function_with_host_services_and_capabilities_and_policies(
+            &url_checked_by_policy,
+            "request",
+            vec![Value::String(rejected_url.into())],
+            None,
+            Some(&grants),
+            Some(&policy),
+            host.clone(),
+        )
+        .expect_err("wildcard access must reject unsafe URLs before transport");
+        assert!(
+            error.message.contains(expected_message),
+            "{rejected_url}: {}",
+            error.message
+        );
+    }
+    assert_eq!(host.public_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(host.regular_calls.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -4724,7 +5857,7 @@ fn injected_host_services_drive_clock_environment_and_random_builtins() {
     assert!(invalid_time
         .message
         .contains("outside years 0001 through 9999"));
-    assert_eq!(HOST_SERVICES_API_VERSION, 9);
+    assert_eq!(HOST_SERVICES_API_VERSION, 10);
 }
 
 #[test]
@@ -4844,6 +5977,35 @@ fn main() { }
     check(&program).unwrap();
     check_capabilities(&program).unwrap();
 
+    let account_selection = parse(
+        &lex(
+            r#"fn enqueue(to: String) uses Email(accounts: ["billing"]), Database(write) {
+    transaction { mail_queue_account("billing", to, "Invoice", "Attached") }
+}
+fn main() { }"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    check(&account_selection).unwrap();
+    check_capabilities(&account_selection).unwrap();
+
+    let wrong_account_scope = parse(
+        &lex(
+            r#"fn enqueue(to: String) uses Email(accounts: ["default"]), Database(write) {
+    transaction { mail_queue_account("billing", to, "Invoice", "Attached") }
+}
+fn main() { }"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    check(&wrong_account_scope).unwrap();
+    let errors = check_capabilities(&wrong_account_scope).unwrap_err();
+    assert!(errors
+        .iter()
+        .any(|error| error.message.contains("Email(accounts: [billing])")));
+
     let missing_email = parse(
         &lex("fn main() { transaction { mail_queue(\"a@example.test\", \"Hi\", \"Body\") } }")
             .unwrap(),
@@ -4924,7 +6086,7 @@ table accounts { id: Id primary auto balance: Int required }
 struct Receipt { description: String }
 view ReceiptMail {
     props { description: String }
-    html { <p>{description}</p> }
+    html { <article><p>{description}</p><slot /></article> }
 }
 fn enqueue() uses Email, Database(write) {
     transaction {
@@ -4932,8 +6094,16 @@ fn enqueue() uses Email, Database(write) {
         sql { UPDATE accounts SET balance = 1 WHERE id = 1 }
     }
 }
+fn enqueue_calendar(calendar: String) uses Email, Database(write) {
+    transaction {
+        mail_queue("customer@example.test", "Meeting invitation", "A meeting is scheduled.", "meeting.ics", calendar)
+    }
+}
 fn invalid_recipient() uses Email, Database(write) {
     transaction { mail_queue("not-an-email", "Invoice ready", "Your invoice is ready.") }
+}
+fn invalid_calendar() uses Email, Database(write) {
+    transaction { mail_queue("customer@example.test", "Calendar", "See file.", "meeting.ics", "not an iCalendar feed") }
 }
 fn enqueue_template() uses Email(templates: ["ReceiptMail"]), Database(write: [_zelyra_outbox]) {
     receipt = Receipt { description: "<receipt>" }
@@ -4983,6 +6153,43 @@ fn main() {}
     ));
     drop(batches);
 
+    let calendar_feed = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Zelyra//Native Calendar//EN\r\nEND:VCALENDAR\r\n";
+    execute_function_with_host_services_and_capabilities_and_policies(
+        &program,
+        "enqueue_calendar",
+        vec![Value::String(calendar_feed.into())],
+        Some(database_url),
+        Some(&grants),
+        None,
+        Arc::clone(&host_services),
+    )
+    .unwrap();
+    assert_eq!(host.calls.load(Ordering::Relaxed), 2);
+    let batches = host.batches.lock().unwrap();
+    let zelyra_database::QueryValue::String(payload) = &batches[1].0[0].params[2].1 else {
+        panic!("expected a JSON mail payload");
+    };
+    let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
+    assert_eq!(payload["attachments"][0]["filename"], "meeting.ics");
+    assert_eq!(
+        payload["attachments"][0]["content_type"],
+        "text/calendar; charset=utf-8"
+    );
+    drop(batches);
+
+    let invalid_calendar = execute_function_with_host_services_and_capabilities_and_policies(
+        &program,
+        "invalid_calendar",
+        Vec::new(),
+        Some(database_url),
+        Some(&grants),
+        None,
+        Arc::clone(&host_services),
+    )
+    .unwrap_err();
+    assert!(invalid_calendar.message.contains("invalid message"));
+    assert_eq!(host.calls.load(Ordering::Relaxed), 2);
+
     let invalid = execute_function_with_host_services_and_capabilities_and_policies(
         &program,
         "invalid_recipient",
@@ -4994,7 +6201,7 @@ fn main() {}
     )
     .unwrap_err();
     assert!(invalid.message.contains("invalid message"));
-    assert_eq!(host.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(host.calls.load(Ordering::Relaxed), 2);
 
     let approved = HashSet::from([
         "Email(templates: [ReceiptMail])".to_owned(),
@@ -5011,9 +6218,9 @@ fn main() {}
     )
     .unwrap();
     let batches = host.batches.lock().unwrap();
-    assert!(batches[1].1);
-    assert_eq!(batches[1].0.len(), 1);
-    let zelyra_database::QueryValue::String(payload) = &batches[1].0[0].params[2].1 else {
+    assert!(batches[2].1);
+    assert_eq!(batches[2].0.len(), 1);
+    let zelyra_database::QueryValue::String(payload) = &batches[2].0[0].params[2].1 else {
         panic!("expected a JSON mail payload");
     };
     let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
@@ -5021,8 +6228,20 @@ fn main() {}
     assert!(payload["html"]
         .as_str()
         .unwrap()
-        .contains("<p>&lt;receipt&gt;</p>"));
+        .contains("<article><p>&lt;receipt&gt;</p></article>"));
     drop(batches);
+
+    execute_function_with_host_services_and_capabilities_and_policies(
+        &program,
+        "enqueue_template",
+        Vec::new(),
+        Some("postgresql://user:secret@127.0.0.1:5432/outbox_test"),
+        Some(&approved),
+        None,
+        host.clone(),
+    )
+    .unwrap();
+    assert_eq!(host.calls.load(Ordering::Relaxed), 4);
 
     let unapproved = source.replace(
         "Email(templates: [\"ReceiptMail\"])",
@@ -5045,7 +6264,7 @@ fn main() {}
     )
     .unwrap_err();
     assert!(error.message.contains("Email(templates: [ReceiptMail])"));
-    assert_eq!(host.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(host.calls.load(Ordering::Relaxed), 4);
 }
 
 #[test]
@@ -5189,6 +6408,150 @@ fn mail_delivery_uses_host_only_after_capability_and_smtp_allowlist_checks() {
 }
 
 #[test]
+fn tenant_mail_delivery_requires_matching_verified_tenant_and_selects_its_account() {
+    struct MailHost(Mutex<Vec<String>>);
+    impl HostServices for MailHost {
+        fn unix_time_millis(&self) -> Result<i64, String> {
+            Ok(0)
+        }
+        fn environment_variable(&self, _name: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn fill_random(&self, output: &mut [u8]) -> Result<(), String> {
+            output.fill(0);
+            Ok(())
+        }
+        fn deliver_outbox_message(
+            &self,
+            _event_id: &str,
+            _payload_json: &str,
+            mail: &MailPolicy,
+            _network: &NetworkPolicy,
+        ) -> Result<(), String> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(mail.host.clone().unwrap_or_default());
+            Ok(())
+        }
+    }
+
+    let account = |host: &str, from: &str| MailAccount {
+        host: host.into(),
+        port: 587,
+        security: "starttls".into(),
+        username: Some("smtp-user".into()),
+        password: Some("smtp-secret".into()),
+        ca_certificate_pem: None,
+        from: from.into(),
+        mandrill_webhook_url: None,
+        mandrill_webhook_key: None,
+    };
+    let mut policy = MailPolicy::default();
+    policy.tenant_accounts = HashMap::from([
+        (
+            17,
+            HashMap::from([
+                (
+                    "default".into(),
+                    account("smtp-seventeen.example.test", "17@example.test"),
+                ),
+                (
+                    "billing".into(),
+                    account("smtp-billing.example.test", "billing@example.test"),
+                ),
+            ]),
+        ),
+        (
+            18,
+            HashMap::from([(
+                "default".into(),
+                account("smtp-eighteen.example.test", "18@example.test"),
+            )]),
+        ),
+    ]);
+    let network = NetworkPolicy {
+        allowed_hosts: vec![
+            "smtp-seventeen.example.test".into(),
+            "smtp-billing.example.test".into(),
+            "smtp-eighteen.example.test".into(),
+        ],
+        timeout_ms: 1_000,
+        max_response_bytes: 128,
+    };
+    let host = MailHost(Mutex::new(Vec::new()));
+    let payload = r#"{"tenant_id":17,"to":"a@example.test","subject":"Hi","text":"Body"}"#;
+
+    deliver_outbox_message_for_tenant_with_host(
+        "event-01",
+        payload,
+        Some(&policy),
+        Some(&network),
+        &host,
+        Some(17),
+    )
+    .expect("the verified tenant should use its configured SMTP account");
+    assert_eq!(
+        host.0.lock().unwrap().as_slice(),
+        ["smtp-seventeen.example.test"]
+    );
+
+    let selected_account_payload = payload.replace(
+        "\"tenant_id\":17",
+        "\"tenant_id\":17,\"account_id\":\"billing\"",
+    );
+    deliver_outbox_message_for_tenant_with_host(
+        "event-01-billing",
+        &selected_account_payload,
+        Some(&policy),
+        Some(&network),
+        &host,
+        Some(17),
+    )
+    .expect("an allowlisted account ID selects only that tenant's configured SMTP account");
+    assert_eq!(
+        host.0.lock().unwrap().as_slice(),
+        ["smtp-seventeen.example.test", "smtp-billing.example.test"]
+    );
+
+    let mismatch = deliver_outbox_message_for_tenant_with_host(
+        "event-02",
+        payload,
+        Some(&policy),
+        Some(&network),
+        &host,
+        Some(18),
+    )
+    .expect_err("a tenant must not select another tenant's configured account");
+    assert!(mismatch.contains("does not match"));
+    assert!(deliver_outbox_message_for_tenant_with_host(
+        "event-03",
+        payload,
+        Some(&policy),
+        Some(&network),
+        &host,
+        None,
+    )
+    .unwrap_err()
+    .contains("trusted tenant context"));
+    let unknown_tenant_payload = payload.replace("\"tenant_id\":17", "\"tenant_id\":19");
+    assert!(deliver_outbox_message_for_tenant_with_host(
+        "event-04",
+        &unknown_tenant_payload,
+        Some(&policy),
+        Some(&network),
+        &host,
+        Some(19),
+    )
+    .unwrap_err()
+    .contains("no SMTP account"));
+    assert_eq!(
+        host.0.lock().unwrap().as_slice(),
+        ["smtp-seventeen.example.test", "smtp-billing.example.test"]
+    );
+}
+
+#[test]
 fn mail_outbox_database_support_is_explicit() {
     assert!(supports_mail_outbox_database(
         "mariadb://user:secret@127.0.0.1:3306/app"
@@ -5196,7 +6559,7 @@ fn mail_outbox_database_support_is_explicit() {
     assert!(supports_mail_outbox_database(
         "mysql://user:secret@127.0.0.1:3306/app"
     ));
-    assert!(!supports_mail_outbox_database(
+    assert!(supports_mail_outbox_database(
         "postgres://user:secret@127.0.0.1:5432/app"
     ));
     assert!(!supports_mail_outbox_database("sqlite:///tmp/app.db"));
@@ -7241,4 +8604,161 @@ fn test_rich_assertion_builtins_pass_and_fail_cleanly() {
     )
     .unwrap();
     assert!(check(&non_result_ok).is_err());
+}
+
+#[test]
+fn calendar_weekly_windows_apply_rules_date_overrides_and_utc_clipping() {
+    let source = r#"
+fn availability(
+    start: Timestamp,
+    end: Timestamp,
+    zone: String,
+    rules: List<Tuple<Int, Time, Time>>,
+    exceptions: List<Tuple<Date, List<Tuple<Time, Time>>>>,
+    policy: String
+) -> Result<List<Tuple<Timestamp, Timestamp>>, String> {
+    return calendar_weekly_windows_result(start, end, zone, rules, exceptions, policy)
+}
+fn main() {}
+"#;
+    let program = parse(&lex(source).unwrap()).unwrap();
+    check(&program).unwrap();
+    let utc_ms = |date: &str, time: &str| {
+        chrono::NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%Y-%m-%d %H:%M:%S")
+            .unwrap()
+            .and_utc()
+            .timestamp_millis()
+    };
+    let result = execute_function(
+        &program,
+        "availability",
+        vec![
+            Value::Timestamp(utc_ms("2024-01-01", "10:00:00")),
+            Value::Timestamp(utc_ms("2024-01-04", "00:00:00")),
+            Value::String("UTC".into()),
+            Value::Array(vec![
+                Value::Tuple(vec![
+                    Value::Int(1),
+                    Value::Time("09:00:00".into()),
+                    Value::Time("12:00:00".into()),
+                ]),
+                Value::Tuple(vec![
+                    Value::Int(2),
+                    Value::Time("09:00:00".into()),
+                    Value::Time("17:00:00".into()),
+                ]),
+                Value::Tuple(vec![
+                    Value::Int(3),
+                    Value::Time("13:00:00".into()),
+                    Value::Time("15:00:00".into()),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::Tuple(vec![
+                    Value::Date("2024-01-02".into()),
+                    Value::Array(vec![Value::Tuple(vec![
+                        Value::Time("10:30:00".into()),
+                        Value::Time("11:30:00".into()),
+                    ])]),
+                ]),
+                Value::Tuple(vec![
+                    Value::Date("2024-01-03".into()),
+                    Value::Array(Vec::new()),
+                ]),
+            ]),
+            Value::String("reject".into()),
+        ],
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        Value::Result(Ok(Box::new(Value::Array(vec![
+            Value::Tuple(vec![
+                Value::Timestamp(utc_ms("2024-01-01", "10:00:00")),
+                Value::Timestamp(utc_ms("2024-01-01", "12:00:00")),
+            ]),
+            Value::Tuple(vec![
+                Value::Timestamp(utc_ms("2024-01-02", "10:30:00")),
+                Value::Timestamp(utc_ms("2024-01-02", "11:30:00")),
+            ]),
+        ]))))
+    );
+    let invalid = source.replace("rules: List<Tuple<Int, Time, Time>>", "rules: List<String>");
+    assert!(check(&parse(&lex(&invalid).unwrap()).unwrap()).is_err());
+}
+
+#[test]
+fn calendar_weekly_windows_resolve_dst_and_reject_duplicate_exceptions() {
+    let utc_ms = |date: &str, time: &str| {
+        chrono::NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%Y-%m-%d %H:%M:%S")
+            .unwrap()
+            .and_utc()
+            .timestamp_millis()
+    };
+    let weekly = Value::Array(vec![Value::Tuple(vec![
+        Value::Int(7),
+        Value::Time("02:30:00".into()),
+        Value::Time("04:00:00".into()),
+    ])]);
+    let compute = |date: &str, start: &str, end: &str, policy: &str| {
+        pure_builtins::execute_pure_builtin(
+            "calendar_weekly_windows_result",
+            vec![
+                Value::Timestamp(utc_ms(date, start)),
+                Value::Timestamp(utc_ms(date, end)),
+                Value::String("Europe/Berlin".into()),
+                weekly.clone(),
+                Value::Array(Vec::new()),
+                Value::String(policy.into()),
+            ],
+            Span::default(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        compute("2024-03-31", "00:00:00", "03:00:00", "next_valid"),
+        Value::Result(Ok(Box::new(Value::Array(vec![Value::Tuple(vec![
+            Value::Timestamp(utc_ms("2024-03-31", "01:00:00")),
+            Value::Timestamp(utc_ms("2024-03-31", "02:00:00")),
+        ])]))))
+    );
+    assert_eq!(
+        compute("2024-10-27", "00:00:00", "03:00:00", "earlier"),
+        Value::Result(Ok(Box::new(Value::Array(vec![Value::Tuple(vec![
+            Value::Timestamp(utc_ms("2024-10-27", "00:30:00")),
+            Value::Timestamp(utc_ms("2024-10-27", "03:00:00")),
+        ])]))))
+    );
+    assert_eq!(
+        compute("2024-10-27", "00:00:00", "03:00:00", "later"),
+        Value::Result(Ok(Box::new(Value::Array(vec![Value::Tuple(vec![
+            Value::Timestamp(utc_ms("2024-10-27", "01:30:00")),
+            Value::Timestamp(utc_ms("2024-10-27", "03:00:00")),
+        ])]))))
+    );
+    let exception = Value::Tuple(vec![
+        Value::Date("2024-10-27".into()),
+        Value::Array(Vec::new()),
+    ]);
+    let duplicate = pure_builtins::execute_pure_builtin(
+        "calendar_weekly_windows_result",
+        vec![
+            Value::Timestamp(utc_ms("2024-10-27", "00:00:00")),
+            Value::Timestamp(utc_ms("2024-10-27", "03:00:00")),
+            Value::String("Europe/Berlin".into()),
+            weekly,
+            Value::Array(vec![exception.clone(), exception]),
+            Value::String("earlier".into()),
+        ],
+        Span::default(),
+    )
+    .unwrap();
+    let Value::Result(Err(reason)) = duplicate else {
+        panic!("duplicate date exceptions must be rejected");
+    };
+    let Value::String(reason) = *reason else {
+        panic!("calendar availability errors must be returned as String");
+    };
+    assert!(reason.contains("duplicates an earlier date"));
 }

@@ -797,6 +797,41 @@ transaction {
 }
 ~~~
 
+Für fachliche Aktionen, die eine Tabelle mit berechneten Spalten anlegen,
+steht `validated_insert<Table>(tenant_id, input)` bereit. Es ist nur innerhalb
+von `transaction` und für ein in der Tabelle freigegebenes Modul mit
+`Database(write)` zulässig. Der typisierte Eingabedatensatz darf weder die
+Mandantenspalte noch automatische oder berechnete Spalten enthalten. Die
+Laufzeit setzt den verifizierten Mandanten, wertet berechnete Spalten in
+Abhängigkeitsreihenfolge aus und führt Tabellenvalidierungen aus. Das Ergebnis
+ist `Result<Unit, String>`; `return Err(message)` rollt die Transaktion zurück.
+
+~~~zelyra
+pub struct NewProduct {
+    item_number: String
+    name: String
+    unit: String
+    unit_price_net: Decimal
+    tax_rate: Int
+}
+
+fn add_product(tenant_id: TenantId, product: NewProduct) -> Result<Unit, String>
+    uses Database(write)
+{
+    transaction {
+        match validated_insert<Product>(tenant_id, product) {
+            Ok(_) => {}
+            Err(message) => { return Err(message) }
+        }
+    }
+    return Ok(())
+}
+~~~
+
+Bei einem authentifizierten API-Aufruf muss `tenant_id` dem verifizierten
+Sitzungsmandanten entsprechen. Die statische Tabellenfreigabe und
+`Database(write)`-Capability ergänzen diese Laufzeitprüfung.
+
 ## 10. Webseiten
 
 ✅ Eine vollständige, sichere Webschicht mit typisierten Datenbindungen, Query-Steuerungen und Komponenten ist implementiert.
@@ -1184,6 +1219,37 @@ einschließlich Fehlern tragen `Cache-Control: no-store`. Dieses Primitive
 enthält keine frei definierbare CRUD-Aktion und kann nur die deklarierte
 Zeitstempelspalte setzen.
 
+Eine öffentliche Seite kann denselben Hash zusätzlich als geschützten
+Lesezugriff verwenden. Sie deklariert `target`, weil `table` ein reserviertes
+Sprachwort ist. Jede typisierte Seitenabfrage muss die tokenaufgelöste
+Datensatz-ID und Mandanten-ID verwenden; die SQL-Prüfung verlangt direkte,
+konjunktive Filter für Ziel-ID und Mandant auf allen gelesenen
+Mandantentabellen. Die Laufzeit hasht den URL-Token, löst genau einen Datensatz
+auf und gibt die rohen Tokenwerte nicht an Seiten-SQL weiter. Seitenabfragen
+laufen read-only. Antworten einschließlich Fehlern werden nicht gecacht und
+verweisen nicht per Referrer auf die Token-URL.
+
+~~~zelyra
+page "/quote/{token}" {
+    public_token {
+        target: quotes
+        hash_field: public_token_hash
+        viewed_field: portal_viewed_at
+    }
+    load quote = sql<PublicQuote> {
+        SELECT quotes.id, quotes.tenant_id, quotes.quote_number
+        FROM quotes
+        WHERE quotes.id = :public_record_id
+          AND quotes.tenant_id = :public_tenant_id
+    }
+    html { <h1>{quote.quote_number}</h1> }
+}
+~~~
+
+Dieses Seitenprimitiv ist schreibgeschützt. Es stellt keine Annahmeaktion,
+keine Token-Ausgabe und keine Folgetransaktion bereit; diese müssen über
+separate typisierte Funktionen und Aktionen abgebildet werden.
+
 Eine Aktion:
 
 ~~~zelyra
@@ -1485,6 +1551,15 @@ integrierten Administrationsansicht übermittelt auch das Formular zum Entziehen
 von Berechtigungen das korrekte CSRF-Token und entfernt Berechtigungen
 zuverlässig.
 
+Für 1.9.7 prüft `E-AUTH-043` die Rechtetabellen: `user_id` muss eine
+nicht-nullbare Ganzzahl sein, `role` und `permission` müssen nicht-nullbare
+Strings sein. Ein optionales `tenant_id` muss eine Ganzzahl sein; NULL
+bezeichnet eine ausdrücklich globale Rechtevergabe. Deklarierte
+Benutzer-Fremdschlüssel müssen auf die konfigurierte Benutzertabelle zeigen,
+Mandanten-Fremdschlüssel auf dasselbe Ziel wie die Mitgliedschaftstabelle.
+Bestehende Tabellen ohne `tenant_id` bleiben unterstützt. Diese Compilerprüfung
+migriert keine gespeicherten Rechte und ersetzt keine Laufzeit-Mitgliedschaftsprüfung.
+
 Dieselben Schutzregeln sichern typisierte API-Handler:
 
 ~~~zelyra
@@ -1627,9 +1702,9 @@ fn feed() -> ApiResponse<String> {
 `responses` ist eine Allowlist erfolgreicher Statuscodes (200–299) samt
 Content-Type. Der zur Laufzeit gelieferte Status muss darin stehen. Ein
 abweichender Status führt zu einer internen Serverantwort und wird nicht
-durchgereicht. Für nicht-JSON-Antworten sind derzeit `text/plain`, `text/csv`
-und XML-Medientypen mit einem `String`-Body zugelassen. HTML und JavaScript
-sind ausgeschlossen. Antwortheader werden geprüft; unter anderem sind
+durchgereicht. Für nicht-JSON-Antworten sind derzeit `text/plain`, `text/csv`,
+`text/calendar` und XML-Medientypen mit einem `String`-Body zugelassen. HTML
+und JavaScript sind ausgeschlossen. Antwortheader werden geprüft; unter anderem sind
 hop-by-hop-, `Content-Length`- und Cookie-Header nicht setzbar. API-Fehler
 bleiben im bestehenden `errors`-Vertrag und werden nicht als erfolgreiche
 `ApiResponse` modelliert. Die Verträge erscheinen in OpenAPI und im generierten
@@ -1813,6 +1888,15 @@ erfolgreiche UTF-8-GET-Response-Bodies innerhalb der konfigurierten Grenzen
 geliefert. Der Helper `http_get` bleibt die einfache GET-Komfort-API; für
 Request-Header, Request-Bodies oder den Response-Status wird `http_request`
 verwendet.
+
+Die einzelne Allowlist-Angabe `allowed_hosts = ["*"]` aktiviert einen
+gesonderten öffentlichen Transport für benutzergesteuerte URLs. Er erlaubt nur
+HTTPS auf Port 443 ohne Zugangsdaten oder Fragment. Lokale Hostnamen sowie
+private oder reservierte IPv4-/IPv6-Ziele werden abgewiesen; bei mehreren
+DNS-Antworten müssen alle Adressen öffentlich sein, und verbunden wird mit den
+geprüften Adressen. HTTP-Redirect-Antworten werden zurückgewiesen. `"*"` darf
+nicht mit einzelnen Hostnamen kombiniert werden. Netzwerk-Capability,
+`timeout_ms` und `max_response_bytes` gelten unverändert.
 
 Typisierte Anfragen verwenden `http_request`:
 
@@ -2363,7 +2447,7 @@ ausführbare Spracheigenschaft ausgegeben.
 | Berechtigungen | selbst entworfene Typen und Middleware | `requires auth`, `permits` und CRUD-Aktionsrechte | deklarative Regeln werden serverseitig geprüft | 🧪 |
 | Contracts | manuell oder über Bibliotheken | native `requires {}` und `ensures {}` plus `verify` | Contract-Syntax gehört zu Zelyra | ✅ |
 | Capabilities | APIs und Bibliotheken regeln Effekte | `uses Database`, `uses Network` usw. | sichtbare Effektdeklaration ist Sprachbestandteil | ✅ |
-| E-Mails | externe SMTP-/Mail-Crates | `mail_queue`, `mail_deliver`, `uses Email` | MariaDB-Outbox, TLS, Hostfreigabe und ausdrücklich gestarteter Worker | 🧪 |
+| E-Mails | externe SMTP-/Mail-Crates | `mail_queue`, `mail_deliver`, `uses Email` | MariaDB-/MySQL-/PostgreSQL-Outbox, TLS, Hostfreigabe und ausdrücklich gestarteter Worker | 🧪 |
 | Jobs | externe Job-/Queue-Systeme | kein Hintergrundjob-Konstrukt | keine stabile Job-Syntax | ❌ |
 | Audit | externe Logs oder Audit-Crates | Audit-Tabelle, CLI-Auswertung und optionale Hash-Kette | an Auth/CRUD gebunden und noch experimentell | 🧪 |
 | Deployment | Cargo, Container, CI und Infrastruktur frei wählbar | generierte Docker-/Compose-Vorlage vorhanden | Vorlage ist Entwicklungsstart, keine Produktionsplattform | 🧪 |
@@ -4898,3 +4982,24 @@ vorhandene Upload-Richtlinie begrenzt (höchstens 100 MiB pro Feld sowie das
 bestehende Request-Gesamtlimit). Projekte mit gewöhnlichen `FileRef`-Spalten
 ohne generiertes CRUD können weiterhin explizite, geprüfte Upload-Formulare
 verwenden.
+
+## Implementierte Set-Abfragen mit isolierten Zweigen
+
+Der 1.9.7-Arbeitszweig akzeptiert Top-Level-`UNION` und `UNION ALL` in
+SELECT-Abfragen und nichtrekursiven CTE-Rümpfen. Jeder Zweig wird für jedes
+Vorkommen einer Tenant-Tabelle separat geprüft; alle gebundenen Zweige und
+CTEs müssen denselben nominal typisierten Tenant-Parameter verwenden.
+Fehlende Filter, falsche Tenant-Typen, OR-Aufweichungen, ungeschützte Joins
+und abweichende Parameter werden abgewiesen. Jeder Zweig hat außerdem einen
+eigenen Spalten-/Alias- und Parametertyp-Namensraum; eine Spalte in einem
+anderen Zweig kann keine unbekannte Spalte verdecken. Tableview-Record-
+Projektionen prüfen Typen und NULL-Zulässigkeit in jedem Zweig; jeder Zweig
+muss die deklarierten Ausgabealiase verwenden. SQL verwendet die
+Ausgabespaltennamen des ersten Zweigs.
+
+Parenthesierte Set-Ausdrücke, Unterabfragen, `INTERSECT`, `EXCEPT` und
+explizites `UNION DISTINCT` bleiben ununterstützt. Für eindeutige Zeilen
+`UNION` verwenden. Öffentliche Datensatz-Token-Seiten weisen weiterhin alle
+Set-Operationen zurück: Ein Tenant-Nachweis allein belegt nicht die
+Datensatzbindung des Tokens in jedem Zweig. Es gibt keine Datenbankmigration
+und keinen neuen Konfigurationsschalter.

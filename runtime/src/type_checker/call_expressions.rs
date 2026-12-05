@@ -156,6 +156,9 @@ impl Checker<'_> {
             return self
                 .check_declared_function_call(name, type_args, args, span, scopes, signature);
         }
+        if name == "validated_insert" {
+            return self.check_validated_insert(type_args, args, span, scopes);
+        }
         if matches!(name, "map" | "filter" | "find" | "reduce") {
             return self.check_higher_order_call(name, type_args, args, span, scopes);
         }
@@ -2227,7 +2230,265 @@ impl Checker<'_> {
             self.expect_type(&Type::Int, &value, args[0].span);
             self.expect_type(&Type::Int, &scale, args[1].span);
             Type::Result(Box::new(Type::String), Box::new(Type::String))
-        } else if matches!(name, "date_add_days_result" | "date_days_between_result") {
+        } else if name == "resolve_local_datetime_result" {
+            if !type_args.is_empty() || args.len() != 4 {
+                self.error(
+                    span,
+                    "resolve_local_datetime_result expects Date, Time, time-zone String, policy String, and no type arguments",
+                );
+                return Type::Unknown;
+            }
+            let date = self.check_expr(&args[0], scopes);
+            let time = self.check_expr(&args[1], scopes);
+            let time_zone = self.check_expr(&args[2], scopes);
+            let policy = self.check_expr(&args[3], scopes);
+            self.expect_type(&Type::Date, &date, args[0].span);
+            self.expect_type(&Type::Time, &time, args[1].span);
+            self.expect_type(&Type::String, &time_zone, args[2].span);
+            self.expect_type(&Type::String, &policy, args[3].span);
+            Type::Result(Box::new(Type::Timestamp), Box::new(Type::String))
+        } else if name == "calendar_occupied_intervals" || name == "calendar_reserve_lock_intervals"
+        {
+            if !type_args.is_empty() || args.len() != 5 {
+                self.error(
+                    span,
+                    "calendar_occupied_intervals expects a literal calendar name, tenant ID, resource ID, start Timestamp, and end Timestamp, with no type arguments",
+                );
+                return Type::Unknown;
+            }
+            let ExprKind::String(calendar_name) = &args[0].kind else {
+                self.error(
+                    args[0].span,
+                    "calendar_occupied_intervals requires a literal calendar name",
+                );
+                return Type::Unknown;
+            };
+            let bindings = self
+                ._program
+                .tables
+                .iter()
+                .flat_map(|table| {
+                    table
+                        .calendars
+                        .iter()
+                        .filter(|calendar| calendar.name == *calendar_name)
+                        .map(move |calendar| (table, calendar))
+                })
+                .collect::<Vec<_>>();
+            if bindings.len() != 1 {
+                self.error(
+                    args[0].span,
+                    if bindings.is_empty() {
+                        "calendar_occupied_intervals names an unknown calendar"
+                    } else {
+                        "calendar_occupied_intervals calendar name is ambiguous"
+                    },
+                );
+                return Type::Unknown;
+            }
+            let (tenant_type, resource_id_type) = {
+                let (table, calendar) = bindings[0];
+                let Some(scope) = &table.tenant_scope else {
+                    self.error(args[0].span, "calendar event table must be tenant-scoped");
+                    return Type::Unknown;
+                };
+                let Some(resource) = table
+                    .columns
+                    .iter()
+                    .find(|column| column.name == calendar.resource_field)
+                else {
+                    self.error(args[0].span, "calendar resource column is missing");
+                    return Type::Unknown;
+                };
+                let resource_type = self.normalize_alias(&resource.ty, resource.span);
+                let Type::Named(resource_type) = resource_type else {
+                    self.error(
+                        resource.span,
+                        "calendar resource must reference a declared table",
+                    );
+                    return Type::Unknown;
+                };
+                let Some(resource_table) = self._program.tables.iter().find(|candidate| {
+                    candidate.name == resource_type
+                        || singular_table_type(&candidate.name).as_deref()
+                            == Some(resource_type.as_str())
+                }) else {
+                    self.error(
+                        resource.span,
+                        "calendar resource relation target is unknown",
+                    );
+                    return Type::Unknown;
+                };
+                let Some(resource_id) = resource_table
+                    .columns
+                    .iter()
+                    .find(|column| column.name == "id" && column.primary_key)
+                else {
+                    self.error(
+                        resource.span,
+                        "calendar resource table requires an id primary key",
+                    );
+                    return Type::Unknown;
+                };
+                (scope.tenant_type.clone(), resource_id.ty.clone())
+            };
+            let calendar_name_type = self.check_expr(&args[0], scopes);
+            let tenant_id = self.check_expr(&args[1], scopes);
+            let resource_id = self.check_expr(&args[2], scopes);
+            let window_start = self.check_expr(&args[3], scopes);
+            let window_end = self.check_expr(&args[4], scopes);
+            self.expect_type(&Type::String, &calendar_name_type, args[0].span);
+            self.expect_type(&tenant_type, &tenant_id, args[1].span);
+            self.expect_type(&resource_id_type, &resource_id, args[2].span);
+            self.expect_type(&Type::Timestamp, &window_start, args[3].span);
+            self.expect_type(&Type::Timestamp, &window_end, args[4].span);
+            Type::Array(Box::new(Type::Tuple(vec![
+                Type::Timestamp,
+                Type::Timestamp,
+            ])))
+        } else if name == "calendar_free_windows_result" {
+            if !type_args.is_empty() || args.len() != 5 {
+                self.error(
+                    span,
+                    "calendar_free_windows_result expects Timestamp, Timestamp, (Timestamp, Timestamp)[], Duration, Duration, and no type arguments",
+                );
+                return Type::Unknown;
+            }
+            let window_start = self.check_expr(&args[0], scopes);
+            let window_end = self.check_expr(&args[1], scopes);
+            let busy_intervals = self.check_expr(&args[2], scopes);
+            let buffer_before = self.check_expr(&args[3], scopes);
+            let buffer_after = self.check_expr(&args[4], scopes);
+            self.expect_type(&Type::Timestamp, &window_start, args[0].span);
+            self.expect_type(&Type::Timestamp, &window_end, args[1].span);
+            self.expect_type(
+                &Type::Array(Box::new(Type::Tuple(vec![
+                    Type::Timestamp,
+                    Type::Timestamp,
+                ]))),
+                &busy_intervals,
+                args[2].span,
+            );
+            self.expect_type(&Type::Duration, &buffer_before, args[3].span);
+            self.expect_type(&Type::Duration, &buffer_after, args[4].span);
+            Type::Result(
+                Box::new(Type::Array(Box::new(Type::Tuple(vec![
+                    Type::Timestamp,
+                    Type::Timestamp,
+                ])))),
+                Box::new(Type::String),
+            )
+        } else if name == "calendar_capacity_available_result"
+            || name == "calendar_weighted_capacity_available_result"
+        {
+            let weighted = name == "calendar_weighted_capacity_available_result";
+            let builtin_name = if weighted {
+                "calendar_weighted_capacity_available_result"
+            } else {
+                "calendar_capacity_available_result"
+            };
+            if !type_args.is_empty() || args.len() != 5 {
+                self.error(
+                    span,
+                    format!(
+                        "{builtin_name} expects Timestamp, Timestamp, {}, capacity Int, requested units Int, and no type arguments",
+                        if weighted {
+                            "(Timestamp, Timestamp, Int)[]"
+                        } else {
+                            "(Timestamp, Timestamp)[]"
+                        }
+                    ),
+                );
+                return Type::Unknown;
+            }
+            let window_start = self.check_expr(&args[0], scopes);
+            let window_end = self.check_expr(&args[1], scopes);
+            let busy_intervals = self.check_expr(&args[2], scopes);
+            let capacity = self.check_expr(&args[3], scopes);
+            let requested_units = self.check_expr(&args[4], scopes);
+            self.expect_type(&Type::Timestamp, &window_start, args[0].span);
+            self.expect_type(&Type::Timestamp, &window_end, args[1].span);
+            let mut occupied_types = vec![Type::Timestamp, Type::Timestamp];
+            if weighted {
+                occupied_types.push(Type::Int);
+            }
+            self.expect_type(
+                &Type::Array(Box::new(Type::Tuple(occupied_types))),
+                &busy_intervals,
+                args[2].span,
+            );
+            self.expect_type(&Type::Int, &capacity, args[3].span);
+            self.expect_type(&Type::Int, &requested_units, args[4].span);
+            Type::Result(Box::new(Type::Bool), Box::new(Type::String))
+        } else if name == "calendar_icalendar_result" {
+            if !type_args.is_empty() || args.len() != 2 {
+                self.error(
+                    span,
+                    "calendar_icalendar_result expects (String, Timestamp, Timestamp, String, String)[], generated-at Timestamp, and no type arguments",
+                );
+                return Type::Unknown;
+            }
+            let events = self.check_expr(&args[0], scopes);
+            let generated_at = self.check_expr(&args[1], scopes);
+            self.expect_type(
+                &Type::Array(Box::new(Type::Tuple(vec![
+                    Type::String,
+                    Type::Timestamp,
+                    Type::Timestamp,
+                    Type::String,
+                    Type::String,
+                ]))),
+                &events,
+                args[0].span,
+            );
+            self.expect_type(&Type::Timestamp, &generated_at, args[1].span);
+            Type::Result(Box::new(Type::String), Box::new(Type::String))
+        } else if name == "calendar_weekly_windows_result" {
+            if !type_args.is_empty() || args.len() != 6 {
+                self.error(
+                    span,
+                    "calendar_weekly_windows_result expects Timestamp, Timestamp, String time zone, (Int, Time, Time)[], (Date, (Time, Time)[])[], String policy, and no type arguments",
+                );
+                return Type::Unknown;
+            }
+            let window_start = self.check_expr(&args[0], scopes);
+            let window_end = self.check_expr(&args[1], scopes);
+            let time_zone = self.check_expr(&args[2], scopes);
+            let weekly_rules = self.check_expr(&args[3], scopes);
+            let date_exceptions = self.check_expr(&args[4], scopes);
+            let policy = self.check_expr(&args[5], scopes);
+            self.expect_type(&Type::Timestamp, &window_start, args[0].span);
+            self.expect_type(&Type::Timestamp, &window_end, args[1].span);
+            self.expect_type(&Type::String, &time_zone, args[2].span);
+            self.expect_type(
+                &Type::Array(Box::new(Type::Tuple(vec![
+                    Type::Int,
+                    Type::Time,
+                    Type::Time,
+                ]))),
+                &weekly_rules,
+                args[3].span,
+            );
+            self.expect_type(
+                &Type::Array(Box::new(Type::Tuple(vec![
+                    Type::Date,
+                    Type::Array(Box::new(Type::Tuple(vec![Type::Time, Type::Time]))),
+                ]))),
+                &date_exceptions,
+                args[4].span,
+            );
+            self.expect_type(&Type::String, &policy, args[5].span);
+            Type::Result(
+                Box::new(Type::Array(Box::new(Type::Tuple(vec![
+                    Type::Timestamp,
+                    Type::Timestamp,
+                ])))),
+                Box::new(Type::String),
+            )
+        } else if matches!(
+            name,
+            "date_add_days_result" | "date_add_months_result" | "date_days_between_result"
+        ) {
             if !type_args.is_empty() || args.len() != 2 {
                 self.error(
                     span,
@@ -2237,7 +2498,7 @@ impl Checker<'_> {
             }
             let left = self.check_expr(&args[0], scopes);
             let right = self.check_expr(&args[1], scopes);
-            if name == "date_add_days_result" {
+            if name == "date_add_days_result" || name == "date_add_months_result" {
                 self.expect_type(&Type::Date, &left, args[0].span);
                 self.expect_type(&Type::Int, &right, args[1].span);
                 Type::Result(Box::new(Type::Date), Box::new(Type::String))
@@ -2432,23 +2693,53 @@ impl Checker<'_> {
                 );
             }
             Type::Unit
-        } else if name == "mail_queue" {
+        } else if matches!(name, "mail_queue" | "mail_queue_account") {
+            let account_selected = name == "mail_queue_account";
+            let argument_offset = usize::from(account_selected);
             if !type_args.is_empty() {
-                self.error(span, "mail_queue does not accept type arguments");
+                self.error(span, format!("{name} does not accept type arguments"));
             }
             if self.transaction_depth == 0 {
-                self.error(span, "mail_queue is only allowed inside a transaction");
+                self.error(span, format!("{name} is only allowed inside a transaction"));
             }
-            if !matches!(args.len(), 3..=6) {
+            if !(3 + argument_offset..=6 + argument_offset).contains(&args.len()) {
                 self.error(
                             span,
-                            "mail_queue expects recipient, subject, text body, optional HTML body, and optional PDF filename and Bytes",
+                    if account_selected {
+                        "mail_queue_account expects account ID, recipient, subject, text body, optional HTML body, and optional PDF or iCalendar attachment"
+                    } else {
+                        "mail_queue expects recipient, subject, text body, optional HTML body, and optional PDF or iCalendar attachment"
+                    },
                         );
                 return Type::Unknown;
             }
+            if account_selected {
+                let account_id = self.check_expr(&args[0], scopes);
+                self.expect_type(&Type::String, &account_id, args[0].span);
+                if let ExprKind::String(account_id) = &args[0].kind {
+                    if account_id.is_empty()
+                        || account_id.len() > 64
+                        || !account_id.as_bytes()[0].is_ascii_alphanumeric()
+                        || !account_id
+                            .as_bytes()
+                            .iter()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                    {
+                        self.error(args[0].span, "mail account ID must be a safe account token");
+                    }
+                }
+            }
+            let content_argument_count = args.len() - argument_offset;
             for (index, argument) in args.iter().enumerate() {
-                let is_pdf_argument = matches!((args.len(), index), (5, 4) | (6, 5));
+                if account_selected && index == 0 {
+                    continue;
+                }
+                let content_index = index - argument_offset;
+                let is_pdf_argument =
+                    matches!((content_argument_count, content_index), (5, 4) | (6, 5));
+                let actual = self.check_expr(argument, scopes);
                 if is_pdf_argument
+                    && actual == Type::Bytes
                     && !matches!(
                         &argument.kind,
                         ExprKind::Call { name, .. } if name == "render_pdf"
@@ -2459,16 +2750,30 @@ impl Checker<'_> {
                         "mail_queue PDF attachments must be produced directly by render_pdf",
                     );
                 }
+                if is_pdf_argument && actual == Type::String {
+                    let filename_index = index - 1;
+                    if !matches!(
+                        &args[filename_index].kind,
+                        ExprKind::String(filename) if filename.to_ascii_lowercase().ends_with(".ics")
+                    ) {
+                        self.error(
+                            args[filename_index].span,
+                            "mail_queue iCalendar text requires a literal `.ics` filename",
+                        );
+                    }
+                }
                 if !is_pure_mail_expression(argument) {
                     self.error(
                                 argument.span,
                                 "mail_queue arguments must be values or pure expressions; PDF attachments must use render_pdf",
                             );
                 }
-                let actual = self.check_expr(argument, scopes);
-                let expected = match (args.len(), index) {
-                    (5, 4) | (6, 5) => Type::Bytes,
-                    _ => Type::String,
+                let expected = if is_pdf_argument && actual == Type::String {
+                    Type::String
+                } else if is_pdf_argument {
+                    Type::Bytes
+                } else {
+                    Type::String
                 };
                 self.expect_type(&expected, &actual, argument.span);
             }
@@ -2616,5 +2921,169 @@ impl Checker<'_> {
             self.error(span, format!("unknown function `{name}`"));
             Type::Unknown
         }
+    }
+
+    fn check_validated_insert(
+        &mut self,
+        type_args: &[Type],
+        args: &[Expr],
+        span: Span,
+        scopes: &[HashMap<String, Variable>],
+    ) -> Type {
+        if type_args.len() != 1 || args.len() != 2 {
+            self.error_with_code(
+                "E-INSERT-001",
+                span,
+                "validated_insert expects one table type argument and (tenant_id, input_record)",
+            );
+            return Type::Result(Box::new(Type::Unit), Box::new(Type::String));
+        }
+        let Type::Named(table_name) = &type_args[0] else {
+            self.error_with_code(
+                "E-INSERT-001",
+                span,
+                "validated_insert type argument must name a table",
+            );
+            return Type::Result(Box::new(Type::Unit), Box::new(Type::String));
+        };
+        let Some(table) = self._program.tables.iter().find(|table| {
+            table.name == *table_name
+                || singular_table_type(&table.name).as_deref() == Some(table_name.as_str())
+        }) else {
+            self.error_with_code(
+                "E-INSERT-001",
+                span,
+                format!("validated_insert refers to unknown table `{table_name}`"),
+            );
+            return Type::Result(Box::new(Type::Unit), Box::new(Type::String));
+        };
+        let Some(scope) = &table.tenant_scope else {
+            self.error_with_code(
+                "E-INSERT-002",
+                span,
+                "validated_insert currently requires a tenant-scoped table",
+            );
+            return Type::Result(Box::new(Type::Unit), Box::new(Type::String));
+        };
+        if self.transaction_depth == 0 {
+            self.error_with_code(
+                "E-INSERT-003",
+                span,
+                "validated_insert must run inside a transaction",
+            );
+        }
+        let caller_module = self
+            .current_function_name
+            .as_deref()
+            .and_then(|name| name.split_once("::").map(|(module, _)| module));
+        let write_granted = caller_module.is_some_and(|module| {
+            table.access.write.iter().any(|allowed| allowed == module)
+                || table
+                    .access
+                    .read_write
+                    .iter()
+                    .any(|allowed| allowed == module)
+        });
+        if !write_granted {
+            self.error_with_code(
+                "E-INSERT-004",
+                span,
+                format!("module is not granted validated insert access to `{table_name}`"),
+            );
+        }
+
+        let tenant_type = scope.tenant_type.clone();
+        let actual_tenant = self.check_expr(&args[0], scopes);
+        self.expect_type(&tenant_type, &actual_tenant, args[0].span);
+        let input_type = self.check_expr(&args[1], scopes);
+        let Type::Named(record_name) = input_type else {
+            self.error_with_code(
+                "E-INSERT-005",
+                args[1].span,
+                "validated_insert input must be a typed record",
+            );
+            return Type::Result(Box::new(Type::Unit), Box::new(Type::String));
+        };
+        let Some(record) = self
+            ._program
+            .records
+            .iter()
+            .find(|record| record.name == record_name)
+        else {
+            self.error_with_code(
+                "E-INSERT-005",
+                args[1].span,
+                format!("validated_insert input `{record_name}` is not a declared record"),
+            );
+            return Type::Result(Box::new(Type::Unit), Box::new(Type::String));
+        };
+        let scope_column = scope.column.as_str();
+        for field in &record.fields {
+            if field.name == scope_column {
+                self.error_with_code(
+                    "E-INSERT-006",
+                    field.span,
+                    format!("tenant field `{scope_column}` is supplied by the verified function argument"),
+                );
+                continue;
+            }
+            let Some(column) = table
+                .columns
+                .iter()
+                .find(|column| column.name == field.name)
+            else {
+                self.error_with_code(
+                    "E-INSERT-006",
+                    field.span,
+                    format!(
+                        "input field `{}` does not exist in table `{table_name}`",
+                        field.name
+                    ),
+                );
+                continue;
+            };
+            if column.auto || column.computed.is_some() {
+                self.error_with_code(
+                    "E-INSERT-006",
+                    field.span,
+                    format!(
+                        "input must not supply generated field `{}.{}`",
+                        table_name, column.name
+                    ),
+                );
+            }
+            self.expect_type(&column.ty, &field.ty, field.span);
+        }
+        for column in &table.columns {
+            if column.name == scope_column || column.auto || column.computed.is_some() {
+                continue;
+            }
+            if column.auto_sequence.is_some()
+                && !record.fields.iter().any(|field| field.name == column.name)
+            {
+                self.error_with_code(
+                    "E-INSERT-007",
+                    args[1].span,
+                    format!(
+                        "validated_insert input must supply auto-sequence field `{}.{}`",
+                        table_name, column.name
+                    ),
+                );
+            } else if column.required
+                && column.default.is_none()
+                && !matches!(column.ty, Type::Option(_))
+                && !record.fields.iter().any(|field| field.name == column.name)
+            {
+                self.error_with_code(
+                    "E-INSERT-007",
+                    args[1].span,
+                    format!(
+                        "validated_insert input is missing required field `{}.{}`",
+                        table_name, column.name
+                    ),
+                );
+            }
+        }
+        Type::Result(Box::new(Type::Unit), Box::new(Type::String))
     }
 }

@@ -83,10 +83,19 @@ pub struct DatabaseExecution<'a> {
     pub host_services: Arc<dyn HostServices>,
 }
 
+/// Database and tenant context resolved by the trusted API authentication
+/// boundary. Construct this only after verifying the caller's tenant session.
+pub struct TenantDatabaseExecution<'a> {
+    pub database: DatabaseExecution<'a>,
+    /// Tenant ID resolved by the trusted API session.
+    pub trusted_mail_tenant_id: i64,
+}
+
 struct ExecutionHost {
     database_url: Option<String>,
     host_services: Arc<dyn HostServices>,
     stream_console_output: bool,
+    trusted_mail_tenant_id: Option<i64>,
 }
 
 /// Execute one function from verified MIR.
@@ -180,6 +189,7 @@ pub fn execute_function_captured_with_host_services_and_policy(
             database_url: None,
             host_services,
             stream_console_output: false,
+            trusted_mail_tenant_id: None,
         },
     )
 }
@@ -230,6 +240,34 @@ pub fn execute_function_captured_with_database_and_host_services_and_policy(
             database_url: Some(database.url.to_owned()),
             host_services: database.host_services,
             stream_console_output: false,
+            trusted_mail_tenant_id: None,
+        },
+    )
+}
+
+/// Execute verified MIR with database access and tenant context resolved by
+/// the trusted API authentication boundary.
+pub fn execute_function_captured_with_tenant_database_and_host_services_and_policy(
+    program: &MirProgram,
+    name: &str,
+    arguments: Vec<Value>,
+    limits: ExecutionLimits,
+    grants: Option<&HashSet<String>>,
+    runtime_policy: Option<&RuntimePolicy>,
+    database: TenantDatabaseExecution<'_>,
+) -> ExecutionOutcome {
+    execute_function_captured_with_host_services_and_database_url(
+        program,
+        name,
+        arguments,
+        limits,
+        grants,
+        runtime_policy,
+        ExecutionHost {
+            database_url: Some(database.database.url.to_owned()),
+            host_services: database.database.host_services,
+            stream_console_output: false,
+            trusted_mail_tenant_id: Some(database.trusted_mail_tenant_id),
         },
     )
 }
@@ -256,6 +294,7 @@ pub fn execute_function_streaming_captured_with_host_services_and_policy(
             database_url: None,
             host_services,
             stream_console_output: true,
+            trusted_mail_tenant_id: None,
         },
     )
 }
@@ -282,6 +321,7 @@ pub fn execute_function_streaming_captured_with_database_and_host_services_and_p
             database_url: Some(database.url.to_owned()),
             host_services: database.host_services,
             stream_console_output: true,
+            trusted_mail_tenant_id: None,
         },
     )
 }
@@ -342,6 +382,7 @@ fn execute_function_captured_with_host_services_and_database_url(
                     limits,
                     active_capabilities: Vec::new(),
                     database_url: execution_host.database_url,
+                    trusted_mail_tenant_id: execution_host.trusted_mail_tenant_id,
                     storage_schema: program.database_schema.clone(),
                     storage_checked: false,
                     grants: grants.cloned(),
@@ -416,6 +457,7 @@ struct Machine<'program, 'tx> {
     limits: ExecutionLimits,
     active_capabilities: Vec<HashSet<String>>,
     database_url: Option<String>,
+    trusted_mail_tenant_id: Option<i64>,
     storage_schema: Result<zelyra_database::Schema, Vec<zelyra_database::SchemaError>>,
     storage_checked: bool,
     grants: Option<HashSet<String>>,
@@ -773,6 +815,7 @@ impl<'program, 'tx> Machine<'program, 'tx> {
             limits: self.limits,
             active_capabilities: self.active_capabilities.clone(),
             database_url: self.database_url.clone(),
+            trusted_mail_tenant_id: self.trusted_mail_tenant_id,
             storage_schema: self.storage_schema.clone(),
             storage_checked: self.storage_checked,
             grants: self.grants.clone(),
@@ -1333,6 +1376,7 @@ impl<'program, 'tx> Machine<'program, 'tx> {
                 limits: self.limits,
                 active_capabilities: std::mem::take(&mut self.active_capabilities),
                 database_url: self.database_url.clone(),
+                trusted_mail_tenant_id: self.trusted_mail_tenant_id,
                 storage_schema: self.storage_schema.clone(),
                 storage_checked: self.storage_checked,
                 grants: self.grants.clone(),
@@ -1985,6 +2029,7 @@ impl<'program, 'tx> Machine<'program, 'tx> {
                     | "http_json"
                     | "http_result"
                     | "mail_queue"
+                    | "mail_queue_account"
                     | "mail_deliver"
                     | "json_encode"
                     | "json_decode"
@@ -2288,20 +2333,28 @@ impl<'program, 'tx> Machine<'program, 'tx> {
                     value.map(|value| Box::new(Value::String(value))),
                 ))
             }
-            "mail_queue" => {
+            "mail_queue" | "mail_queue_account" => {
+                let account_selected = name == "mail_queue_account";
                 if self.transactional_query.is_none() {
                     return Err(runtime_error(
                         span,
-                        "mail_queue is only allowed inside a transaction",
+                        format!("{name} is only allowed inside a transaction"),
                     ));
                 }
-                if !matches!(args.len(), 3..=6) {
+                let argument_offset = usize::from(account_selected);
+                if !(3 + argument_offset..=6 + argument_offset).contains(&args.len()) {
                     return Err(runtime_error(
                         span,
-                        "mail_queue expects recipient, subject, text body, optional HTML body, and optional PDF filename and Bytes",
+                        if account_selected {
+                            "mail_queue_account expects account ID, recipient, subject, text body, optional HTML body, and optional PDF filename and Bytes"
+                        } else {
+                            "mail_queue expects recipient, subject, text body, optional HTML body, and optional PDF filename and Bytes"
+                        },
                     ));
                 }
-                self.require_host_capability("Email", "email outbox", span)?;
+                if !account_selected {
+                    self.require_host_capability("Email", "email outbox", span)?;
+                }
                 self.require_host_capability(
                     "Database(write)",
                     "transactional mail queue write",
@@ -2331,11 +2384,11 @@ impl<'program, 'tx> Machine<'program, 'tx> {
                     );
                     values.push(self.expression(*argument, locals, depth, span)?);
                 }
-                let query = zelyra_runtime::prepare_mail_queue_query(
+                let query = self.prepare_mail_queue_query_for_call(
                     &values,
                     &argument_spans,
                     span,
-                    self.host_services.as_ref(),
+                    account_selected,
                 )?;
                 let tx = self
                     .transactional_query
@@ -3214,8 +3267,30 @@ impl<'program, 'tx> Machine<'program, 'tx> {
                         params,
                     });
                 }
-                MirExpressionKind::Call { name, args, .. } if name == "mail_queue" => {
-                    self.require_host_capability("Email", "email outbox", expression.span)?;
+                MirExpressionKind::Call { name, args, .. }
+                    if matches!(name.as_str(), "mail_queue" | "mail_queue_account") =>
+                {
+                    let account_selected = name == "mail_queue_account";
+                    let argument_offset = usize::from(account_selected);
+                    if !(3 + argument_offset..=6 + argument_offset).contains(&args.len()) {
+                        return Err(runtime_error(
+                            expression.span,
+                            "transactional mail queue call has an invalid argument count",
+                        ));
+                    }
+                    if account_selected {
+                        for capabilities in [self.active_capabilities.last(), self.grants.as_ref()]
+                        {
+                            if !capabilities.is_some_and(email_account_queue_capability) {
+                                return Err(runtime_error(
+                                    expression.span,
+                                    "runtime capability denied: email account outbox requires an email account scope in the current function and project grants",
+                                ));
+                            }
+                        }
+                    } else {
+                        self.require_host_capability("Email", "email outbox", expression.span)?;
+                    }
                     self.require_host_capability(
                         "Database(write)",
                         "transactional mail queue write",
@@ -3239,11 +3314,11 @@ impl<'program, 'tx> Machine<'program, 'tx> {
                         );
                         values.push(self.expression(*argument, locals, depth, expression.span)?);
                     }
-                    queries.push(zelyra_runtime::prepare_mail_queue_query(
+                    queries.push(self.prepare_mail_queue_query_for_call(
                         &values,
                         &argument_spans,
                         expression.span,
-                        self.host_services.as_ref(),
+                        account_selected,
                     )?);
                 }
                 _ => {
@@ -3379,6 +3454,59 @@ impl<'program, 'tx> Machine<'program, 'tx> {
             ));
         }
         Ok(())
+    }
+
+    fn prepare_mail_queue_query_for_call(
+        &self,
+        values: &[Value],
+        argument_spans: &[Span],
+        call_span: Span,
+        account_selected: bool,
+    ) -> Result<zelyra_database::Query, RuntimeError> {
+        let selected_account = if account_selected {
+            let Some(Value::String(account_id)) = values.first() else {
+                return Err(runtime_error(
+                    argument_spans.first().copied().unwrap_or(call_span),
+                    "mail_queue_account account ID must be a String",
+                ));
+            };
+            if !zelyra_runtime::is_safe_email_account_id(account_id) {
+                return Err(runtime_error(
+                    argument_spans.first().copied().unwrap_or(call_span),
+                    "mail_queue_account received an invalid account ID",
+                ));
+            }
+            let required = format!("Email(accounts: [{account_id}])");
+            self.require_host_capability(&required, "selected tenant email account", call_span)?;
+            let tenant_id = self.trusted_mail_tenant_id.ok_or_else(|| {
+                runtime_error(
+                    call_span,
+                    "mail_queue_account requires a verified tenant session",
+                )
+            })?;
+            let configured = self
+                .mail_policy
+                .as_ref()
+                .and_then(|policy| policy.tenant_accounts.get(&tenant_id))
+                .is_some_and(|accounts| accounts.contains_key(account_id));
+            if !configured {
+                return Err(runtime_error(
+                    call_span,
+                    "selected SMTP account is not configured for the verified tenant",
+                ));
+            }
+            Some(account_id.as_str())
+        } else {
+            None
+        };
+        zelyra_runtime::prepare_mail_queue_query_for_account(
+            values,
+            argument_spans,
+            call_span,
+            self.host_services.as_ref(),
+            self.trusted_mail_tenant_id,
+            selected_account,
+        )
     }
 
     fn higher_order_builtin(
@@ -3620,11 +3748,18 @@ impl<'program, 'tx> Machine<'program, 'tx> {
 }
 
 fn has_capability(capabilities: &HashSet<String>, required: &str) -> bool {
-    capabilities.contains(required)
-        || (required.starts_with("Database(") && capabilities.contains("Database"))
-        || (required == "Database"
-            && capabilities.contains("Database(read)")
-            && capabilities.contains("Database(write)"))
+    zelyra_runtime::project_grants_capability(capabilities, required)
+}
+
+fn email_account_queue_capability(capabilities: &HashSet<String>) -> bool {
+    capabilities.iter().any(|capability| {
+        capability == "Email"
+            || matches!(
+                zelyra_runtime::parse_capability_spec(capability),
+                Some(zelyra_runtime::ParsedCapability::EmailScopes { accounts, .. })
+                    if !accounts.is_empty()
+            )
+    })
 }
 
 pub(crate) fn runtime_type_matches(expected: &Type, actual: &Type) -> bool {
@@ -6668,6 +6803,164 @@ fn main() -> Int {
             outbox_payload.contains("JVBER"),
             "PDF bytes are base64 encoded"
         );
+    }
+
+    #[test]
+    fn scoped_mail_queue_account_uses_verified_tenant_in_mir_and_bytecode() {
+        let source = r#"
+            database main { engine: mariadb database: "outbox_test" }
+            fn enqueue(to: String) uses Email(accounts: ["billing"]), Database(write) {
+                transaction {
+                    mail_queue_account("billing", to, "Invoice", "Body")
+                }
+            }
+            fn main() {}
+        "#;
+        let (_, mir) = program(source);
+        let bytecode = crate::bytecode::compile(&mir, "enqueue")
+            .and_then(|bytecode| {
+                crate::bytecode::encode(&bytecode).and_then(|bytes| crate::bytecode::decode(&bytes))
+            })
+            .expect("account queue bytecode encodes and decodes");
+        let database_url = "mariadb://user:secret@127.0.0.1:3306/outbox_test";
+        let grants = HashSet::from([
+            "Email(accounts: [billing])".to_owned(),
+            "Database(write)".to_owned(),
+        ]);
+        let mut mail = zelyra_runtime::MailPolicy::default();
+        mail.tenant_accounts.insert(
+            17,
+            HashMap::from([(
+                "billing".to_owned(),
+                zelyra_runtime::MailAccount {
+                    host: "smtp-billing.example.test".into(),
+                    port: 587,
+                    security: "starttls".into(),
+                    username: Some("tenant-billing".into()),
+                    password: Some("secret".into()),
+                    ca_certificate_pem: None,
+                    from: "billing@example.test".into(),
+                    mandrill_webhook_url: None,
+                    mandrill_webhook_key: None,
+                },
+            )]),
+        );
+        let policy = RuntimePolicy {
+            mail: Some(mail),
+            ..RuntimePolicy::default()
+        };
+        let arguments = vec![Value::String("customer@example.test".into())];
+        let mir_host = Arc::new(TransactionHost {
+            batches: Mutex::new(Vec::new()),
+            validations: AtomicUsize::new(0),
+            failure: None,
+        });
+        execute_function_captured_with_tenant_database_and_host_services_and_policy(
+            &mir,
+            "enqueue",
+            arguments.clone(),
+            ExecutionLimits::default(),
+            Some(&grants),
+            Some(&policy),
+            TenantDatabaseExecution {
+                database: DatabaseExecution {
+                    url: database_url,
+                    host_services: mir_host.clone(),
+                },
+                trusted_mail_tenant_id: 17,
+            },
+        )
+        .into_result()
+        .expect("MIR account selection uses the authenticated tenant's configured account");
+
+        let checked_schema = mir.database_schema.as_ref().expect("checked schema");
+        let bytecode_schema = Ok(checked_schema.clone());
+        let bytecode_host = Arc::new(TransactionHost {
+            batches: Mutex::new(Vec::new()),
+            validations: AtomicUsize::new(0),
+            failure: None,
+        });
+        let bytecode_outcome =
+            crate::bytecode::execute_with_tenant_database_and_host_services_and_policy_captured(
+                &bytecode,
+                arguments.clone(),
+                ExecutionLimits::default(),
+                Some(&grants),
+                Some(&policy),
+                crate::bytecode::BytecodeTenantDatabaseExecution {
+                    database: crate::bytecode::BytecodeDatabaseExecution {
+                        url: database_url,
+                        schema: &bytecode_schema,
+                    },
+                    trusted_mail_tenant_id: 17,
+                },
+                bytecode_host.clone(),
+            );
+        assert!(
+            bytecode_outcome.error.is_none(),
+            "{:?}",
+            bytecode_outcome.error
+        );
+
+        for batches in [
+            mir_host.batches.lock().unwrap(),
+            bytecode_host.batches.lock().unwrap(),
+        ] {
+            assert_eq!(batches.len(), 1);
+            let (_, queries, transaction) = &batches[0];
+            assert!(*transaction);
+            assert_eq!(queries.len(), 1);
+            let payload = match &queries[0].params[2].1 {
+                zelyra_database::QueryValue::String(payload) => payload,
+                other => panic!("expected outbox JSON, got {other:?}"),
+            };
+            assert!(payload.contains("\"tenant_id\":17"), "{payload}");
+            assert!(payload.contains("\"account_id\":\"billing\""), "{payload}");
+        }
+
+        let denied_bytecode_host = Arc::new(TransactionHost {
+            batches: Mutex::new(Vec::new()),
+            validations: AtomicUsize::new(0),
+            failure: None,
+        });
+        let denied_bytecode =
+            crate::bytecode::execute_with_database_and_host_services_and_policy_captured(
+                &bytecode,
+                vec![Value::String("customer@example.test".into())],
+                ExecutionLimits::default(),
+                Some(&grants),
+                Some(&policy),
+                crate::bytecode::BytecodeDatabaseExecution {
+                    url: database_url,
+                    schema: &bytecode_schema,
+                },
+                denied_bytecode_host.clone(),
+            );
+        assert!(denied_bytecode
+            .error
+            .is_some_and(|error| error.message.contains("verified tenant session")));
+        assert!(denied_bytecode_host.batches.lock().unwrap().is_empty());
+
+        let denied_host = Arc::new(TransactionHost {
+            batches: Mutex::new(Vec::new()),
+            validations: AtomicUsize::new(0),
+            failure: None,
+        });
+        let denied = execute_function_with_database_and_host_services_and_policy(
+            &mir,
+            "enqueue",
+            arguments,
+            ExecutionLimits::default(),
+            Some(&grants),
+            Some(&policy),
+            DatabaseExecution {
+                url: database_url,
+                host_services: denied_host.clone(),
+            },
+        )
+        .expect_err("MIR must reject account selection without trusted tenant context");
+        assert!(denied.message.contains("verified tenant session"));
+        assert!(denied_host.batches.lock().unwrap().is_empty());
     }
 
     #[test]

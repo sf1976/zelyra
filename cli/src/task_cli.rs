@@ -1089,6 +1089,7 @@ fn trigger_schedule(path: &str, name: &str) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    zelyra_runtime::initialize_tls_crypto_provider();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(2)))
         .proxy(None)

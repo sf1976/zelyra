@@ -833,3 +833,76 @@ for (schluessel, wert) in entries(preise) {
 Eine einzelne Schleifenvariable bindet weiterhin das ganze Element, auch wenn
 es ein Tupel ist. Tupelmuster weisen doppelte Namen und nicht passende
 Tupelgrößen mit einem Typfehler zurück.
+
+## Native Kalenderzuordnung für Tabellen im 1.9.7-Arbeitszweig
+
+Eine mandantengebundene Termintabelle kann eine native Kalenderzuordnung
+deklarieren:
+
+~~~zelyra
+type TenantId = Id
+
+table rooms scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+}
+
+table appointments scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    room: Room required
+    begins_at: Timestamp required
+    finishes_at: Timestamp required
+    status: String(24) required default "Requested"
+    states status {
+        Requested -> Confirmed, Cancelled
+        Confirmed -> Cancelled
+        Cancelled -> final
+    }
+
+    calendar Appointments {
+        resource: room
+        starts_at: begins_at
+        ends_at: finishes_at
+        state: status
+        occupying_states: [Requested, Confirmed]
+    }
+}
+~~~
+
+Der Checker verlangt Primärschlüssel und Mandantenbindung für die
+Termintabelle, eine Pflichtbeziehung zu einer Ressourcentabelle mit demselben
+Mandanten-ID-Typ, erforderliche UTC-`Timestamp`-Felder für Beginn/Ende und ein
+erforderliches `String`-Statusfeld mit `states`-Zustandsmaschine. Jeder
+belegende Zustand muss ein eindeutiger Zustand dieser Maschine sein.
+Statische Fehler dieser Kalenderbindung verwenden `E-CALENDAR-001` bis
+`E-CALENDAR-004` und zeigen auf das fehlerhafte Deklarationsfeld; ungültige
+Syntax verwendet Parserdiagnosen.
+
+Dieser Zweig bietet derzeit die Deklaration, statische Prüfungen, deterministische
+Metadaten in `zelyra reflect` und den expliziten lokalen Zeit-/DST-Resolver aus
+den [Datums- und Zeitregeln](dates.de.md). Verfügbarkeitsabfragen, atomare
+Buchungen, Kalenderansichten, iCalendar-Erzeugung, öffentliche Tokens und
+Provideradapter sind noch in Arbeit; die Deklaration allein stellt diese
+Operationen nicht bereit und legt keine Datenbanktabellen an.
+
+## Implementierte Set-Abfragen mit isolierten Zweigen
+
+Der 1.9.7-Arbeitszweig akzeptiert Top-Level-`UNION` und `UNION ALL` in
+SELECT-Abfragen und nichtrekursiven CTE-Rümpfen. Jeder Zweig wird für jedes
+Vorkommen einer Tenant-Tabelle separat geprüft; alle gebundenen Zweige und
+CTEs müssen denselben nominal typisierten Tenant-Parameter verwenden.
+Fehlende Filter, falsche Tenant-Typen, OR-Aufweichungen, ungeschützte Joins
+und abweichende Parameter werden abgewiesen. Jeder Zweig hat außerdem einen
+eigenen Spalten-/Alias- und Parametertyp-Namensraum; eine Spalte in einem
+anderen Zweig kann keine unbekannte Spalte verdecken. Tableview-Record-
+Projektionen prüfen Typen und NULL-Zulässigkeit in jedem Zweig; jeder Zweig
+muss die deklarierten Ausgabealiase verwenden. SQL verwendet die
+Ausgabespaltennamen des ersten Zweigs.
+
+Parenthesierte Set-Ausdrücke, Unterabfragen, `INTERSECT`, `EXCEPT` und
+explizites `UNION DISTINCT` bleiben ununterstützt. Für eindeutige Zeilen
+`UNION` verwenden. Öffentliche Datensatz-Token-Seiten weisen weiterhin alle
+Set-Operationen zurück: Ein Tenant-Nachweis allein belegt nicht die
+Datensatzbindung des Tokens in jedem Zweig. Es gibt keine Datenbankmigration
+und keinen neuen Konfigurationsschalter.

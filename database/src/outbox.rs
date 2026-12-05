@@ -66,6 +66,24 @@ pub struct OutboxEventSummary {
     pub scheduled_at: Option<String>,
     pub recipient: Option<String>,
     pub attachment_name: Option<String>,
+    /// Latest signature-verified provider result, absent before a callback.
+    pub provider_status: Option<String>,
+    /// Provider event time in UTC, absent before a callback.
+    pub provider_status_at: Option<String>,
+}
+
+/// A signature-verified Mandrill delivery result correlated to its queued
+/// tenant account and recipient. The fingerprint is a SHA-256 digest of the
+/// normalized provider event identity and contains no recipient data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MandrillDeliveryEvent {
+    pub event_id: String,
+    pub tenant_id: i64,
+    pub account_id: String,
+    pub recipient: String,
+    pub status: String,
+    pub occurred_at_unix_seconds: i64,
+    pub fingerprint: String,
 }
 
 /// One bounded page of metadata; payload bodies and attachment bytes are excluded.
@@ -212,6 +230,662 @@ pub fn inspect_outbox_page(
     offset: usize,
 ) -> Result<OutboxInspectionPage, DatabaseError> {
     inspect_mariadb_outbox_page(database_url, limit, offset)
+}
+
+/// Read a bounded page of mail-delivery metadata for one verified tenant.
+/// Event payloads are never returned; callers must pass the tenant ID from
+/// authenticated server context rather than request data.
+pub fn inspect_mail_tenant_page(
+    database_url: &str,
+    tenant_id: i64,
+    limit: usize,
+    offset: usize,
+) -> Result<OutboxInspectionPage, DatabaseError> {
+    if tenant_id <= 0 {
+        return Err(DatabaseError {
+            message: "mail outbox tenant ID must be a positive integer".into(),
+        });
+    }
+    inspect_mariadb_outbox_page_filtered(
+        database_url,
+        limit,
+        offset,
+        Some("zelyra.mail.send"),
+        None,
+        Some(tenant_id),
+    )
+}
+
+/// Store a bounded batch of authenticated Mandrill delivery results. Unknown,
+/// expired, cross-tenant, cross-account, or recipient-mismatched event IDs are
+/// ignored. Fingerprints make provider retries idempotent.
+pub fn record_mandrill_delivery_events(
+    database_url: &str,
+    events: &[MandrillDeliveryEvent],
+) -> Result<usize, DatabaseError> {
+    if events.len() > 1_000 {
+        return Err(DatabaseError {
+            message: "Mandrill webhook event batch exceeds 1000 events".into(),
+        });
+    }
+    for event in events {
+        validate_event_id(&event.event_id)?;
+        if event.tenant_id <= 0
+            || event.account_id.is_empty()
+            || event.account_id.len() > 64
+            || !event.account_id.as_bytes()[0].is_ascii_alphanumeric()
+            || !event
+                .account_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            || event.recipient.is_empty()
+            || event.recipient.len() > 254
+            || !matches!(
+                event.status.as_str(),
+                "delivered" | "bounced" | "rejected" | "spam"
+            )
+            || event.occurred_at_unix_seconds < 0
+            || event.occurred_at_unix_seconds > 253_402_300_799
+            || event.fingerprint.len() != 64
+            || !event
+                .fingerprint
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(DatabaseError {
+                message: "Mandrill webhook event is invalid".into(),
+            });
+        }
+    }
+    if crate::is_postgres_url(database_url) {
+        return postgres::record_mandrill_delivery_events(database_url, events);
+    }
+    crate::with_mariadb_transaction(database_url, |transaction| {
+        let mut matched = 0;
+        for event in events {
+            let result = transaction.execute(&Query {
+                sql: "SELECT `event_type`, \
+                    COALESCE(JSON_UNQUOTE(JSON_EXTRACT(`payload`, '$.tenant_id')), ''), \
+                    COALESCE(JSON_UNQUOTE(JSON_EXTRACT(`payload`, '$.account_id')), 'default'), \
+                    COALESCE(JSON_UNQUOTE(JSON_EXTRACT(`payload`, '$.to')), '') \
+                    FROM `_zelyra_outbox` WHERE `event_id` = :event_id FOR UPDATE"
+                    .into(),
+                params: vec![(
+                    "event_id".into(),
+                    QueryValue::String(event.event_id.clone()),
+                )],
+            })?;
+            let Some(row) = result.rows.first() else {
+                continue;
+            };
+            if row.len() != 4
+                || row[0] != "zelyra.mail.send"
+                || row[1] != event.tenant_id.to_string()
+                || row[2] != event.account_id
+                || !row[3].eq_ignore_ascii_case(&event.recipient)
+            {
+                continue;
+            }
+            transaction.execute(&Query {
+                sql: "INSERT IGNORE INTO `_zelyra_mail_delivery_events` \
+                    (`fingerprint`, `outbox_event_id`, `event_status`, `event_at`) \
+                    VALUES (:fingerprint, :event_id, :status, :event_at)"
+                    .into(),
+                params: mandrill_delivery_event_params(event),
+            })?;
+            matched += 1;
+        }
+        Ok(matched)
+    })
+}
+
+/// Count signature-verified provider event rows received before a UTC cutoff.
+pub fn count_mandrill_delivery_events_before(
+    database_url: &str,
+    before_unix_millis: i64,
+) -> Result<u64, DatabaseError> {
+    validate_delivery_event_cutoff(before_unix_millis)?;
+    let postgres = crate::is_postgres_url(database_url);
+    crate::with_decision_transaction(database_url, |transaction| {
+        let result = transaction.execute(&Query {
+            sql: if postgres {
+                "SELECT COUNT(*)::text FROM _zelyra_mail_delivery_events WHERE received_at < :before".into()
+            } else {
+                "SELECT COUNT(*) FROM `_zelyra_mail_delivery_events` WHERE `received_at` < :before".into()
+            },
+            params: vec![("before".into(), QueryValue::Timestamp(before_unix_millis))],
+        })?;
+        result
+            .rows
+            .first()
+            .and_then(|row| row.first())
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or_else(|| DatabaseError {
+                message: "database returned an invalid provider event count".into(),
+            })
+    })
+}
+
+/// Delete signature-verified provider event rows received before a UTC cutoff.
+/// The caller must obtain an explicit operator confirmation before invoking it.
+pub fn prune_mandrill_delivery_events_before(
+    database_url: &str,
+    before_unix_millis: i64,
+    audit_table: &str,
+) -> Result<u64, DatabaseError> {
+    validate_delivery_event_cutoff(before_unix_millis)?;
+    let postgres = crate::is_postgres_url(database_url);
+    let quoted_audit_table = quote_retention_audit_table(audit_table, postgres)?;
+    crate::with_decision_transaction(database_url, |transaction| {
+        let deleted = transaction.execute_write_affected_rows(&Query {
+            sql: if postgres {
+                "DELETE FROM _zelyra_mail_delivery_events WHERE received_at < :before".into()
+            } else {
+                "DELETE FROM `_zelyra_mail_delivery_events` WHERE `received_at` < :before".into()
+            },
+            params: vec![("before".into(), QueryValue::Timestamp(before_unix_millis))],
+        })?;
+        let details =
+            format!("source=cli;before_unix_ms={before_unix_millis};deleted_count={deleted}");
+        transaction.execute(&Query {
+            sql: format!(
+                "INSERT INTO {quoted_audit_table} \
+                 (actor_user_id, event, target_user_id, details) \
+                 VALUES (NULL, :event, NULL, :details)"
+            ),
+            params: vec![
+                (
+                    "event".into(),
+                    QueryValue::String("mail.delivery.provider_events.pruned".into()),
+                ),
+                ("details".into(), QueryValue::String(details)),
+            ],
+        })?;
+        Ok(deleted)
+    })
+}
+
+/// Selective retention cutoffs (Unix epoch milliseconds in UTC) for terminal
+/// mail outbox rows and verified provider delivery callback records.
+/// Pending, leased, or scheduled non-mail rows are never deleted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MailRetentionPolicy {
+    pub delivered_before_ms: Option<i64>,
+    pub failed_before_ms: Option<i64>,
+    pub provider_events_before_ms: Option<i64>,
+}
+
+/// Counts of terminal mail records eligible for or removed by retention pruning.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MailRetentionCounts {
+    pub delivered_mail: u64,
+    pub failed_mail: u64,
+    pub provider_events: u64,
+}
+
+fn validate_mail_retention_policy(policy: &MailRetentionPolicy) -> Result<(), DatabaseError> {
+    if policy.delivered_before_ms.is_none()
+        && policy.failed_before_ms.is_none()
+        && policy.provider_events_before_ms.is_none()
+    {
+        return Err(DatabaseError {
+            message: "mail retention requires at least one UTC cutoff".into(),
+        });
+    }
+    if let Some(cutoff) = policy.delivered_before_ms {
+        validate_delivery_event_cutoff(cutoff)?;
+    }
+    if let Some(cutoff) = policy.failed_before_ms {
+        validate_delivery_event_cutoff(cutoff)?;
+    }
+    if let Some(cutoff) = policy.provider_events_before_ms {
+        validate_delivery_event_cutoff(cutoff)?;
+    }
+    Ok(())
+}
+
+fn count_query_u64(
+    transaction: &mut crate::DecisionTransaction,
+    sql: String,
+    params: Vec<(String, QueryValue)>,
+) -> Result<u64, DatabaseError> {
+    let result = transaction.execute(&Query { sql, params })?;
+    result
+        .rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| DatabaseError {
+            message: "database returned an invalid mail retention count".into(),
+        })
+}
+
+/// Preview counts of terminal mail outbox rows and provider callback rows
+/// matching `policy` cutoffs without modifying any table.
+pub fn count_mail_retention(
+    database_url: &str,
+    policy: &MailRetentionPolicy,
+) -> Result<MailRetentionCounts, DatabaseError> {
+    validate_mail_retention_policy(policy)?;
+    let postgres = crate::is_postgres_url(database_url);
+    crate::with_decision_transaction(database_url, |transaction| {
+        let mut counts = MailRetentionCounts::default();
+        if let Some(cutoff) = policy.delivered_before_ms {
+            let sql = if postgres {
+                "SELECT COUNT(*)::text FROM _zelyra_outbox \
+                 WHERE event_type = 'zelyra.mail.send' \
+                   AND delivered_at IS NOT NULL AND delivered_at < :cutoff"
+                    .into()
+            } else {
+                "SELECT COUNT(*) FROM `_zelyra_outbox` \
+                 WHERE `event_type` = 'zelyra.mail.send' \
+                   AND `delivered_at` IS NOT NULL AND `delivered_at` < :cutoff"
+                    .into()
+            };
+            counts.delivered_mail = count_query_u64(
+                transaction,
+                sql,
+                vec![("cutoff".into(), QueryValue::Timestamp(cutoff))],
+            )?;
+        }
+        if let Some(cutoff) = policy.failed_before_ms {
+            let sql = if postgres {
+                "SELECT COUNT(*)::text FROM _zelyra_outbox \
+                 WHERE event_type = 'zelyra.mail.send' \
+                   AND delivered_at IS NULL AND lease_token IS NULL \
+                   AND ((exhausted_at IS NOT NULL AND exhausted_at < :cutoff_exh) \
+                        OR (cancelled_at IS NOT NULL AND cancelled_at < :cutoff_can))"
+                    .into()
+            } else {
+                "SELECT COUNT(*) FROM `_zelyra_outbox` \
+                 WHERE `event_type` = 'zelyra.mail.send' \
+                   AND `delivered_at` IS NULL AND `lease_token` IS NULL \
+                   AND ((`exhausted_at` IS NOT NULL AND `exhausted_at` < :cutoff_exh) \
+                        OR (`cancelled_at` IS NOT NULL AND `cancelled_at` < :cutoff_can))"
+                    .into()
+            };
+            counts.failed_mail = count_query_u64(
+                transaction,
+                sql,
+                vec![
+                    ("cutoff_exh".into(), QueryValue::Timestamp(cutoff)),
+                    ("cutoff_can".into(), QueryValue::Timestamp(cutoff)),
+                ],
+            )?;
+        }
+        if let Some(cutoff) = policy.provider_events_before_ms {
+            let sql = if postgres {
+                "SELECT COUNT(*)::text FROM _zelyra_mail_delivery_events WHERE received_at < :cutoff"
+                    .into()
+            } else {
+                "SELECT COUNT(*) FROM `_zelyra_mail_delivery_events` WHERE `received_at` < :cutoff"
+                    .into()
+            };
+            counts.provider_events = count_query_u64(
+                transaction,
+                sql,
+                vec![("cutoff".into(), QueryValue::Timestamp(cutoff))],
+            )?;
+        }
+        Ok(counts)
+    })
+}
+
+/// Atomically delete eligible terminal mail outbox rows (`delivered`, `exhausted`,
+/// or `cancelled`) and provider callback rows matching `policy` cutoffs, and record
+/// a single audit row in `audit_table`.
+pub fn prune_mail_retention(
+    database_url: &str,
+    policy: &MailRetentionPolicy,
+    audit_table: &str,
+) -> Result<MailRetentionCounts, DatabaseError> {
+    validate_mail_retention_policy(policy)?;
+    let postgres = crate::is_postgres_url(database_url);
+    let quoted_audit_table = quote_retention_audit_table(audit_table, postgres)?;
+    crate::with_decision_transaction(database_url, |transaction| {
+        let mut counts = MailRetentionCounts::default();
+        if let Some(cutoff) = policy.delivered_before_ms {
+            let sql = if postgres {
+                "DELETE FROM _zelyra_outbox \
+                 WHERE event_type = 'zelyra.mail.send' \
+                   AND delivered_at IS NOT NULL AND delivered_at < :cutoff"
+                    .into()
+            } else {
+                "DELETE FROM `_zelyra_outbox` \
+                 WHERE `event_type` = 'zelyra.mail.send' \
+                   AND `delivered_at` IS NOT NULL AND `delivered_at` < :cutoff"
+                    .into()
+            };
+            counts.delivered_mail = transaction.execute_write_affected_rows(&Query {
+                sql,
+                params: vec![("cutoff".into(), QueryValue::Timestamp(cutoff))],
+            })?;
+        }
+        if let Some(cutoff) = policy.failed_before_ms {
+            let sql = if postgres {
+                "DELETE FROM _zelyra_outbox \
+                 WHERE event_type = 'zelyra.mail.send' \
+                   AND delivered_at IS NULL AND lease_token IS NULL \
+                   AND ((exhausted_at IS NOT NULL AND exhausted_at < :cutoff_exh) \
+                        OR (cancelled_at IS NOT NULL AND cancelled_at < :cutoff_can))"
+                    .into()
+            } else {
+                "DELETE FROM `_zelyra_outbox` \
+                 WHERE `event_type` = 'zelyra.mail.send' \
+                   AND `delivered_at` IS NULL AND `lease_token` IS NULL \
+                   AND ((`exhausted_at` IS NOT NULL AND `exhausted_at` < :cutoff_exh) \
+                        OR (`cancelled_at` IS NOT NULL AND `cancelled_at` < :cutoff_can))"
+                    .into()
+            };
+            counts.failed_mail = transaction.execute_write_affected_rows(&Query {
+                sql,
+                params: vec![
+                    ("cutoff_exh".into(), QueryValue::Timestamp(cutoff)),
+                    ("cutoff_can".into(), QueryValue::Timestamp(cutoff)),
+                ],
+            })?;
+        }
+        if let Some(cutoff) = policy.provider_events_before_ms {
+            let sql = if postgres {
+                "DELETE FROM _zelyra_mail_delivery_events WHERE received_at < :cutoff".into()
+            } else {
+                "DELETE FROM `_zelyra_mail_delivery_events` WHERE `received_at` < :cutoff".into()
+            };
+            counts.provider_events = transaction.execute_write_affected_rows(&Query {
+                sql,
+                params: vec![("cutoff".into(), QueryValue::Timestamp(cutoff))],
+            })?;
+        }
+        let details = format!(
+            "source=cli;delivered_before_ms={};failed_before_ms={};provider_before_ms={};deleted_delivered={};deleted_failed={};deleted_provider_events={}",
+            policy.delivered_before_ms.map(|v| v.to_string()).unwrap_or_else(|| "none".into()),
+            policy.failed_before_ms.map(|v| v.to_string()).unwrap_or_else(|| "none".into()),
+            policy.provider_events_before_ms.map(|v| v.to_string()).unwrap_or_else(|| "none".into()),
+            counts.delivered_mail,
+            counts.failed_mail,
+            counts.provider_events,
+        );
+        transaction.execute(&Query {
+            sql: format!(
+                "INSERT INTO {quoted_audit_table} \
+                 (actor_user_id, event, target_user_id, details) \
+                 VALUES (NULL, :event, NULL, :details)"
+            ),
+            params: vec![
+                (
+                    "event".into(),
+                    QueryValue::String("mail.delivery.retention.pruned".into()),
+                ),
+                ("details".into(), QueryValue::String(details)),
+            ],
+        })?;
+        Ok(counts)
+    })
+}
+
+fn validate_delivery_event_cutoff(before_unix_millis: i64) -> Result<(), DatabaseError> {
+    if !(0..=253_402_300_799_000).contains(&before_unix_millis) {
+        return Err(DatabaseError {
+            message: "provider event retention cutoff is outside the supported UTC range".into(),
+        });
+    }
+    Ok(())
+}
+
+fn quote_retention_audit_table(table: &str, postgres: bool) -> Result<String, DatabaseError> {
+    if table.is_empty()
+        || table.len() > 64
+        || !table.as_bytes()[0].is_ascii_alphabetic() && table.as_bytes()[0] != b'_'
+        || !table
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return Err(DatabaseError {
+            message: "provider event retention requires a simple configured audit table name"
+                .into(),
+        });
+    }
+    Ok(if postgres {
+        format!("\"{table}\"")
+    } else {
+        format!("`{table}`")
+    })
+}
+
+#[cfg(test)]
+mod delivery_retention_tests {
+    use super::{
+        count_mail_retention, count_mandrill_delivery_events_before, ensure_outbox,
+        prune_mail_retention, prune_mandrill_delivery_events_before, MailRetentionPolicy,
+    };
+
+    #[test]
+    fn provider_event_retention_rejects_out_of_range_cutoffs_before_connecting() {
+        assert!(count_mandrill_delivery_events_before("", -1).is_err());
+        assert!(
+            prune_mandrill_delivery_events_before("", 253_402_300_800_000, "auth_audit_log")
+                .is_err()
+        );
+        assert!(prune_mandrill_delivery_events_before(
+            "",
+            1_800_000_000_000,
+            "auth_audit_log; DROP TABLE users"
+        )
+        .is_err());
+        assert!(count_mail_retention("", &MailRetentionPolicy::default()).is_err());
+        assert!(prune_mail_retention(
+            "",
+            &MailRetentionPolicy {
+                delivered_before_ms: Some(1_800_000_000_000),
+                ..Default::default()
+            },
+            "auth_audit_log; DROP TABLE users",
+        )
+        .is_err());
+    }
+
+    #[test]
+    #[ignore = "requires disposable MariaDB/PostgreSQL database zelyra_auth_cli197_test"]
+    fn live_mail_retention_prunes_only_terminal_rows_and_audits_atomically() {
+        let database_url = std::env::var("ZELYRA_TEST_DATABASE_URL")
+            .expect("set disposable MariaDB/PostgreSQL URL");
+        let parsed = url::Url::parse(&database_url).unwrap();
+        assert_eq!(parsed.path(), "/zelyra_auth_cli197_test");
+        let postgres = crate::is_postgres_url(&database_url);
+        for stmt in [
+            "DROP TABLE IF EXISTS mail_retention_audit",
+            "DROP TABLE IF EXISTS _zelyra_mail_delivery_events",
+            "DROP TABLE IF EXISTS _zelyra_outbox",
+        ] {
+            crate::execute_query(&database_url, stmt, Vec::new()).unwrap();
+        }
+        ensure_outbox(&database_url).unwrap();
+        let audit_ddl = if postgres {
+            "CREATE TABLE mail_retention_audit (id BIGSERIAL PRIMARY KEY, actor_user_id BIGINT, event VARCHAR(100) NOT NULL, target_user_id BIGINT, details VARCHAR(1000) NOT NULL)"
+        } else {
+            "CREATE TABLE mail_retention_audit (id BIGINT AUTO_INCREMENT PRIMARY KEY, actor_user_id BIGINT NULL, event VARCHAR(100) NOT NULL, target_user_id BIGINT NULL, details VARCHAR(1000) NOT NULL)"
+        };
+        crate::execute_query(&database_url, audit_ddl, Vec::new()).unwrap();
+
+        let seed = [
+            // 1. Expired delivered mail row -> should be pruned
+            (
+                "mail-delivered-old",
+                "zelyra.mail.send",
+                Some(1_700_000_000_000_i64),
+                None::<i64>,
+                None::<i64>,
+            ),
+            // 2. Fresh delivered mail row -> preserved
+            (
+                "mail-delivered-new",
+                "zelyra.mail.send",
+                Some(1_800_000_000_000_i64),
+                None,
+                None,
+            ),
+            // 3. Expired exhausted mail row -> pruned
+            (
+                "mail-failed-old",
+                "zelyra.mail.send",
+                None,
+                Some(1_700_000_000_000_i64),
+                None,
+            ),
+            // 4. Pending mail row -> NEVER pruned
+            ("mail-pending", "zelyra.mail.send", None, None, None),
+            // 5. Non-mail delivered schedule event -> NEVER pruned
+            (
+                "sched-delivered-old",
+                super::SCHEDULE_JOB_EVENT_TYPE,
+                Some(1_700_000_000_000_i64),
+                None,
+                None,
+            ),
+        ];
+        for (id, etype, delivered_ms, exhausted_ms, cancelled_ms) in seed {
+            crate::execute_query(
+                &database_url,
+                "INSERT INTO _zelyra_outbox (event_id, event_type, payload, delivered_at, exhausted_at, cancelled_at) \
+                 VALUES (:id, :etype, '{\"tenant_id\":11}', :del, :exh, :can)",
+                vec![
+                    ("id".into(), crate::QueryValue::String(id.into())),
+                    ("etype".into(), crate::QueryValue::String(etype.into())),
+                    ("del".into(), delivered_ms.map(crate::QueryValue::Timestamp).unwrap_or(crate::QueryValue::Null)),
+                    ("exh".into(), exhausted_ms.map(crate::QueryValue::Timestamp).unwrap_or(crate::QueryValue::Null)),
+                    ("can".into(), cancelled_ms.map(crate::QueryValue::Timestamp).unwrap_or(crate::QueryValue::Null)),
+                ],
+            )
+            .unwrap();
+        }
+        crate::execute_query(
+            &database_url,
+            "INSERT INTO _zelyra_mail_delivery_events (fingerprint, outbox_event_id, event_status, event_at, received_at) \
+             VALUES (:fp, 'mail-delivered-old', 'delivered', :ev, :rc)",
+            vec![
+                ("fp".into(), crate::QueryValue::String("a".repeat(64))),
+                ("ev".into(), crate::QueryValue::Timestamp(1_700_000_000_000)),
+                ("rc".into(), crate::QueryValue::Timestamp(1_700_000_000_000)),
+            ],
+        )
+        .unwrap();
+
+        let policy = MailRetentionPolicy {
+            delivered_before_ms: Some(1_750_000_000_000),
+            failed_before_ms: Some(1_750_000_000_000),
+            provider_events_before_ms: Some(1_750_000_000_000),
+        };
+        let preview = count_mail_retention(&database_url, &policy).unwrap();
+        assert_eq!(preview.delivered_mail, 1);
+        assert_eq!(preview.failed_mail, 1);
+        assert_eq!(preview.provider_events, 1);
+
+        let pruned = prune_mail_retention(&database_url, &policy, "mail_retention_audit").unwrap();
+        assert_eq!(pruned, preview);
+
+        let remaining = crate::execute_query(
+            &database_url,
+            "SELECT event_id FROM _zelyra_outbox ORDER BY event_id ASC",
+            Vec::new(),
+        )
+        .unwrap();
+        let remaining_ids: Vec<&str> = remaining.rows.iter().map(|r| r[0].as_str()).collect();
+        assert_eq!(
+            remaining_ids,
+            vec!["mail-delivered-new", "mail-pending", "sched-delivered-old"]
+        );
+
+        let audit_res = crate::execute_query(
+            &database_url,
+            "SELECT event, details FROM mail_retention_audit",
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(audit_res.rows.len(), 1);
+        assert_eq!(audit_res.rows[0][0], "mail.delivery.retention.pruned");
+        assert!(audit_res.rows[0][1]
+            .contains("deleted_delivered=1;deleted_failed=1;deleted_provider_events=1"));
+
+        for stmt in [
+            "DROP TABLE IF EXISTS mail_retention_audit",
+            "DROP TABLE IF EXISTS _zelyra_mail_delivery_events",
+            "DROP TABLE IF EXISTS _zelyra_outbox",
+        ] {
+            crate::execute_query(&database_url, stmt, Vec::new()).unwrap();
+        }
+    }
+}
+
+fn mandrill_delivery_event_params(event: &MandrillDeliveryEvent) -> Vec<(String, QueryValue)> {
+    vec![
+        (
+            "fingerprint".into(),
+            QueryValue::String(event.fingerprint.clone()),
+        ),
+        (
+            "event_id".into(),
+            QueryValue::String(event.event_id.clone()),
+        ),
+        ("status".into(), QueryValue::String(event.status.clone())),
+        (
+            "event_at".into(),
+            QueryValue::Timestamp(event.occurred_at_unix_seconds * 1_000),
+        ),
+    ]
+}
+
+/// Requeue one exhausted mail event only when its stored tenant binding
+/// matches the verified tenant supplied by the caller.
+pub fn requeue_exhausted_tenant_mail_event(
+    database_url: &str,
+    tenant_id: i64,
+    event_id: &str,
+) -> Result<bool, DatabaseError> {
+    if tenant_id <= 0 {
+        return Err(DatabaseError {
+            message: "mail outbox tenant ID must be a positive integer".into(),
+        });
+    }
+    if crate::is_postgres_url(database_url) {
+        return postgres::requeue_tenant_mail(database_url, tenant_id, event_id);
+    }
+    validate_event_id(event_id)?;
+    crate::with_mariadb_transaction(database_url, |transaction| {
+        let params = vec![
+            ("event_id".into(), QueryValue::String(event_id.into())),
+            (
+                "tenant_id".into(),
+                QueryValue::String(tenant_id.to_string()),
+            ),
+            (
+                "event_type".into(),
+                QueryValue::String("zelyra.mail.send".into()),
+            ),
+        ];
+        let result = transaction.execute(&Query {
+            sql: "SELECT `event_id` FROM `_zelyra_outbox` WHERE `event_id` = :event_id \
+                 AND `event_type` = :event_type \
+                 AND JSON_UNQUOTE(JSON_EXTRACT(`payload`, '$.tenant_id')) = :tenant_id \
+                 AND `exhausted_at` IS NOT NULL AND `delivered_at` IS NULL \
+                 AND `cancelled_at` IS NULL AND `lease_token` IS NULL FOR UPDATE"
+                .into(),
+            params: params.clone(),
+        })?;
+        if result.rows.is_empty() {
+            return Ok(false);
+        }
+        transaction.execute(&Query {
+            sql: "UPDATE `_zelyra_outbox` SET `exhausted_at` = NULL, `attempts` = 0, \
+                  `available_at` = UTC_TIMESTAMP(6), `last_error` = NULL \
+                  WHERE `event_id` = :event_id AND `event_type` = :event_type \
+                    AND JSON_UNQUOTE(JSON_EXTRACT(`payload`, '$.tenant_id')) = :tenant_id \
+                    AND `exhausted_at` IS NOT NULL AND `delivered_at` IS NULL \
+                    AND `cancelled_at` IS NULL AND `lease_token` IS NULL"
+                .into(),
+            params,
+        })?;
+        Ok(true)
+    })
 }
 
 /// Read one project's durable schedule metadata using the configured backend.
@@ -418,6 +1092,40 @@ pub fn ensure_mariadb_outbox(database_url: &str) -> Result<(), DatabaseError> {
         execute_mariadb_query(
             database_url,
             "ALTER TABLE `_zelyra_outbox` ADD COLUMN `cancelled_at` DATETIME(6) NULL AFTER `exhausted_at`",
+            Vec::new(),
+        )?;
+    }
+    execute_mariadb_query(
+        database_url,
+        "CREATE TABLE IF NOT EXISTS `_zelyra_mail_delivery_events` (\
+            `fingerprint` CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,\
+            `outbox_event_id` VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,\
+            `event_status` VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,\
+            `event_at` DATETIME(6) NOT NULL,\
+            `received_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\
+            PRIMARY KEY (`fingerprint`),\
+            KEY `idx_zelyra_mail_delivery_event` (`outbox_event_id`, `event_at`),\
+            KEY `idx_zelyra_mail_delivery_received` (`received_at`)\
+        ) ENGINE=InnoDB",
+        Vec::new(),
+    )?;
+    let received_index = execute_mariadb_query(
+        database_url,
+        "SELECT COUNT(*) AS `count` FROM information_schema.STATISTICS \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '_zelyra_mail_delivery_events' \
+           AND INDEX_NAME = 'idx_zelyra_mail_delivery_received'",
+        Vec::new(),
+    )?;
+    if received_index
+        .rows
+        .first()
+        .and_then(|row| row.first())
+        .map(String::as_str)
+        == Some("0")
+    {
+        execute_mariadb_query(
+            database_url,
+            "ALTER TABLE `_zelyra_mail_delivery_events` ADD KEY `idx_zelyra_mail_delivery_received` (`received_at`)",
             Vec::new(),
         )?;
     }
@@ -968,7 +1676,7 @@ pub fn inspect_mariadb_outbox_page(
     limit: usize,
     offset: usize,
 ) -> Result<OutboxInspectionPage, DatabaseError> {
-    inspect_mariadb_outbox_page_filtered(database_url, limit, offset, None, None)
+    inspect_mariadb_outbox_page_filtered(database_url, limit, offset, None, None, None)
 }
 
 /// Inspect only durable native schedule jobs without exposing stored payloads.
@@ -985,6 +1693,7 @@ pub fn inspect_mariadb_schedule_jobs_page(
         offset,
         Some(SCHEDULE_JOB_EVENT_TYPE),
         Some(project_id),
+        None,
     )
 }
 
@@ -994,9 +1703,17 @@ fn inspect_mariadb_outbox_page_filtered(
     offset: usize,
     event_type: Option<&str>,
     project_id: Option<&str>,
+    tenant_id: Option<i64>,
 ) -> Result<OutboxInspectionPage, DatabaseError> {
     if crate::is_postgres_url(database_url) {
-        return postgres::inspect(database_url, limit, offset, event_type, project_id);
+        return postgres::inspect(
+            database_url,
+            limit,
+            offset,
+            event_type,
+            project_id,
+            tenant_id,
+        );
     }
     if !(1..=MAX_OUTBOX_INSPECTION_LIMIT).contains(&limit) {
         return Err(DatabaseError {
@@ -1010,17 +1727,32 @@ fn inspect_mariadb_outbox_page_filtered(
             message: format!("outbox inspection offset exceeds {MAX_OUTBOX_INSPECTION_OFFSET}"),
         });
     }
-    let where_clause = match (event_type.is_some(), project_id.is_some()) {
-        (true, true) => " WHERE `event_type` = :event_type AND JSON_UNQUOTE(JSON_EXTRACT(`payload`, '$.project_id')) = :project_id",
-        (true, false) => " WHERE `event_type` = :event_type",
-        (false, true) => " WHERE JSON_UNQUOTE(JSON_EXTRACT(`payload`, '$.project_id')) = :project_id",
-        (false, false) => "",
+    let mut filters = Vec::new();
+    if event_type.is_some() {
+        filters.push("`event_type` = :event_type");
+    }
+    if project_id.is_some() {
+        filters.push("JSON_UNQUOTE(JSON_EXTRACT(`payload`, '$.project_id')) = :project_id");
+    }
+    if tenant_id.is_some() {
+        filters.push("JSON_UNQUOTE(JSON_EXTRACT(`payload`, '$.tenant_id')) = :tenant_id");
+    }
+    let where_clause = if filters.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", filters.join(" AND "))
     };
     let mut filter_params = event_type
         .map(|event_type| vec![("event_type".into(), QueryValue::String(event_type.into()))])
         .unwrap_or_default();
     if let Some(project_id) = project_id {
         filter_params.push(("project_id".into(), QueryValue::String(project_id.into())));
+    }
+    if let Some(tenant_id) = tenant_id {
+        filter_params.push((
+            "tenant_id".into(),
+            QueryValue::String(tenant_id.to_string()),
+        ));
     }
     let count = execute_mariadb_query(
         database_url,
@@ -1061,7 +1793,15 @@ fn inspect_mariadb_outbox_page_filtered(
                 ELSE '' END AS `recipient`, \
             CASE WHEN `event_type` = 'zelyra.mail.send' THEN \
                 LEFT(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(`payload`, '$.attachments[0].filename')), ''), 255) \
-                ELSE '' END AS `attachment_name` \
+                ELSE '' END AS `attachment_name`, \
+            COALESCE((SELECT `event_status` FROM `_zelyra_mail_delivery_events` \
+                WHERE `outbox_event_id` = `_zelyra_outbox`.`event_id` \
+                ORDER BY `event_at` DESC, `received_at` DESC, `fingerprint` DESC LIMIT 1), '') \
+                AS `provider_status`, \
+            COALESCE(DATE_FORMAT((SELECT `event_at` FROM `_zelyra_mail_delivery_events` \
+                WHERE `outbox_event_id` = `_zelyra_outbox`.`event_id` \
+                ORDER BY `event_at` DESC, `received_at` DESC, `fingerprint` DESC LIMIT 1), \
+                '%Y-%m-%d %H:%i:%s.%f'), '') AS `provider_status_at` \
          FROM `_zelyra_outbox`{where_clause} ORDER BY `created_at` DESC, `event_id` DESC \
          LIMIT :limit OFFSET :offset"
     );
@@ -1077,7 +1817,7 @@ fn inspect_mariadb_outbox_page_filtered(
         .rows
         .into_iter()
         .map(|row| {
-            if row.len() != 15 {
+            if row.len() != 17 {
                 return Err(DatabaseError {
                     message: "database returned an invalid outbox inspection row".into(),
                 });
@@ -1107,6 +1847,8 @@ fn inspect_mariadb_outbox_page_filtered(
                 scheduled_at: safe_schedule_time(&row[12]),
                 recipient: (!row[13].is_empty()).then(|| row[13].clone()),
                 attachment_name: (!row[14].is_empty()).then(|| row[14].clone()),
+                provider_status: (!row[15].is_empty()).then(|| row[15].clone()),
+                provider_status_at: (!row[16].is_empty()).then(|| row[16].clone()),
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -1268,6 +2010,7 @@ fn validate_lease_duration(seconds: u64) -> Result<(), DatabaseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::env;
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1345,6 +2088,8 @@ mod tests {
         assert!(inspect_mariadb_outbox("", 0).is_err());
         assert!(inspect_mariadb_outbox("", MAX_OUTBOX_INSPECTION_LIMIT + 1).is_err());
         assert!(inspect_mariadb_outbox_page("", 25, MAX_OUTBOX_INSPECTION_OFFSET + 1).is_err());
+        assert!(inspect_mail_tenant_page("", 0, 25, 0).is_err());
+        assert!(inspect_mail_tenant_page("", 7, 0, 0).is_err());
     }
 
     #[test]
@@ -1368,6 +2113,8 @@ mod tests {
             &id,
             "zelyra.mail.send",
             &serde_json::json!({
+                "tenant_id":7,
+                "account_id":"billing",
                 "to":"customer@example.test",
                 "subject":"Test",
                 "text":"Never send this fixture",
@@ -1377,8 +2124,8 @@ mod tests {
         .unwrap();
         let other_event = OutboxEvent::new(
             &other_id,
-            "orders.created",
-            &serde_json::json!({"order_id":42}),
+            "zelyra.mail.send",
+            &serde_json::json!({"tenant_id":8,"account_id":"billing","to":"other@example.test"}),
         )
         .unwrap();
         crate::with_mariadb_transaction(&database_url, |transaction| {
@@ -1395,6 +2142,11 @@ mod tests {
         assert_eq!(inspected.attachment_name.as_deref(), Some("invoice.pdf"));
         assert_eq!(inspected.status, "pending");
         assert!(page.total >= 2);
+        let tenant_mail = inspect_mail_tenant_page(&database_url, 7, 200, 0).unwrap();
+        assert_eq!(tenant_mail.total, 1);
+        assert_eq!(tenant_mail.events.len(), 1);
+        assert_eq!(tenant_mail.events[0].id, id);
+        assert!(inspect_mail_tenant_page(&database_url, 0, 200, 0).is_err());
         let first = inspect_mariadb_outbox_page(&database_url, 1, 0).unwrap();
         let second = inspect_mariadb_outbox_page(&database_url, 1, 1).unwrap();
         assert_eq!(first.events.len(), 1);
@@ -1614,6 +2366,107 @@ mod tests {
         );
         assert_eq!(safe_schedule_time("2026-10-17T12:01:30Z"), None);
         assert_eq!(safe_schedule_time("2026-99-99T99:99:00Z"), None);
+    }
+
+    #[test]
+    fn mandrill_delivery_events_are_tenant_bound_idempotent_and_ordered() {
+        let Ok(database_url) = env::var("ZELYRA_DB_TIMEOUT_TEST_URL") else {
+            eprintln!("skipping Mandrill outbox test: test URL is not configured");
+            return;
+        };
+        let _guard = MARIADB_OUTBOX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let event_id = format!("mandrill-{suffix}");
+        ensure_mariadb_outbox(&database_url).unwrap();
+        enqueue_mariadb_event_once(
+            &database_url,
+            &OutboxEvent::new(
+                &event_id,
+                "zelyra.mail.send",
+                &serde_json::json!({
+                    "tenant_id": 7,
+                    "account_id": "billing",
+                    "to": "buyer@example.test"
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let delivery = |status: &str, at: i64, fingerprint: char| MandrillDeliveryEvent {
+            event_id: event_id.clone(),
+            tenant_id: 7,
+            account_id: "billing".into(),
+            recipient: "buyer@example.test".into(),
+            status: status.into(),
+            occurred_at_unix_seconds: at,
+            fingerprint: format!(
+                "{:x}",
+                Sha256::digest(format!("{suffix}:{status}:{at}:{fingerprint}").as_bytes())
+            ),
+        };
+        let delivered = delivery("delivered", 1_800_000_000, 'a');
+        assert_eq!(
+            record_mandrill_delivery_events(&database_url, std::slice::from_ref(&delivered))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            record_mandrill_delivery_events(&database_url, &[delivered]).unwrap(),
+            1
+        );
+        assert_eq!(
+            record_mandrill_delivery_events(
+                &database_url,
+                &[delivery("bounced", 1_800_000_001, 'b')]
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            record_mandrill_delivery_events(
+                &database_url,
+                &[delivery("delivered", 1_799_999_999, 'c')]
+            )
+            .unwrap(),
+            1
+        );
+        let mut foreign = delivery("spam", 1_800_000_002, 'd');
+        foreign.tenant_id = 8;
+        let mut wrong_recipient = delivery("spam", 1_800_000_002, 'e');
+        wrong_recipient.recipient = "other@example.test".into();
+        assert_eq!(
+            record_mandrill_delivery_events(&database_url, &[foreign, wrong_recipient]).unwrap(),
+            0
+        );
+        let page = inspect_mail_tenant_page(&database_url, 7, 10, 0).unwrap();
+        let summary = page
+            .events
+            .iter()
+            .find(|event| event.id == event_id)
+            .unwrap();
+        assert_eq!(summary.provider_status.as_deref(), Some("bounced"));
+        assert_eq!(
+            summary.provider_status_at.as_deref(),
+            Some("2027-01-15 08:00:01.000000")
+        );
+        crate::execute_query(
+            &database_url,
+            "DELETE FROM _zelyra_mail_delivery_events WHERE outbox_event_id = :event_id",
+            vec![("event_id".into(), QueryValue::String(event_id.clone()))],
+        )
+        .unwrap();
+        crate::execute_query(
+            &database_url,
+            "DELETE FROM _zelyra_outbox WHERE event_id = :event_id",
+            vec![("event_id".into(), QueryValue::String(event_id))],
+        )
+        .unwrap();
     }
 
     #[test]

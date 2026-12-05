@@ -125,6 +125,14 @@ sowie gesamte Anfragezeit begrenzt. Der Helper `http_get` bleibt die einfache
 GET-Komfort-API; für Request-Header, Request-Bodies oder den Response-Status
 wird `http_request` verwendet.
 
+Die Sonderfreigabe `allowed_hosts = ["*"]` erlaubt ausschließlich HTTPS auf
+Port 443. Der Systemtransport lehnt lokale, private und reservierte Ziele ab,
+prüft alle DNS-Antworten und verbindet sich mit den geprüften IP-Adressen.
+Redirects, URL-Zugangsdaten und Fragmente sind in diesem Modus nicht erlaubt.
+Proxy-Variablen aus der Umgebung werden deaktiviert, damit kein Proxy ein
+ungeprüftes Ziel auflöst. Diese Freigabe eignet sich für benutzergesteuerte URLs
+öffentlicher Dienste und behält Zeit- und Antwortgrößenlimits bei.
+
 Für typisierte Anfragen gibt es `http_request`:
 
 ~~~zelyra

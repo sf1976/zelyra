@@ -242,10 +242,19 @@ RELEASE_PLAN_CHECKLISTS = {
         ("docs/release-notes/1.9.2.en.md", "## Release gates"),
         ("docs/release-notes/1.9.2.de.md", "## Release-Gates"),
     ),
+    "1.9.7": (
+        ("docs/release-plans/1.9.7-scope.en.md", "## Binding release gates"),
+        ("docs/release-plans/1.9.7-scope.de.md", "## Verbindliche Release-Gates"),
+    ),
 }
 
 
 REQUIRED_RELEASE_GATE_IDS = {
+    "1.9.7": frozenset({
+        "authorization", "network", "storage-adapters", "storage-lifecycle",
+        "privacy-retention", "email", "calendar", "sql", "diagnostics",
+        "upgrade", "documentation", "ci", "artifacts",
+    }),
     "1.8.0": frozenset({
         "ci", "security", "non-regression", "database-parity", "artifacts",
         "benchmarks", "documentation", "compatibility", "proof-boundaries",

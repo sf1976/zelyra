@@ -159,6 +159,13 @@ jobs:
           --health-interval=5s
           --health-timeout=5s
           --health-retries=30
+      s3mock:
+        image: adobe/s3mock:5.2.3@sha256:ab01a6946750f451ca215a47e91030695b260e4003b8a5a6201d25029b8fca92
+        env:
+          COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: zelyra-ci-test-bucket
+          JAVA_TOOL_OPTIONS: -Xmx512m -XX:MaxMetaspaceSize=128m
+        ports:
+          - 9090:9090
 
     steps:
       - name: Check out repository
@@ -189,7 +196,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-test-
       - name: Install database clients and curl
-        run: sudo apt-get update && sudo apt-get install --yes mariadb-client postgresql-client sqlite3 curl openssl
+        run: sudo apt-get update && sudo apt-get install --yes mariadb-client postgresql-client sqlite3 curl openssl rclone
       - name: Verify PostgreSQL server version
         env:
           PGPASSWORD: zelyra_ci
@@ -217,8 +224,213 @@ jobs:
         env:
           ZELYRA_DB_TIMEOUT_TEST_URL: mariadb://root:root@127.0.0.1:3306/zelyra_ci
         run: cargo test --workspace
+      - name: Start pinned local SFTP acceptance service
+        run: |
+          docker run --detach --name zelyra-sftp-acceptance --publish 127.0.0.1:2222:22 \
+            atmoz/sftp@sha256:54efe2a6cda236d713042e17a836d970342eea5a7568e4f60800432cec4da205 \
+            'tenant:accept-pass-197:1001:100:upload'
+          fingerprint=""
+          for attempt in $(seq 1 30); do
+            scanned_keys="$(ssh-keyscan -p 2222 127.0.0.1 2>/dev/null || true)"
+            fingerprint="$(printf '%s\n' "$scanned_keys" | ssh-keygen -lf - -E sha256 | awk '/ED25519/ {print $2; exit}')"
+            if [ -n "$fingerprint" ]; then break; fi
+            sleep 1
+          done
+          test -n "$fingerprint"
+          echo "ZELYRA_TEST_SFTP_HOST_KEY_SHA256=$fingerprint" >> "$GITHUB_ENV"
+      - name: Verify pinned SFTP tenant FileRef round trip
+        env:
+          ZELYRA_TEST_SFTP_HOST: 127.0.0.1
+          ZELYRA_TEST_SFTP_PORT: 2222
+          ZELYRA_TEST_SFTP_USERNAME: tenant
+          ZELYRA_TEST_SFTP_PASSWORD: accept-pass-197
+          ZELYRA_TEST_SFTP_ROOT: /upload/zelyra
+        run: cargo test --locked -p zelyra-web file_storage::sftp::tests::sftp_backend_roundtrips_verified_tenant_files -- --ignored --exact --nocapture
+      - name: Remove local SFTP acceptance service
+        if: always()
+        run: docker rm --force zelyra-sftp-acceptance || true
+      - name: Start local explicit-FTPS acceptance service
+        run: |
+          python3 -m pip install --disable-pip-version-check \
+            pyftpdlib==2.0.1 pyOpenSSL==25.3.0 cryptography==46.0.7 \
+            cffi==2.1.1 pyasynchat==1.0.5 pyasyncore==1.0.5 pycparser==3.12
+          ftps_acceptance_dir="${RUNNER_TEMP}/zelyra-ftps-acceptance"
+          mkdir -p "${ftps_acceptance_dir}/root/zelyra"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+            -subj /CN=zelyra-ftps-test-ca \
+            -addext 'basicConstraints=critical,CA:TRUE' \
+            -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+            -keyout "${ftps_acceptance_dir}/ca.key" -out "${ftps_acceptance_dir}/ca.pem"
+          openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost \
+            -addext 'subjectAltName=DNS:localhost' \
+            -keyout "${ftps_acceptance_dir}/server.key" \
+            -out "${ftps_acceptance_dir}/server.csr"
+          cat > "${ftps_acceptance_dir}/server.ext" <<'EOF'
+          basicConstraints=critical,CA:FALSE
+          keyUsage=critical,digitalSignature,keyEncipherment
+          extendedKeyUsage=serverAuth
+          subjectAltName=DNS:localhost
+          EOF
+          openssl x509 -req -in "${ftps_acceptance_dir}/server.csr" \
+            -CA "${ftps_acceptance_dir}/ca.pem" -CAkey "${ftps_acceptance_dir}/ca.key" \
+            -CAcreateserial -out "${ftps_acceptance_dir}/server.pem" -days 2 \
+            -extfile "${ftps_acceptance_dir}/server.ext"
+          python3 scripts/ftps_acceptance_server.py \
+            --root "${ftps_acceptance_dir}/root" \
+            --certificate "${ftps_acceptance_dir}/server.pem" \
+            --private-key "${ftps_acceptance_dir}/server.key" \
+            > "${ftps_acceptance_dir}/server.log" 2>&1 &
+          echo "ZELYRA_FTPS_ACCEPTANCE_PID=$!" >> "$GITHUB_ENV"
+          echo "ZELYRA_FTPS_ACCEPTANCE_DIR=${ftps_acceptance_dir}" >> "$GITHUB_ENV"
+          for attempt in $(seq 1 30); do
+            if python3 -c 'import socket; socket.create_connection(("127.0.0.1", 2121), timeout=1).close()' 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          python3 -c 'import socket; socket.create_connection(("127.0.0.1", 2121), timeout=1).close()'
+      - name: Verify explicit-FTPS tenant FileRef round trip
+        env:
+          ZELYRA_TEST_FTPS_HOST: localhost
+          ZELYRA_TEST_FTPS_PORT: 2121
+          ZELYRA_TEST_FTPS_USERNAME: tenant
+          ZELYRA_TEST_FTPS_PASSWORD: accept-pass-197
+          ZELYRA_TEST_FTPS_ROOT: /zelyra
+          ZELYRA_TEST_FTPS_CA_CERTIFICATE: ${{ runner.temp }}/zelyra-ftps-acceptance/ca.pem
+        run: cargo test --locked -p zelyra-web file_storage::ftps::tests::ftps_backend_roundtrips_verified_tenant_files -- --ignored --exact --nocapture
+      - name: Stop local explicit-FTPS acceptance service
+        if: always()
+        run: |
+          if [ -n "${ZELYRA_FTPS_ACCEPTANCE_PID:-}" ]; then kill "${ZELYRA_FTPS_ACCEPTANCE_PID}" || true; fi
+          if [ -n "${ZELYRA_FTPS_ACCEPTANCE_DIR:-}" ]; then
+            python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "${ZELYRA_FTPS_ACCEPTANCE_DIR}"
+          fi
+      - name: Start explicit opt-in legacy FTP acceptance service
+        run: |
+          ftp_acceptance_dir="${RUNNER_TEMP}/zelyra-ftp-acceptance"
+          mkdir -p "${ftp_acceptance_dir}/root"
+          python3 scripts/ftp_acceptance_server.py --root "${ftp_acceptance_dir}/root" \
+            > "${ftp_acceptance_dir}/server.log" 2>&1 &
+          echo "ZELYRA_FTP_ACCEPTANCE_PID=$!" >> "$GITHUB_ENV"
+          echo "ZELYRA_FTP_ACCEPTANCE_DIR=${ftp_acceptance_dir}" >> "$GITHUB_ENV"
+          for attempt in $(seq 1 30); do
+            if python3 -c 'import socket; socket.create_connection(("127.0.0.1", 2122), timeout=1).close()' 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          python3 -c 'import socket; socket.create_connection(("127.0.0.1", 2122), timeout=1).close()'
+      - name: Verify explicitly enabled legacy-FTP tenant FileRef round trip
+        env:
+          ZELYRA_TEST_LEGACY_FTP_HOST: 127.0.0.1
+          ZELYRA_TEST_LEGACY_FTP_PORT: 2122
+          ZELYRA_TEST_LEGACY_FTP_USERNAME: tenant
+          ZELYRA_TEST_LEGACY_FTP_PASSWORD: accept-pass-197
+          ZELYRA_TEST_LEGACY_FTP_ROOT: /zelyra
+        run: cargo test --locked -p zelyra-web file_storage::legacy_ftp::tests::legacy_ftp_backend_roundtrips_verified_tenant_files -- --ignored --exact --nocapture
+      - name: Stop local legacy FTP acceptance service
+        if: always()
+        run: |
+          if [ -n "${ZELYRA_FTP_ACCEPTANCE_PID:-}" ]; then kill "${ZELYRA_FTP_ACCEPTANCE_PID}" || true; fi
+          if [ -n "${ZELYRA_FTP_ACCEPTANCE_DIR:-}" ]; then
+            python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "${ZELYRA_FTP_ACCEPTANCE_DIR}"
+          fi
+      - name: Start pinned local WebDAV acceptance service
+        run: |
+          docker run --detach --name zelyra-webdav-acceptance --publish 127.0.0.1:8081:8081 \
+            --mount type=tmpfs,destination=/data \
+            rclone/rclone@sha256:34c729127386abec1c610b2aa024e39b4498dc2b4a72a0798ae21fbdc1b0493b \
+            serve webdav /data --addr :8081 --baseurl dav --user tenant --pass accept-pass-197
+          curl --silent --show-error --fail --user tenant:accept-pass-197 --output /dev/null \
+            --retry 30 --retry-all-errors --retry-delay 1 --retry-max-time 30 \
+            http://127.0.0.1:8081/dav/
+      - name: Verify WebDAV tenant FileRef round trip
+        env:
+          ZELYRA_TEST_WEBDAV_ENDPOINT: http://127.0.0.1:8081/dav/
+          ZELYRA_TEST_WEBDAV_USERNAME: tenant
+          ZELYRA_TEST_WEBDAV_PASSWORD: accept-pass-197
+          ZELYRA_TEST_WEBDAV_ROOT: /zelyra
+        run: cargo test --locked -p zelyra-web file_storage::webdav::tests::webdav_backend_roundtrips_verified_tenant_files -- --ignored --exact --nocapture
+      - name: Verify rclone tenant FileRef round trip through local WebDAV
+        env:
+          ZELYRA_TEST_RCLONE_PROGRAM: /usr/bin/rclone
+          ZELYRA_TEST_RCLONE_REMOTE: ci
+          ZELYRA_TEST_RCLONE_ROOT: zelyra
+        run: |
+          rclone_config_file="${RUNNER_TEMP}/zelyra-rclone.conf"
+          obscured_password="$(rclone obscure accept-pass-197)"
+          cat > "${rclone_config_file}" <<EOF
+          [ci]
+          type = webdav
+          url = http://127.0.0.1:8081/dav/
+          vendor = other
+          user = tenant
+          pass = ${obscured_password}
+          EOF
+          chmod 600 "${rclone_config_file}"
+          ZELYRA_TEST_RCLONE_CONFIG="${rclone_config_file}" \
+            cargo test --locked -p zelyra-web file_storage::rclone::tests::rclone_backend_roundtrips_verified_tenant_files -- --ignored --exact --nocapture
+      - name: Remove local WebDAV acceptance service
+        if: always()
+        run: |
+          docker rm --force zelyra-webdav-acceptance || true
+          if [ -n "${RUNNER_TEMP:-}" ]; then python3 -c 'from pathlib import Path; import sys; Path(sys.argv[1]).unlink(missing_ok=True)' "${RUNNER_TEMP}/zelyra-rclone.conf"; fi
+      - name: Wait for local S3-compatible service
+        run: curl --silent --show-error --output /dev/null --retry 30 --retry-connrefused --retry-delay 2 --retry-max-time 60 http://127.0.0.1:9090/
+      - name: Verify S3 FileRef contract against a local provider
+        env:
+          ZELYRA_S3_TEST_ENDPOINT: http://127.0.0.1:9090
+          ZELYRA_S3_TEST_BUCKET: zelyra-ci-test-bucket
+          ZELYRA_S3_TEST_ACCESS_KEY: zelyra-ci-access-key
+          ZELYRA_S3_TEST_SECRET_KEY: zelyra-ci-secret-key
+        run: cargo test --locked -p zelyra-web file_storage::s3::tests::s3_backend_roundtrips_with_local_provider -- --ignored --exact --nocapture
+      - name: Verify public HTTPS TLS connector and DNS pinning
+        run: cargo test --locked -p zelyra-runtime --lib host::public_ip_tests::live_public_https_system_transport_verifies_tls_and_pins_public_resolution -- --ignored --exact
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Verify tenant permission resolution and revocation on MariaDB
+        run: |
+          MYSQL_PWD=root mariadb --host=127.0.0.1 --user=root --execute='CREATE DATABASE zelyra_auth197_test'
+          ZELYRA_TEST_DATABASE_URL=mariadb://root:root@127.0.0.1:3306/zelyra_auth197_test \
+            cargo test --locked -p zelyra-web live_permission_queries_isolate_same_named_tenant_roles_and_revocations -- --ignored --nocapture
+      - name: Verify transactional tenant administration on MariaDB and PostgreSQL
+        run: |
+          target/debug/zelyra check examples/tenant_administration/main.zyl
+          MYSQL_PWD=root mariadb --host=127.0.0.1 --user=root --execute='CREATE DATABASE zelyra_admin197_test'
+          PGPASSWORD=zelyra_ci psql --host=127.0.0.1 --username=zelyra_ci --dbname=zelyra_ci --command='CREATE DATABASE zelyra_admin197_test'
+          ZELYRA_TEST_DATABASE_URL=mariadb://root:root@127.0.0.1:3306/zelyra_admin197_test \
+            cargo test --locked -p zelyra-web live_admin_mutations_revalidate_session_membership_and_permissions -- --ignored --nocapture
+          ZELYRA_TEST_DATABASE_URL=postgresql://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_admin197_test \
+            cargo test --locked -p zelyra-web live_admin_mutations_revalidate_session_membership_and_permissions -- --ignored --nocapture
+      - name: Verify global role CLI scope and advisory transaction recovery
+        run: |
+          MYSQL_PWD=root mariadb --host=127.0.0.1 --user=root --execute='CREATE DATABASE zelyra_auth_cli197_test'
+          PGPASSWORD=zelyra_ci psql --host=127.0.0.1 --username=zelyra_ci --dbname=zelyra_ci --command='CREATE DATABASE zelyra_auth_cli197_test'
+          PGPASSWORD=zelyra_ci psql --host=127.0.0.1 --username=zelyra_ci --dbname=zelyra_ci --command="ALTER DATABASE zelyra_auth_cli197_test SET default_transaction_isolation = 'repeatable read'"
+          for zelyra_auth_test_url in \
+            mariadb://root:root@127.0.0.1:3306/zelyra_auth_cli197_test \
+            postgresql://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_auth_cli197_test; do
+            ZELYRA_TEST_DATABASE_URL="$zelyra_auth_test_url" \
+              cargo test --locked -p zelyra-cli --test auth_roles -- --ignored --nocapture
+            ZELYRA_TEST_DATABASE_URL="$zelyra_auth_test_url" \
+              cargo test --locked -p zelyra-cli --bin zelyra tests::file_retention_http_dispatch_checks_session_tenant_permission_preview_and_audit -- --ignored --exact --nocapture
+            ZELYRA_TEST_DATABASE_URL="$zelyra_auth_test_url" \
+              cargo test --locked -p zelyra-database storage_transfers::tests::live_storage_transfers_cover_idempotency_recovery_and_failed_deletes -- --ignored --exact --nocapture
+            ZELYRA_TEST_DATABASE_URL="$zelyra_auth_test_url" \
+              cargo test --locked -p zelyra-cli --bin zelyra tests::storage_accounts_and_version_restore_http_dispatch_enforce_permissions_deactivation_and_audit -- --ignored --exact --nocapture
+            ZELYRA_TEST_DATABASE_URL="$zelyra_auth_test_url" \
+              cargo test --locked -p zelyra-database privacy_retention::tests::live_privacy_retention_covers_holds_erasure_tombstones_export_and_key_revocation -- --ignored --exact --nocapture
+            ZELYRA_TEST_DATABASE_URL="$zelyra_auth_test_url" \
+              cargo test --locked -p zelyra-cli --bin zelyra tests::privacy_admin_http_dispatch_covers_export_erasure_holds_tombstones_keys_and_audit -- --ignored --exact --nocapture
+            ZELYRA_TEST_DATABASE_URL="$zelyra_auth_test_url" \
+              cargo test --locked -p zelyra-database outbox::delivery_retention_tests::live_mail_retention_prunes_only_terminal_rows_and_audits_atomically -- --ignored --exact --nocapture
+            ZELYRA_TEST_DATABASE_URL="$zelyra_auth_test_url" \
+              cargo test --locked -p zelyra-cli --bin zelyra tests::mail_delivery_ui_http_dispatch_checks_permissions_escaping_tenant_isolation_and_audit -- --ignored --exact --nocapture
+            ZELYRA_TEST_DATABASE_URL="$zelyra_auth_test_url" ZELYRA_CALENDAR_BROWSER_E2E=1 \
+              cargo test --locked -p zelyra-cli --bin zelyra tests::calendar_views_http_dispatch_renders_tenant_scoped_views_and_audits -- --ignored --exact --nocapture
+            ZELYRA_TEST_DATABASE_URL="$zelyra_auth_test_url" ZELYRA_DB_POOL_MAX_SIZE=1 \
+              cargo test --locked -p zelyra-database advisory_decisions_release_locks_and_rollback_on_failure_unwind_and_deadline -- --ignored --nocapture
+          done
       - name: Verify scoped SQL on MariaDB and PostgreSQL
         run: |
           MYSQL_PWD=root mariadb --host=127.0.0.1 --user=root --execute='CREATE DATABASE zelyra_tenant_sql_ci'
@@ -227,6 +439,28 @@ jobs:
             cargo test --locked -p zelyra-cli --test machine_interfaces scoped_sql_reads_and_writes_preserve_tenant_boundaries_on_live_databases -- --ignored --exact
           ZELYRA_TEST_DATABASE_URL=postgresql://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_tenant_sql_ci \
             cargo test --locked -p zelyra-cli --test machine_interfaces scoped_sql_reads_and_writes_preserve_tenant_boundaries_on_live_databases -- --ignored --exact
+      - name: Verify native calendar reservations on MariaDB and PostgreSQL
+        run: |
+          MYSQL_PWD=root mariadb --host=127.0.0.1 --user=root --execute='CREATE DATABASE zelyra_calendar197_test'
+          PGPASSWORD=zelyra_ci psql --host=127.0.0.1 --username=zelyra_ci --dbname=zelyra_ci --command='CREATE DATABASE zelyra_calendar197_test'
+          for zelyra_calendar_test_url in \
+            mariadb://root:root@127.0.0.1:3306/zelyra_calendar197_test \
+            postgresql://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_calendar197_test; do
+            ZELYRA_TEST_DATABASE_URL="$zelyra_calendar_test_url" \
+              cargo test --locked -p zelyra-cli --test calendar_booking native_calendar_booking_serializes_capacity_retries_and_rollback -- --ignored --exact
+            ZELYRA_TEST_DATABASE_URL="$zelyra_calendar_test_url" \
+              cargo test --locked -p zelyra-cli --test calendar_booking cancel_tokens_are_tenant_bound_single_use_and_transactional -- --ignored --exact
+            ZELYRA_TEST_DATABASE_URL="$zelyra_calendar_test_url" \
+              cargo test --locked -p zelyra-cli --test calendar_booking reschedule_tokens_are_tenant_bound_single_use_and_transactional -- --ignored --exact
+            ZELYRA_TEST_DATABASE_URL="$zelyra_calendar_test_url" \
+              cargo test --locked -p zelyra-cli --test calendar_booking feed_token_operator_commands_are_tenant_bound_and_audited -- --ignored --exact
+            ZELYRA_TEST_DATABASE_URL="$zelyra_calendar_test_url" \
+              cargo test --locked -p zelyra-cli --bin zelyra calendar_public_booking::tests::public_booking_resolves_tenant_and_commits_token_booking_and_audit_atomically -- --ignored --exact
+            ZELYRA_TEST_DATABASE_URL="$zelyra_calendar_test_url" ZELYRA_CALENDAR_PUBLIC_BROWSER_E2E=1 \
+              cargo test --locked -p zelyra-cli --test calendar_booking public_booking_runs_through_cli_server_and_project_env -- --ignored --exact
+            ZELYRA_TEST_DATABASE_URL="$zelyra_calendar_test_url" ZELYRA_CALENDAR_ADMIN_BROWSER_E2E=1 \
+              cargo test --locked -p zelyra-cli --test calendar_booking calendar_schedule_admin_is_authenticated_audited_and_transactional -- --ignored --exact --nocapture
+          done
       - name: Verify idempotent Inbox processing on MariaDB and PostgreSQL
         run: |
           ZELYRA_TEST_DATABASE_URL=mariadb://root:root@127.0.0.1:3306/zelyra_ci \
@@ -494,6 +728,29 @@ jobs:
         env:
           ZELYRA_TEST_DATABASE_URL: postgres://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_ci
         run: cargo test --locked -p zelyra-database --lib postgres_outbox_transactions_retries_and_crash_recovery -- --ignored --nocapture
+      - name: Verify PostgreSQL transactional email queue and operator CLI
+        run: |
+          PGPASSWORD=zelyra_ci psql --host=127.0.0.1 --username=zelyra_ci --dbname=zelyra_ci --command='CREATE DATABASE zelyra_mail197_test'
+          ZELYRA_TEST_DATABASE_URL=postgresql://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_mail197_test \
+            cargo test --locked -p zelyra-cli --test postgres_mail_outbox postgres_mail_queue_and_operator_outbox_use_the_native_backend -- --ignored --exact
+      - name: Verify PostgreSQL outbox delivery through the local SMTP sink
+        env:
+          DATABASE_URL: postgres://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_mail197_test
+          ZELYRA_BIN: target/debug/zelyra
+        run: |
+          PGPASSWORD=zelyra_ci psql --host=127.0.0.1 --username=zelyra_ci --dbname=zelyra_ci --command='DROP DATABASE zelyra_mail197_test WITH (FORCE)'
+          PGPASSWORD=zelyra_ci psql --host=127.0.0.1 --username=zelyra_ci --dbname=zelyra_ci --command='CREATE DATABASE zelyra_mail197_test'
+          bash ./tests/mail-outbox-e2e.sh
+      - name: Verify tenant mail account roles, isolation, and revocation on MariaDB and PostgreSQL
+        run: |
+          MYSQL_PWD=root mariadb --host=127.0.0.1 --user=root --execute='CREATE DATABASE zelyra_mail_account_test'
+          PGPASSWORD=zelyra_ci psql --host=127.0.0.1 --username=zelyra_ci --dbname=zelyra_ci --command='CREATE DATABASE zelyra_mail_account_test'
+          for zelyra_mail_account_test_url in \
+            mariadb://root:root@127.0.0.1:3306/zelyra_mail_account_test \
+            postgresql://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_mail_account_test; do
+            DATABASE_URL="$zelyra_mail_account_test_url" ZELYRA_BIN=target/debug/zelyra \
+              bash ./tests/mail-tenant-account-authorization-e2e.sh
+          done
       - name: Verify reviewed zero-downtime migration phases on PostgreSQL
         env:
           ZELYRA_TEST_DATABASE_URL: postgres://zelyra_ci:zelyra_ci@127.0.0.1:5432/zelyra_ci

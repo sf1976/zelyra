@@ -3,7 +3,7 @@ members = ["ast", "lexer", "parser", "hir", "mir", "database", "mail", "runtime"
 resolver = "2"
 
 [workspace.package]
-version = "1.9.5"
+version = "1.9.7"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
@@ -12,6 +12,7 @@ libc = "0.2"
 fs2 = "0.4.3"
 num-bigint = "=0.4.8"
 bytes = "1"
+futures-util = "0.3.34"
 serde_json = { version = "1.0", features = ["arbitrary_precision", "raw_value"] }
 serde = { version = "1.0", features = ["derive"] }
 regex = "1.13"
@@ -22,6 +23,8 @@ similar = "2.7"
 rand_core = { version = "0.6", features = ["getrandom"] }
 semver = "1.0"
 sha2 = "0.10"
+md-5 = "0.11.0"
+base64 = "0.22.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 chrono-tz = "0.10.4"
 mysql = { version = "28.0.3", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
@@ -33,7 +36,13 @@ webpki-roots = "1.0.9"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-pemfile = "2.2.0"
 ureq = { version = "3.4.2", default-features = true }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream"] }
+russh = { version = "=0.65.4", default-features = false, features = ["ring"] }
+russh-sftp = "=4.0.0"
+suppaftp = { version = "=13.1.0", default-features = false, features = ["rustls-ring"] }
+quick-xml = { version = "0.41.0", features = ["serialize"] }
 lettre = { version = "0.11.23", default-features = false, features = ["builder", "smtp-transport", "rustls", "ring", "webpki-roots"] }
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "time"] }
 mime = "0.3"
 ring = "0.17.14"
 subtle = "2.6.1"
@@ -50,3 +59,6 @@ zelyra-mail = { path = "mail", version = "1.0" }
 zelyra-runtime = { path = "runtime", version = "1.0" }
 zelyra-web = { path = "web", version = "1.0" }
 zelyra-forms = { path = "forms", version = "1.0" }
+
+[patch.crates-io]
+russh-sftp = { path = "vendor/russh-sftp" }

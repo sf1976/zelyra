@@ -76,9 +76,11 @@ pub(super) type TransactionalQuery<'services> = dyn FnMut(&zelyra_database::Quer
 /// Parallel workers share this context instead of cloning all declarations.
 pub(super) struct ProgramContext<'program> {
     pub(super) functions: HashMap<String, &'program Function>,
+    pub(super) tables: HashMap<String, &'program zelyra_ast::TableDef>,
+    pub(super) table_indices: HashMap<String, usize>,
+    pub(super) computed_column_functions: Vec<zelyra_ast::ComputedColumnFunction>,
     pub(super) view_definitions: HashMap<String, &'program ViewDef>,
     pub(super) storage_schema: Result<zelyra_database::Schema, Vec<zelyra_database::SchemaError>>,
-    pub(super) scoped_tables: Vec<String>,
     pub(super) tenant_requirements: Vec<zelyra_database::sql::TenantScopeRequirement>,
     pub(super) record_definitions: HashMap<String, &'program RecordDef>,
     pub(super) sql_record_definitions: HashMap<String, RecordDef>,
@@ -106,24 +108,31 @@ impl<'program> ProgramContext<'program> {
             .collect::<HashMap<_, _>>();
         let runtime_type_aliases =
             runtime_type_aliases(&record_definitions, &type_aliases, &enum_definitions);
+        let (_, computed_column_functions) = zelyra_ast::build_computed_column_functions(program);
         Self {
             functions: program
                 .functions
                 .iter()
                 .map(|function| (function.name.clone(), function))
                 .collect(),
+            tables: program
+                .tables
+                .iter()
+                .map(|table| (table.name.clone(), table))
+                .collect(),
+            table_indices: program
+                .tables
+                .iter()
+                .enumerate()
+                .map(|(index, table)| (table.name.clone(), index))
+                .collect(),
+            computed_column_functions,
             view_definitions: program
                 .views
                 .iter()
                 .map(|view| (view.name.clone(), view))
                 .collect(),
             storage_schema: zelyra_database::build_schema(program),
-            scoped_tables: program
-                .tables
-                .iter()
-                .filter(|table| table.tenant_scope.is_some())
-                .map(|table| table.name.clone())
-                .collect(),
             tenant_requirements: program
                 .tables
                 .iter()
@@ -166,12 +175,14 @@ impl<'program> ProgramContext<'program> {
             runtime_type_aliases(&record_definitions, &type_aliases, &enum_definitions);
         Self {
             functions: HashMap::new(),
+            tables: HashMap::new(),
+            table_indices: HashMap::new(),
+            computed_column_functions: Vec::new(),
             view_definitions: HashMap::new(),
             storage_schema: Ok(zelyra_database::Schema {
                 database: None,
                 tables: Vec::new(),
             }),
-            scoped_tables: Vec::new(),
             tenant_requirements: Vec::new(),
             record_definitions,
             sql_record_definitions: HashMap::new(),
@@ -242,6 +253,18 @@ pub(super) struct ExecutionContext {
 pub(super) enum SqlTenantContext {
     Caller,
     ApiSession(Option<i64>),
+    /// Trusted outbox metadata used for mail routing, never for API SQL auth.
+    OutboxWorker(i64),
+}
+
+impl SqlTenantContext {
+    pub(super) fn trusted_mail_tenant_id(self) -> Option<i64> {
+        match self {
+            Self::Caller => None,
+            Self::ApiSession(tenant_id) => tenant_id,
+            Self::OutboxWorker(tenant_id) => Some(tenant_id),
+        }
+    }
 }
 
 /// Per-execution host resources shared by every AST entry point.

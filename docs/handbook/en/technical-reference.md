@@ -729,6 +729,41 @@ transaction {
 }
 ~~~
 
+For domain actions that insert into tables with computed columns, use
+`validated_insert<Table>(tenant_id, input)`. It is allowed only inside a
+`transaction`, from a module granted write access by the table, and with the
+`Database(write)` capability. The typed input record cannot supply the tenant,
+automatic, or computed columns. The runtime binds the verified tenant,
+recomputes computed columns in dependency order, and runs table validations.
+The result is `Result<Unit, String>`; returning `Err(message)` rolls back the
+transaction.
+
+~~~zelyra
+pub struct NewProduct {
+    item_number: String
+    name: String
+    unit: String
+    unit_price_net: Decimal
+    tax_rate: Int
+}
+
+fn add_product(tenant_id: TenantId, product: NewProduct) -> Result<Unit, String>
+    uses Database(write)
+{
+    transaction {
+        match validated_insert<Product>(tenant_id, product) {
+            Ok(_) => {}
+            Err(message) => { return Err(message) }
+        }
+    }
+    return Ok(())
+}
+~~~
+
+For an authenticated API call, `tenant_id` must match the verified session
+tenant. Static table write grants and the `Database(write)` capability are
+checked in addition to this runtime boundary.
+
 ## 10. Web pages
 
 ✅ A complete, safe web layer with typed data bindings, declarative query controls, and reusable views is implemented.
@@ -1110,6 +1145,36 @@ performs the idempotent timestamp update transactionally. Token responses,
 including errors, use `Cache-Control: no-store`. This primitive is not a
 general CRUD action and can only set the declared timestamp column.
 
+A public page may use the same hash for protected read access. It declares
+`target` because `table` is a reserved language word. Every typed page query
+must use the token-resolved record and tenant IDs; SQL validation requires
+direct conjunctive predicates for the target ID and tenant on every scoped
+table it reads. The runtime hashes the URL token, resolves exactly one record,
+and never passes the raw token to page SQL. Page queries run read-only.
+Responses, including errors, are not cached and do not send the token URL as a
+referrer.
+
+~~~zelyra
+page "/quote/{token}" {
+    public_token {
+        target: quotes
+        hash_field: public_token_hash
+        viewed_field: portal_viewed_at
+    }
+    load quote = sql<PublicQuote> {
+        SELECT quotes.id, quotes.tenant_id, quotes.quote_number
+        FROM quotes
+        WHERE quotes.id = :public_record_id
+          AND quotes.tenant_id = :public_tenant_id
+    }
+    html { <h1>{quote.quote_number}</h1> }
+}
+~~~
+
+`PublicQuote` is a declared result record. This page primitive is read-only; it
+does not provide acceptance actions, token issuance, or a follow-up
+transaction. Those workflows need separate typed functions and actions.
+
 Database-backed action:
 
 ~~~zelyra
@@ -1370,6 +1435,14 @@ all permissions inherited from the user's roles. In the built-in administration
 view, the permission revocation form transmits the valid CSRF token and
 reliably removes selected permissions.
 
+For 1.9.7, `E-AUTH-043` checks permission storage: `user_id` must be a
+non-null integer, while `role` and `permission` must be non-null strings.
+An optional `tenant_id` must be an integer; NULL denotes an explicitly global
+grant. Declared user foreign keys must target the configured user table, and
+tenant foreign keys must agree with the configured membership tenant target.
+Legacy tables without `tenant_id` remain supported. This compile-time check
+does not migrate stored grants or replace runtime membership checks.
+
 The same guards protect typed API handlers:
 
 ~~~zelyra
@@ -1503,8 +1576,8 @@ fn feed() -> ApiResponse<String> {
 `responses` is an allowlist of successful status codes (200–299) and media
 types. The runtime status must be declared. An undeclared status becomes an
 internal server response. Currently supported non-JSON responses are
-`text/plain`, `text/csv`, and XML media types with a `String` body. HTML and
-JavaScript are excluded. Response headers are validated; hop-by-hop,
+`text/plain`, `text/csv`, `text/calendar`, and XML media types with a `String`
+body. HTML and JavaScript are excluded. Response headers are validated; hop-by-hop,
 `Content-Length`, and cookie headers cannot be set. API errors remain described
 by the existing `errors` contract rather than `ApiResponse`. The response
 contracts are included in OpenAPI and the generated TypeScript client.
@@ -1682,6 +1755,14 @@ default. It does not follow redirects and returns only successful UTF-8 GET
 response bodies within the configured limits. The `http_get` helper remains
 the simple GET-only convenience API; use `http_request` when request headers,
 request bodies, or response status are needed.
+
+The single allowlist entry `allowed_hosts = ["*"]` enables a separate public
+transport for user-supplied URLs. It permits HTTPS on port 443 only, without
+credentials or fragments. Local hostnames and private or reserved IPv4/IPv6
+targets are rejected; every DNS answer must be public, and the connection uses
+the addresses that were checked. HTTP redirect responses are rejected. `"*"`
+cannot be combined with individual hosts. The network capability,
+`timeout_ms`, and `max_response_bytes` still apply.
 
 Typed requests use `http_request`:
 
@@ -2202,7 +2283,7 @@ feature.
 | Permissions | user-designed types and middleware | `requires auth`, `permits`, and CRUD action permissions | declarative rules are checked server-side | 🧪 |
 | Contracts | manual or library-based | native `requires {}` and `ensures {}` plus `verify` | contract syntax belongs to Zelyra | ✅ |
 | Capabilities | APIs and libraries regulate effects | `uses Database`, `uses Network`, and more | effect declarations are language syntax | ✅ |
-| Email | external SMTP/mail crates | `mail_queue`, `mail_deliver`, `uses Email` | MariaDB outbox, TLS, host permission, and an explicitly started worker | 🧪 |
+| Email | external SMTP/mail crates | `mail_queue`, `mail_deliver`, `uses Email` | MariaDB/MySQL/PostgreSQL outbox, TLS, host permission, and an explicitly started worker | 🧪 |
 | Jobs | external job/queue systems | no background-job construct | no stable job syntax | ❌ |
 | Audit | external logging/audit crates | audit table, CLI inspection, and optional hash chain | tied to auth/CRUD and still experimental | 🧪 |
 | Deployment | Cargo, containers, CI, and infrastructure are free choices | generated Docker/Compose template exists | template is a development start, not a production platform | 🧪 |
@@ -4727,3 +4808,21 @@ bounded by the existing upload policy (at most 100 MiB per field and the
 existing per-request aggregate limit). Projects using ordinary `FileRef`
 columns without generated CRUD can continue to use explicit checked upload
 forms.
+
+## Implemented branch-isolated set queries
+
+The 1.9.7 working branch accepts top-level `UNION` and `UNION ALL` in
+SELECT queries and non-recursive CTE bodies. Every branch is independently
+checked for every tenant-table occurrence; all scoped branches and CTEs must
+bind the same nominal tenant parameter. Missing filters, wrong tenant types,
+OR-weakened filters, unscoped joins and parameter mismatches fail closed.
+Each branch also has its own column/alias and parameter-type namespace, so a
+column in another branch cannot hide an unknown column. Tableview record
+projections check types and nullability in every branch; each branch must use
+the declared output aliases. SQL uses the first branch's output column names.
+
+Parenthesized set expressions, subqueries, `INTERSECT`, `EXCEPT`, and explicit
+`UNION DISTINCT` remain unsupported. Use `UNION` for distinct rows. Public
+record-token page queries still reject all set operations: a tenant proof
+alone does not establish the token's record restriction on every branch.
+No database migration or configuration setting is added.

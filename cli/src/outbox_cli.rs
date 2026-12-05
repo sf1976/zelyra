@@ -3,6 +3,17 @@ use super::*;
 const DEFAULT_OUTBOX_LIMIT: usize = 50;
 const DEFAULT_OUTBOX_LEASE_SECONDS: u64 = 300;
 
+fn mail_tenant_id_from_outbox_event(event_type: &str, payload_json: &str) -> Option<i64> {
+    if event_type != "zelyra.mail.send" {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(payload_json)
+        .ok()?
+        .get("tenant_id")?
+        .as_i64()
+        .filter(|tenant_id| *tenant_id > 0)
+}
+
 pub(super) fn outbox_command(mut args: impl Iterator<Item = String>) -> ExitCode {
     let Some(action) = args.next() else {
         outbox_usage();
@@ -24,6 +35,11 @@ pub(super) fn outbox_command(mut args: impl Iterator<Item = String>) -> ExitCode
     let mut handler_specs = Vec::new();
     let mut once = false;
     let mut lease_seconds = DEFAULT_OUTBOX_LEASE_SECONDS;
+    let mut retention_cutoff = None;
+    let mut delivered_before = None;
+    let mut failed_before = None;
+    let mut provider_events_before = None;
+    let mut confirm_retention = false;
     while let Some(argument) = args.next() {
         if argument == "--limit" && action == "list" {
             let Some(value) = args.next() else {
@@ -83,6 +99,44 @@ pub(super) fn outbox_command(mut args: impl Iterator<Item = String>) -> ExitCode
                     return ExitCode::from(2);
                 }
             };
+        } else if argument == "--before" && action == "prune-provider-events" {
+            let Some(value) = args.next() else {
+                outbox_usage();
+                return ExitCode::from(2);
+            };
+            retention_cutoff = match chrono::DateTime::parse_from_rfc3339(&value) {
+                Ok(value) if value.timestamp_millis() >= 0 => Some(value.timestamp_millis()),
+                _ => {
+                    eprintln!("error[E-OUTBOX-001]: --before must be an RFC 3339 UTC timestamp at or after 1970-01-01");
+                    return ExitCode::from(2);
+                }
+            };
+        } else if argument == "--confirm"
+            && matches!(action.as_str(), "prune-provider-events" | "prune-retention")
+        {
+            confirm_retention = true;
+        } else if matches!(
+            argument.as_str(),
+            "--delivered-before" | "--failed-before" | "--provider-events-before"
+        ) && action == "prune-retention"
+        {
+            let Some(value) = args.next() else {
+                outbox_usage();
+                return ExitCode::from(2);
+            };
+            let parsed = match chrono::DateTime::parse_from_rfc3339(&value) {
+                Ok(value) if value.timestamp_millis() >= 0 => value.timestamp_millis(),
+                _ => {
+                    eprintln!("error[E-OUTBOX-001]: {argument} must be an RFC 3339 UTC timestamp at or after 1970-01-01");
+                    return ExitCode::from(2);
+                }
+            };
+            match argument.as_str() {
+                "--delivered-before" => delivered_before = Some(parsed),
+                "--failed-before" => failed_before = Some(parsed),
+                "--provider-events-before" => provider_events_before = Some(parsed),
+                _ => unreachable!(),
+            }
         } else if !argument.starts_with('-') && !path_given {
             path = argument;
             path_given = true;
@@ -92,7 +146,10 @@ pub(super) fn outbox_command(mut args: impl Iterator<Item = String>) -> ExitCode
         }
     }
 
-    if !matches!(action.as_str(), "setup" | "list" | "requeue" | "run") {
+    if !matches!(
+        action.as_str(),
+        "setup" | "list" | "requeue" | "run" | "prune-provider-events" | "prune-retention"
+    ) {
         eprintln!("error[E-OUTBOX-001]: unknown outbox action `{action}`");
         outbox_usage();
         return ExitCode::from(2);
@@ -102,12 +159,35 @@ pub(super) fn outbox_command(mut args: impl Iterator<Item = String>) -> ExitCode
         outbox_usage();
         return ExitCode::from(2);
     }
+    if action == "prune-provider-events" && retention_cutoff.is_none() {
+        eprintln!("error[E-OUTBOX-001]: outbox prune-provider-events requires --before <RFC3339 timestamp>");
+        outbox_usage();
+        return ExitCode::from(2);
+    }
+    if action == "prune-retention"
+        && delivered_before.is_none()
+        && failed_before.is_none()
+        && provider_events_before.is_none()
+    {
+        eprintln!("error[E-OUTBOX-001]: outbox prune-retention requires at least one of --delivered-before, --failed-before, or --provider-events-before");
+        outbox_usage();
+        return ExitCode::from(2);
+    }
+    if action != "prune-provider-events" && retention_cutoff.is_some() {
+        outbox_usage();
+        return ExitCode::from(2);
+    }
+    if !matches!(action.as_str(), "prune-provider-events" | "prune-retention") && confirm_retention
+    {
+        outbox_usage();
+        return ExitCode::from(2);
+    }
     let schema = match database_cli::load_schema(&path) {
         Ok(schema) => schema,
         Err(()) => return ExitCode::from(1),
     };
-    if schema.backend() != Backend::MariaDb {
-        eprintln!("error[E-OUTBOX-002]: the local outbox currently supports MariaDB projects only");
+    if schema.backend() == Backend::Sqlite {
+        eprintln!("error[E-OUTBOX-002]: the local outbox supports MariaDB, MySQL, and PostgreSQL projects only");
         return ExitCode::from(1);
     }
     let database_url = match project_outbox_database_url(&path, &schema) {
@@ -118,7 +198,7 @@ pub(super) fn outbox_command(mut args: impl Iterator<Item = String>) -> ExitCode
         }
     };
     let Some(database_url) = database_url else {
-        eprintln!("error[E-OUTBOX-003]: a MariaDB database URL is required for outbox {action}");
+        eprintln!("error[E-OUTBOX-003]: a MariaDB, MySQL, or PostgreSQL database URL is required for outbox {action}");
         eprintln!(
             "hint: set DATABASE_URL in the project .env file or export it in the environment; credentials are never copied into source"
         );
@@ -128,7 +208,7 @@ pub(super) fn outbox_command(mut args: impl Iterator<Item = String>) -> ExitCode
     match action.as_str() {
         "setup" => match zelyra_database::outbox::ensure_outbox(&database_url) {
             Ok(()) => {
-                println!("MariaDB outbox is ready");
+                println!("Database outbox is ready");
                 ExitCode::SUCCESS
             }
             Err(error) => {
@@ -167,6 +247,120 @@ pub(super) fn outbox_command(mut args: impl Iterator<Item = String>) -> ExitCode
                 ExitCode::from(1)
             }
         },
+        "prune-provider-events" => {
+            let cutoff = retention_cutoff.expect("provider retention cutoff was validated");
+            let timestamp = chrono::DateTime::from_timestamp_millis(cutoff)
+                .expect("validated retention timestamp")
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            if confirm_retention {
+                let program = match validate(&path) {
+                    Ok(program) => program,
+                    Err(()) => return ExitCode::from(1),
+                };
+                let Some(auth) = program.auth.first() else {
+                    eprintln!("error[E-OUTBOX-010]: confirmed provider event retention requires an auth definition with an audit table");
+                    return ExitCode::from(1);
+                };
+                let Some(audit_table) = auth.audit_table.as_deref() else {
+                    eprintln!("error[E-OUTBOX-010]: confirmed provider event retention requires `audit: <table>` in the auth definition");
+                    return ExitCode::from(1);
+                };
+                if auth.audit_chain {
+                    eprintln!("error[E-OUTBOX-010]: provider event retention does not support chained audit tables");
+                    return ExitCode::from(1);
+                }
+                match zelyra_database::outbox::prune_mandrill_delivery_events_before(
+                    &database_url,
+                    cutoff,
+                    audit_table,
+                ) {
+                    Ok(deleted) => {
+                        println!("Provider delivery event retention applied: {deleted} rows received before {timestamp} deleted and audited.");
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "error[E-OUTBOX-007]: cannot apply provider event retention: {error}"
+                        );
+                        ExitCode::from(1)
+                    }
+                }
+            } else {
+                match zelyra_database::outbox::count_mandrill_delivery_events_before(
+                    &database_url,
+                    cutoff,
+                ) {
+                    Ok(count) => {
+                        println!("Provider delivery event retention preview: {count} rows received before {timestamp} would be deleted. No data changed. Re-run with --confirm to apply.");
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "error[E-OUTBOX-006]: cannot plan provider event retention: {error}"
+                        );
+                        ExitCode::from(1)
+                    }
+                }
+            }
+        }
+        "prune-retention" => {
+            let policy = zelyra_database::outbox::MailRetentionPolicy {
+                delivered_before_ms: delivered_before,
+                failed_before_ms: failed_before,
+                provider_events_before_ms: provider_events_before,
+            };
+            if confirm_retention {
+                let program = match validate(&path) {
+                    Ok(program) => program,
+                    Err(()) => return ExitCode::from(1),
+                };
+                let Some(auth) = program.auth.first() else {
+                    eprintln!("error[E-OUTBOX-010]: confirmed mail retention requires an auth definition with an audit table");
+                    return ExitCode::from(1);
+                };
+                let Some(audit_table) = auth.audit_table.as_deref() else {
+                    eprintln!("error[E-OUTBOX-010]: confirmed mail retention requires `audit: <table>` in the auth definition");
+                    return ExitCode::from(1);
+                };
+                if auth.audit_chain {
+                    eprintln!(
+                        "error[E-OUTBOX-010]: mail retention does not support chained audit tables"
+                    );
+                    return ExitCode::from(1);
+                }
+                match zelyra_database::outbox::prune_mail_retention(
+                    &database_url,
+                    &policy,
+                    audit_table,
+                ) {
+                    Ok(counts) => {
+                        println!(
+                            "Mail retention applied: deleted {} delivered mail row(s), {} failed/cancelled mail row(s), and {} provider event row(s).",
+                            counts.delivered_mail, counts.failed_mail, counts.provider_events
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("error[E-OUTBOX-007]: cannot apply mail retention: {error}");
+                        ExitCode::from(1)
+                    }
+                }
+            } else {
+                match zelyra_database::outbox::count_mail_retention(&database_url, &policy) {
+                    Ok(counts) => {
+                        println!(
+                            "Mail retention preview: {} delivered mail row(s), {} failed/cancelled mail row(s), and {} provider event row(s) would be deleted. No data changed. Re-run with --confirm to apply.",
+                            counts.delivered_mail, counts.failed_mail, counts.provider_events
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("error[E-OUTBOX-006]: cannot plan mail retention: {error}");
+                        ExitCode::from(1)
+                    }
+                }
+            }
+        }
         _ => unreachable!("action was validated above"),
     }
 }
@@ -175,7 +369,7 @@ pub(super) fn describe_outbox_inspection_error(error: &str, source_path: &str) -
     if error.contains("1146") && error.contains("_zelyra_outbox") {
         let source_path = shell_command_argument(source_path);
         format!(
-            "error[E-OUTBOX-005]: the MariaDB outbox table is missing\nhint: from the project directory, run `zelyra outbox setup {source_path}` once, then retry `zelyra outbox list`"
+            "error[E-OUTBOX-005]: the database outbox table is missing\nhint: from the project directory, run `zelyra outbox setup {source_path}` once, then retry `zelyra outbox list`"
         )
     } else {
         format!("error[E-OUTBOX-005]: {error}")
@@ -265,18 +459,33 @@ pub(super) fn run_outbox_worker(
         let grants = grants.clone();
         let policy = policy.clone();
         if let Err(error) = handlers.register(event_type.clone(), move |event, _context| {
-            let result = execute_function_with_capabilities_and_policies(
-                &program,
-                &function_name,
-                vec![
-                    RuntimeValue::String(event.id.clone()),
-                    RuntimeValue::String(event.event_type.clone()),
-                    RuntimeValue::String(event.payload_json.clone()),
-                ],
-                Some(&database_url),
-                grants.as_ref(),
-                policy.as_ref(),
-            );
+            let args = vec![
+                RuntimeValue::String(event.id.clone()),
+                RuntimeValue::String(event.event_type.clone()),
+                RuntimeValue::String(event.payload_json.clone()),
+            ];
+            let mail_tenant_id =
+                mail_tenant_id_from_outbox_event(&event.event_type, &event.payload_json);
+            let result = if let Some(tenant_id) = mail_tenant_id {
+                execute_outbox_function_with_capabilities_and_policies(
+                    &program,
+                    &function_name,
+                    args,
+                    Some(&database_url),
+                    grants.as_ref(),
+                    policy.as_ref(),
+                    tenant_id,
+                )
+            } else {
+                execute_function_with_capabilities_and_policies(
+                    &program,
+                    &function_name,
+                    args,
+                    Some(&database_url),
+                    grants.as_ref(),
+                    policy.as_ref(),
+                )
+            };
             if matches!(result, Ok(RuntimeValue::Bool(true))) {
                 Ok(())
             } else {
@@ -372,6 +581,31 @@ fn print_events(events: &[zelyra_database::outbox::OutboxEventSummary], json_for
 
 fn outbox_usage() {
     eprintln!(
-        "Usage:\n  zelyra outbox setup [file.zyl]\n  zelyra outbox list [file.zyl] [--limit <1..200>] [--format text|json]\n  zelyra outbox requeue <event-id> [file.zyl]\n  zelyra outbox run [file.zyl] --handler <event.type=function_name> [--handler ...] [--once] [--lease-seconds <5..3600>]"
+        "Usage:\n  zelyra outbox setup [file.zyl]\n  zelyra outbox list [file.zyl] [--limit <1..200>] [--format text|json]\n  zelyra outbox requeue <event-id> [file.zyl]\n  zelyra outbox run [file.zyl] --handler <event.type=function_name> [--handler ...] [--once] [--lease-seconds <5..3600>]\n  zelyra outbox prune-provider-events [file.zyl] --before <RFC3339 timestamp> [--confirm]\n  zelyra outbox prune-retention [file.zyl] [--delivered-before <RFC3339>] [--failed-before <RFC3339>] [--provider-events-before <RFC3339>] [--confirm]"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outbox_mail_tenant_binding_is_limited_to_valid_mail_events() {
+        assert_eq!(
+            mail_tenant_id_from_outbox_event("zelyra.mail.send", r#"{"tenant_id":17}"#),
+            Some(17)
+        );
+        assert_eq!(
+            mail_tenant_id_from_outbox_event("invoice.created", r#"{"tenant_id":17}"#),
+            None
+        );
+        assert_eq!(
+            mail_tenant_id_from_outbox_event("zelyra.mail.send", r#"{"tenant_id":-1}"#),
+            None
+        );
+        assert_eq!(
+            mail_tenant_id_from_outbox_event("zelyra.mail.send", "not-json"),
+            None
+        );
+    }
 }

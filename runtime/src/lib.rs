@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use zelyra_ast::temporal::{
     date_epoch_days, epoch_days_date, format_timestamp_utc, timestamp_bounds_millis, valid_date,
     valid_time,
@@ -11,10 +11,20 @@ use zelyra_ast::temporal::{
 use zelyra_ast::*;
 
 pub use host::{
-    set_host_project_environment, DatabaseTransactionOperation, DatabaseTransactionQueryFn,
-    HostFileMetadata, HostHttpResponse, HostProcessResult, HostServices, SystemHostServices,
-    HOST_SERVICES_API_VERSION,
+    is_public_ip, set_host_project_environment, DatabaseTransactionOperation,
+    DatabaseTransactionQueryFn, HostFileMetadata, HostHttpResponse, HostProcessResult,
+    HostServices, SystemHostServices, HOST_SERVICES_API_VERSION,
 };
+
+/// Select Zelyra's established Rustls crypto provider before a process builds
+/// any TLS client. S3-compatible storage also enables aws-lc-rs, so leaving the
+/// provider unset would make Rustls panic when multiple providers are present.
+pub fn initialize_tls_crypto_provider() {
+    static INSTALLATION: OnceLock<()> = OnceLock::new();
+    INSTALLATION.get_or_init(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
 
 const BASE64_CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
@@ -167,6 +177,7 @@ pub fn uuid_v4_with_host_services(host_services: &dyn HostServices) -> Result<St
 }
 
 mod api_validation;
+mod calendar;
 mod value;
 pub(crate) use api_validation::contains_class_reference_type;
 pub use api_validation::{check_apis, ApiDiagnostic};
@@ -239,7 +250,8 @@ pub fn check_scoped_sql_with_requirements(
 }
 mod ast_interpreter;
 pub use ast_interpreter::execution_api::{
-    execute, execute_api_function_with_capabilities_and_policies,
+    execute, execute_api_function_captured_with_transactional_query,
+    execute_api_function_with_capabilities_and_policies,
     execute_captured_with_capabilities_and_policies,
     execute_captured_with_database_and_capabilities_and_policies,
     execute_captured_with_database_and_host_services, execute_captured_with_host_services,
@@ -251,12 +263,13 @@ pub use ast_interpreter::execution_api::{
     execute_function_with_capabilities, execute_function_with_capabilities_and_filesystem_policy,
     execute_function_with_capabilities_and_policies,
     execute_function_with_host_services_and_capabilities_and_policies,
-    execute_guarded_function_captured_with_transactional_query, execute_with_capabilities,
+    execute_guarded_function_captured_with_transactional_query,
+    execute_outbox_function_with_capabilities_and_policies, execute_with_capabilities,
     execute_with_capabilities_and_filesystem_policy, execute_with_capabilities_and_policies,
     execute_with_database, execute_with_database_and_capabilities,
     execute_with_database_and_capabilities_and_filesystem_policy,
     execute_with_database_and_capabilities_and_policies, execute_with_database_and_host_services,
-    execute_with_host_services,
+    execute_with_host_services, VerifiedApiTransactionContext,
 };
 /// Decode native database rows using the same checked projection used by the
 /// AST, MIR, and bytecode execution backends.
@@ -278,6 +291,7 @@ pub fn runtime_stack_size_for_depth(depth: usize) -> usize {
     2 * 1024 * 1024 + depth.min(MAX_CONFIGURED_FUNCTION_CALL_DEPTH) * 192 * 1024
 }
 
+pub mod calendar_provider;
 mod csv;
 mod decimal_math;
 mod filesystem;
@@ -288,14 +302,20 @@ mod operators;
 mod package_settings;
 mod policies;
 mod repl;
-pub use policies::{FileSystemPolicy, MailPolicy, NetworkPolicy, ProcessPolicy, RuntimePolicy};
+pub use policies::{
+    FileSystemPolicy, MailAccount, MailPolicy, NetworkPolicy, ProcessPolicy, RuntimePolicy,
+};
 mod einvoice;
 mod pdf;
 mod pdf_template;
 pub mod privacy;
 mod pure_builtins;
 mod step_budget;
-pub use mail::{prepare_mail_queue_query, supports_mail_outbox_database};
+pub use mail::{
+    is_safe_email_account_id, prepare_mail_queue_query, prepare_mail_queue_query_for_account,
+    prepare_mail_queue_query_for_tenant, supports_mail_outbox_database,
+    verify_mandrill_webhook_signature,
+};
 pub use markdown::{markdown_toc, render_markdown};
 pub use operators::{evaluate_binary_value, evaluate_unary_value, index_collection_value};
 pub use package_settings::PackageSettings;
@@ -629,6 +649,7 @@ pub fn execute_http_request_with_host(
     network_policy: Option<&NetworkPolicy>,
     host_services: &dyn HostServices,
 ) -> Result<HostHttpResponse, String> {
+    initialize_tls_crypto_provider();
     if !matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD") {
         return Err(format!("http_request does not support method `{method}`"));
     }
@@ -648,8 +669,23 @@ pub fn execute_http_request_with_host(
     if authority.is_empty() || authority.contains('@') || authority.contains(['\r', '\n']) {
         return Err("http_request received an invalid URL".into());
     }
-    let host = if let Some((host, port)) = authority.rsplit_once(':') {
-        if port.parse::<u16>().is_err() {
+    let host = if let Some(bracketed_host) = authority.strip_prefix('[') {
+        let Some(close_bracket) = bracketed_host.find(']') else {
+            return Err("http_request received an invalid host".into());
+        };
+        let host = &bracketed_host[..close_bracket];
+        let suffix = &bracketed_host[close_bracket + 1..];
+        if !suffix.is_empty() {
+            let Some(port) = suffix.strip_prefix(':') else {
+                return Err("http_request received an invalid port".into());
+            };
+            if port.parse::<u16>().is_err() {
+                return Err("http_request received an invalid port".into());
+            }
+        }
+        host
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.contains(':') || port.parse::<u16>().is_err() {
             return Err("http_request received an invalid port".into());
         }
         host
@@ -659,11 +695,35 @@ pub fn execute_http_request_with_host(
     if host.is_empty() || host.contains(['/', '?', '#', '[', ']', '\\']) {
         return Err("http_request received an invalid host".into());
     }
+    let public_only = network_policy
+        .is_some_and(|policy| policy.allowed_hosts.iter().any(|allowed| allowed == "*"));
+    if public_only {
+        let parsed = url::Url::parse(url)
+            .map_err(|_| "public-only HTTP access requires a valid HTTPS URL".to_owned())?;
+        let normalized_host = parsed
+            .host_str()
+            .unwrap_or_default()
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if scheme != "https"
+            || parsed.port_or_known_default() != Some(443)
+            || parsed.username() != ""
+            || parsed.password().is_some()
+            || parsed.fragment().is_some()
+            || normalized_host == "localhost"
+            || normalized_host.ends_with(".localhost")
+            || normalized_host.ends_with(".local")
+        {
+            return Err("public-only HTTP access requires an HTTPS URL on port 443 without credentials, fragments, or local hostnames".into());
+        }
+    }
     if let Some(policy) = network_policy {
-        let authority_allowed = policy
-            .allowed_hosts
-            .iter()
-            .any(|allowed| allowed == authority || allowed == host);
+        let authority_allowed = public_only
+            || policy
+                .allowed_hosts
+                .iter()
+                .any(|allowed| allowed == authority || allowed == host);
         if !authority_allowed {
             return Err(format!("network access denied for host `{authority}`"));
         }
@@ -703,14 +763,25 @@ pub fn execute_http_request_with_host(
         }
         headers.push((name.to_string(), value.to_owned()));
     }
-    let response = host_services.http_request(
-        method,
-        url,
-        &headers,
-        request_body.map(str::as_bytes),
-        timeout_ms,
-        maximum,
-    )?;
+    let response = if public_only {
+        host_services.http_request_public(
+            method,
+            url,
+            &headers,
+            request_body.map(str::as_bytes),
+            timeout_ms,
+            maximum,
+        )?
+    } else {
+        host_services.http_request(
+            method,
+            url,
+            &headers,
+            request_body.map(str::as_bytes),
+            timeout_ms,
+            maximum,
+        )?
+    };
     if !(100..=599).contains(&response.status) {
         return Err("http_request received an invalid status".into());
     }
@@ -863,8 +934,32 @@ pub fn deliver_outbox_message_with_host(
     network_policy: Option<&NetworkPolicy>,
     host_services: &dyn HostServices,
 ) -> Result<(), String> {
-    mail::validate_mail_network_policy(mail_policy, network_policy)?;
-    let mail = mail_policy.ok_or_else(|| "SMTP configuration is incomplete".to_string())?;
+    deliver_outbox_message_for_tenant_with_host(
+        event_id,
+        payload_json,
+        mail_policy,
+        network_policy,
+        host_services,
+        None,
+    )
+}
+
+/// Deliver an outbox event with optional trusted tenant context. The tenant
+/// mapping is resolved before the host receives the selected SMTP account.
+pub fn deliver_outbox_message_for_tenant_with_host(
+    event_id: &str,
+    payload_json: &str,
+    mail_policy: Option<&MailPolicy>,
+    network_policy: Option<&NetworkPolicy>,
+    host_services: &dyn HostServices,
+    trusted_tenant_id: Option<i64>,
+) -> Result<(), String> {
+    let resolved_mail =
+        mail::mail_policy_for_delivery(mail_policy, payload_json, trusted_tenant_id)?;
+    let mail = resolved_mail
+        .as_ref()
+        .ok_or_else(|| "SMTP configuration is incomplete".to_string())?;
+    mail::validate_mail_network_policy(Some(mail), network_policy)?;
     let network = network_policy
         .ok_or_else(|| "SMTP host is not allowed by the project network policy".to_string())?;
     host_services
@@ -1336,39 +1431,32 @@ fn transaction_queries(
         };
         match &expression.kind {
             ExprKind::Sql { query, .. } => {
-                check_scoped_sql(query, &interpreter.program_context.scoped_tables).map_err(
-                    |message| RuntimeError {
-                        message,
-                        span: expression.span,
-                    },
-                )?;
-                let capability = sql_required_capability(query);
-                interpreter.require_runtime_capability(
-                    capability,
-                    "SQL access",
-                    expression.span,
-                )?;
-                queries.push(zelyra_database::Query {
-                    sql: query.clone(),
-                    params: query_parameters(query, env, expression.span)?,
-                });
+                queries.push(interpreter.prepare_checked_sql_query(query, env, expression.span)?);
             }
             ExprKind::Call { name, args, .. }
                 if name == "mail_queue_template" && allow_mail_queue =>
             {
                 queries.push(interpreter.prepare_template_mail(args, env, expression.span)?);
             }
-            ExprKind::Call { name, args, .. } if name == "mail_queue" => {
+            ExprKind::Call { name, args, .. }
+                if matches!(name.as_str(), "mail_queue" | "mail_queue_account") =>
+            {
                 if !allow_mail_queue {
                     return Err(interpreter.runtime_error(
                         expression.span,
-                        "mail_queue must be a standalone statement inside a transaction",
+                        "mail queue calls must be standalone statements inside a transaction",
                     ));
                 }
-                if !matches!(args.len(), 3..=6) {
+                let account_selected = name == "mail_queue_account";
+                let argument_offset = usize::from(account_selected);
+                if !(3 + argument_offset..=6 + argument_offset).contains(&args.len()) {
                     return Err(interpreter.runtime_error(
                         expression.span,
-                        "mail_queue expects recipient, subject, text body, optional HTML body, and optional PDF filename and Bytes",
+                        if account_selected {
+                            "mail_queue_account expects account ID, recipient, subject, text body, optional HTML body, and optional PDF filename and Bytes"
+                        } else {
+                            "mail_queue expects recipient, subject, text body, optional HTML body, and optional PDF filename and Bytes"
+                        },
                     ));
                 }
                 if args
@@ -1380,11 +1468,13 @@ fn transaction_queries(
                         "mail_queue arguments must be values or pure expressions; PDF attachments must use render_pdf",
                     ));
                 }
-                interpreter.require_runtime_capability(
-                    "Email",
-                    "email delivery",
-                    expression.span,
-                )?;
+                if !account_selected {
+                    interpreter.require_runtime_capability(
+                        "Email",
+                        "email delivery",
+                        expression.span,
+                    )?;
+                }
                 interpreter.require_runtime_capability(
                     "Database(write)",
                     "transactional mail queue write",
@@ -1393,33 +1483,83 @@ fn transaction_queries(
                 let database_url = interpreter.database_url.as_deref().ok_or_else(|| {
                     interpreter.runtime_error(
                         expression.span,
-                        "mail_queue requires a MariaDB or MySQL database runtime",
+                        "mail_queue requires a MariaDB, MySQL, or PostgreSQL database runtime",
                     )
                 })?;
                 if !supports_mail_outbox_database(database_url) {
                     return Err(interpreter.runtime_error(
                         expression.span,
-                        "mail_queue currently requires MariaDB or MySQL; PostgreSQL outbox support is not available",
+                        "mail_queue requires a MariaDB, MySQL, or PostgreSQL outbox",
                     ));
                 }
                 let mut evaluated = Vec::with_capacity(args.len());
                 for argument in args {
                     evaluated.push(interpreter.eval(argument, env)?);
                 }
+                let selected_account = if account_selected {
+                    let Value::String(account_id) = &evaluated[0] else {
+                        return Err(interpreter.runtime_error(
+                            args[0].span,
+                            "mail_queue_account account ID must be a String",
+                        ));
+                    };
+                    if !mail::is_safe_email_account_id(account_id) {
+                        return Err(interpreter.runtime_error(
+                            args[0].span,
+                            "mail_queue_account received an invalid account ID",
+                        ));
+                    }
+                    let account_capability = format!("Email(accounts: [{account_id}])");
+                    interpreter.require_runtime_capability(
+                        &account_capability,
+                        "selected tenant email account",
+                        args[0].span,
+                    )?;
+                    let tenant_id = interpreter
+                        .execution_context
+                        .sql_tenant
+                        .trusted_mail_tenant_id()
+                        .ok_or_else(|| {
+                            interpreter.runtime_error(
+                                args[0].span,
+                                "mail_queue_account requires a verified tenant session",
+                            )
+                        })?;
+                    let configured = interpreter
+                        .execution_context
+                        .mail_policy
+                        .as_ref()
+                        .and_then(|policy| policy.tenant_accounts.get(&tenant_id))
+                        .is_some_and(|accounts| accounts.contains_key(account_id));
+                    if !configured {
+                        return Err(interpreter.runtime_error(
+                            args[0].span,
+                            "selected SMTP account is not configured for the verified tenant",
+                        ));
+                    }
+                    Some(account_id.clone())
+                } else {
+                    None
+                };
                 let argument_spans = args
                     .iter()
                     .map(|argument| argument.span)
                     .collect::<Vec<_>>();
-                queries.push(prepare_mail_queue_query(
+                queries.push(mail::prepare_mail_queue_query_for_account(
                     &evaluated,
                     &argument_spans,
                     expression.span,
                     interpreter.execution_context.host_services.as_ref(),
+                    interpreter
+                        .execution_context
+                        .sql_tenant
+                        .trusted_mail_tenant_id(),
+                    selected_account.as_deref(),
                 )?);
             }
             _ => return Err(RuntimeError {
                 message:
-                    "transactions may contain only SQL statements and standalone mail_queue calls"
+                    "transactions may contain only SQL statements and standalone mail queue calls"
                         .into(),
                 span: expression.span,
             }),

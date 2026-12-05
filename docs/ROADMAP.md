@@ -124,7 +124,166 @@ business applications at each stage:
 | 1.9.3 🧪 | **Optional Form Relationships** | Generated forms render nullable relations as selects and validate submitted options in the active tenant. See the [1.9.3 release notes](release-notes/1.9.3.en.md). |
 | 1.9.4 🧪 | **Typed CRUD Relationship Actions** | Actions receive relation keys as IDs and load row values using the checked storage schema. [Release notes](release-notes/1.9.4.en.md). |
 | 1.9.5 🧪 | **Transactional Auto-Sequence Validation** | Validate generated sequence values inside the creation transaction; broader Laravel runtime requirements remain follow-up work. [Release notes](release-notes/1.9.5.en.md). |
+| 1.9.6 🧪 | **Verified Production, Business Rules & Data Safety** | Thirty prioritized requests cover signed production starts, guarded updates, runtime and audit integrity, expiring permissions, idempotency, write/schema safety, cross-table invariants, workflow and rule analysis, privacy, resilience, isolation, backend parity, and proof requirements. The first bounded fix prevents users from having to enter required fields whose values are generated automatically. Existing support, gaps, and work status are itemized in the [1.9.6 assessment](release-plans/1.9.6-scope.en.md); the remaining requests are not yet delivered. |
+| 1.9.7 🧪 | **Calendar, Storage, Email, Secure Authorization and Compiler Diagnostics** | Make compiler and runtime diagnostics exceptionally clear and actionable, with stable codes, exact source locations, plain-language causes, relevant rule context, and concrete fixes. English is the default; `--error-language en|de` selects the language. The requested [`E-BUSINESS-014` acceptance example](release-plans/1.9.7-diagnostics.en.md) describes a violated four-eyes rule. The SQL checker must also accept valid MariaDB clauses such as `GROUP_CONCAT(... ORDER BY ... SEPARATOR ...)` and `TIMESTAMPDIFF` units contextually, without allowing actual unknown columns through; the [SQL compatibility defects](release-plans/1.9.7-sql-compat.en.md) require regression coverage. Also evaluate `UNION`/`UNION ALL` only after independently tenant-verifying every SELECT branch. A restricted public-slug lookup for tenant-scoped records must prove global uniqueness and bind internal tenant/record IDs; see [security and acceptance criteria](release-plans/1.9.7-tenant-authorization.en.md). Until then, public appointment paths keep the tenant ID explicit and fail closed. The typed API must accept `text/calendar` as a non-executable string media type so standards-compliant iCalendar feeds can be served; [acceptance criteria](release-plans/1.9.7-content-types.en.md) cover compiler, runtime, and documentation parity. Also make authorization role- and permission-aware per tenant; the [acceptance criteria](release-plans/1.9.7-tenant-authorization.en.md) cover the data model, runtime paths, admin UI, migration, and end-to-end isolation. Calendars become a shared native business capability for resources, schedules, conflict checks, atomic booking, time zones/DST, views, and iCalendar; see [scope and acceptance](release-plans/1.9.7-calendar.en.md). The accepted 1.9.7 slice includes the implemented typed calendar bindings and helpers plus the live-tested example booking, scheduling, token and feed flows. A persistent Google/Microsoft synchronization worker is excluded by the owner scope amendment dated 2026-12-05; bounded one-shot provider-write adapters are the implemented integration surface, and the worker is follow-up work. |
 | 2.0.0 🗺️ | **The Proof-Carrying Business Language (LTS)** | Stable `1.0` language line (3-year LTS maintenance); **mandatory independent proof verification** via the standalone Proof Checker in the release and deployment pipeline; versioned contracts for `reflect`, `certify`, `diff-verify`, `lsp`, `zelyra.lock`, and Zelyra UI CSS; full MariaDB/PostgreSQL parity within defined scope; reproducible Mini-ERP reference with independently verified `zelyra-proof.json`; retain positive and negative regression gates for nested finite payload exhaustiveness (including bare `None`); plus the binding project-initialization and database-configuration gate below. |
+
+**1.9.7 storage:** The [shared storage module](release-plans/1.9.7-storage.en.md)
+has a backend-neutral FileRef contract, a streaming local backend, server-owned
+tenant mapping and a basic S3-compatible backend for private FileRefs. S3
+versioning and Object Lock bucket configuration are read without changing
+them; version-pinned retention and Legal Hold operations read provider state
+back without Governance bypass. A regression fixture confirms v1.9.6 local
+FileRef manifests and bytes remain readable without migration. Bounded local
+and tenant-prefix S3 metadata lookup and cursor-based listing are implemented;
+the S3 in-memory contract test and local S3Mock version-history listing pass.
+Read-only version listing is tenant/FileRef scoped and bounded; mutation,
+restore and permanent version deletion remain open. A tenant SFTP adapter now
+supports pinned-host-key FileRef transfers, metadata, deletion and bounded
+listing. FileRef-wide confirmation, account
+authorization/audit, external S3 acceptance and additional S3 services, CI and
+production acceptance of SFTP, HTTPS WebDAV, FTPS, explicit legacy FTP and
+optional `rclone` remain open.
+`zelyra serve` can select server-owned local, S3 or SFTP accounts by tenant
+from a restricted TOML file. Production database upgrade acceptance, transfer states,
+backup/restore and privacy requirements remain open; see the linked plan for
+verified capabilities and limits.
+
+Storage scope also includes privacy defaults, encryption/key management,
+retention/deletion across versions and restore, subject exports and documented
+provider/location approval. [Privacy acceptance](release-plans/1.9.7-storage.en.md)
+remains open; no blanket GDPR compliance is claimed.
+
+A branch-level S3 route slice now provides tenant/session-authorized,
+audited FileRef-wide retention/Legal Hold preview and apply, with a fingerprint
+that covers the listed versions and their current lock state. Live provider,
+authorization, audit-failure and browser acceptance remain open, as do
+erasure, export, key management, restore and storage-account lifecycle.
+
+**1.9.7 email:** Fixed-endpoint HTTPS send adapters for Mailjet v3.1 and
+Mailchimp Transactional v1.4 now share the tenant account configuration and
+public-only host transport. Provider responses are bounded and failure details
+are redacted. Mock tests verify distinct provider selection for two trusted
+tenants without contacting providers. API requests also carry the opaque
+outbox event ID as Mailjet `CustomID` or Mandrill metadata for future
+correlation; mocked tests verify the request fields. Mandrill has a configured
+HTTPS callback route with HMAC signature verification, exact tenant/account/
+recipient correlation, replay idempotency, and payload-free delivery status.
+Its database-backed HTTP acceptance passes locally on MariaDB and PostgreSQL,
+including invalid signatures and cross-tenant callback rejection. Mailjet
+callbacks remain unsupported because its documented callback authentication is
+not a signature. Callback metadata now has an explicit preview/confirm prune
+command based on server-side receipt time; it does not prune queued outbox
+messages and has no default period. Applying the prune requires an unchained
+audit table and atomically records the cutoff and deleted count. Broader
+retention-policy acceptance remains open. A database-backed HTTP acceptance test
+now passes locally on MariaDB 11.4.13 and PostgreSQL 16.15: it checks
+tenant-specific role grants and immediate revocation, denial before enqueue,
+selection between two accounts for one tenant, a distinct account for a second
+tenant, cross-tenant account rejection, and the tenant/account IDs stored in
+accepted outbox events. The built-in `GET /__zelyra/mail/delivery` now requires
+the verified tenant, `mail.delivery.view`, and a configured audit table. Its
+bounded response omits message payload and recipient data; successful reads are
+audited. PostgreSQL uses unchained audit, matching its current database
+support. The extended tenant authorization, isolation and audit acceptance
+passes locally on MariaDB 11.4.13 and PostgreSQL 16.15; the PR CI rerun is
+pending. A separate `POST /__zelyra/mail/delivery/{event_id}/retry` route
+requires `mail.delivery.retry`; live acceptance on both databases verifies
+audit, immediate permission denial, tenant isolation, and retry of exhausted
+events only. Real provider acceptance, Mailjet callback support, callback
+retention, graphical administration and broad acceptance remain open; see
+[email scope](release-plans/1.9.7-email.en.md).
+
+**1.9.7 global CLI roles:** Global NULL grants are isolated from local rows,
+verified on MariaDB/PostgreSQL and serialized per target table through commit.
+Live cases cover eight parallel processes, shared targets across different
+project mappings and audit rollback. Errors/panic/deadline expiry roll back
+and release locks; see [CLI configuration](auth-role-cli.en.md). Operator CLI
+role revocations now protect the last global and previously present tenant
+administrator; a valid replacement permits the revocation. Production upgrades
+and lock-load measurement remain open.
+
+**1.9.7 global role web actions:** Role and role-permission grant/revoke
+recheck the session and global admin right in the write transaction, preserve
+local rows and serialize per target table with the CLI. MariaDB/PostgreSQL HTTP
+live cases cover revocation, stale source and audit rollback. Role/permission
+revocation now protects the last active global administrator using poststate.
+Global account, session and membership-grant writes now reauthorize in their
+write transaction; deactivation protects the last global admin. Global role
+revocation and deactivation also preserve the last tenant admin. Operator CLI
+role revocations use the same poststate checks.
+
+**1.9.7 tenant-admin poststate:** Role, role-permission and membership
+revocation check active accounts/memberships and direct plus role-based admin
+rights after mutation in the same transaction. MariaDB/PostgreSQL cases cover
+replacement rights, a second role, an inactive backup, global role revocation,
+account deactivation and operator CLI revocation.
+
+**1.9.7 tenant-admin transactions:** The write path rereads and locks sessions,
+grants and tenant access; role assignment also rechecks target membership and
+role. MariaDB/PostgreSQL live cases verify denial after revocation, shared audit
+rollback and actual lock waits. The native [example and configuration](tenant-administration.en.md)
+are documented. Production upgrades, load measurement for large account/tenant
+sets and broad HTTP/browser acceptance remain open.
+
+**1.9.7 permission queries:** The shared query builder is verified on an isolated
+MariaDB for global/local grants, same-named roles across two tenants and
+revocation, and included in CI. Integrating reauthorization into all critical
+administration transactions is complete for the current global and tenant
+account, role, permission and membership paths.
+
+**1.9.7 working status:** Permission-storage schema checking (`E-AUTH-043`)
+is implemented with positive and negative CLI tests. Global account, session,
+membership and role mutations, including last-global/tenant-admin guards, now
+use transactional checks in the web and operator paths. Production upgrades,
+lock-load measurement and broad HTTP/browser acceptance remain open. A [shared email module](release-plans/1.9.7-email.en.md)
+is planned for SMTP, relay adapters (including Mailjet/Mailchimp Transactional),
+tenant-bound delivery accounts, templates, attachments and delivery status.
+The existing outbox now accepts bounded, validated `.ics` attachments as well
+as rendered PDFs. Multi-account tenant selection, provider API adapters and the
+tenant-authorized, audited delivery overview API and permission-checked retry
+for exhausted mail events are implemented. Signed provider events and a
+graphical administration surface remain open.
+
+**1.9.7 calendar:** The compiler checks nested `calendar` bindings, tenant and
+resource identity, UTC time fields, and occupying states. Typed helpers resolve
+local time with explicit IANA zone/DST policy, expand recurring weekly rules
+and date exceptions, calculate free windows and weighted capacity, lock
+resources/events, and render bounded iCalendar. The runnable booking example
+persists schedules and capacities and composes booking, idempotency,
+cancellation, cross-resource rescheduling, confirmation/cancellation/update
+mail, and a reminder task within MariaDB/PostgreSQL transactions. Live tests
+cover concurrency, rollback, retries, tenant isolation, weighted capacity,
+recurrence, exceptions and DST behavior on both backends.
+
+Authenticated server-rendered month/week/day/list/print views and a tenant-audited
+iCalendar export are available. Opt-in public token endpoints cover booking,
+cancellation, rescheduling and bounded feeds. Feed tokens are hashed,
+revocable, and available as short-lived request tokens or 30-day subscription
+tokens. The direct GET feed uses opaque event UIDs, no-store/no-referrer headers,
+and omits customer data. A server-rendered, opt-in action page provides a
+resource-local date/duration picker for booking plus cancellation and
+rescheduling forms. A token-scoped slot endpoint derives suggestions from the
+room's time zone, weekly rules, date exceptions, manual windows and weighted
+occupancy; the booking transaction checks the selected interval again under
+lock. Chromium exercises the picker, forms and public HTTP routes on MariaDB
+and PostgreSQL, including direct feed download and stale-suggestion reset.
+Rescheduling still accepts UTC times.
+
+An authenticated weekly-rule/date-exception manager now uses `calendar.manage`,
+the verified session tenant and operator ID, and transactional schedule audit.
+Chromium/server acceptance covers the manager on MariaDB and PostgreSQL,
+including permission denial, tenant isolation, overlap rejection and audit
+rollback. The authenticated manager issues and revokes booking, cancellation,
+rescheduling and feed tokens with transactional operator audit. Confirmation,
+cancellation, update and reminder mail use the project-defined typed
+`BookingNotificationMail` view; its HTML can be customized in source and
+runtime rendering strips the empty content slot. The 1.9.7 calendar gate accepts the live-tested example flows listed in the
+[release plan](release-plans/1.9.7-calendar.en.md). The runtime has bounded
+one-shot provider-write adapters, but no persistent provider worker. By the
+owner scope amendment dated 2026-12-05, synchronization, retries, reconciliation
+and audit by a worker are follow-up work outside 1.9.7. Existing local token
+tasks remain available to trusted embedding callers.
 
 ### Additional Binding 2.0.0 Gate: Project Initialization & Database Configuration
 
@@ -2615,3 +2774,135 @@ sovereignty), the following extensions are explicitly scheduled for post-1.0 dev
 
 This file must be updated whenever a milestone changes status or a design
 decision creates a new required or optional work item.
+
+**1.9.7 delivery audit:** The original scope audit added mandatory bilingual release gates; the owner amended the calendar-worker and production-snapshot items on 2026-12-05. Existing green CI alone does not establish completion. The release guard checks every retained gate in both languages.
+
+**1.9.7 SQL set queries:** Top-level `UNION`/`UNION ALL`, including non-recursive CTEs, now verify tenant predicates and nominal parameter identity independently in every branch. Column aliases, parameter types and tableview projection checks remain branch-local. Public record-token queries still reject set operations; parenthesized sets, subqueries and `INTERSECT`/`EXCEPT` remain unsupported.
+
+**1.9.7 diagnostic language and catalog:** The CLI accepts global `--error-language en|de`; invalid, missing, or duplicate selection fails with `E-CLI-002` (unsupported input is never echoed to the terminal). The reviewed bilingual catalog covers `E-IO-001`, `E-LEX-001`, `E-PARSE-001`, `E-NAME-001`, `E-TYPE-001`, `E-CAP-001`, `E-PRIVACY-001`, `E-TENANT-003`, `E-SQL-004`, `E-RUNTIME-001`, and `E-BUSINESS-014` with evidence-based remedies (`Solution:`/`Lösung:` and JSON `remedy`), while unrecognized messages stay intact with speculative remedies suppressed. JSON codes, files, and source spans remain invariant across languages, and `E-RUNTIME-001: division by zero` is verified across `ast`, `mir`, and `bytecode` in both languages. The dynamic four-eyes self-approval path reports `E-BUSINESS-014` with localized HTML forms and structured 422 JSON (`code`, `message`, `field`, `remedy`). The `diagnostics` release gate is complete.
+
+**1.9.7 PostgreSQL email outbox follow-up:** Runtime `mail_queue` and the
+operator outbox CLI now use the database backend's PostgreSQL dispatch. An
+ignored live CLI integration test and CI job cover explicit setup, a Zelyra
+transactional enqueue, and JSON inspection on a disposable PostgreSQL
+database. The existing PostgreSQL outbox test covers worker retry/recovery;
+the complete local TLS SMTP sink scenario, including a delivered `.ics`
+attachment, runs against MariaDB and PostgreSQL. The broader shared-email gate
+remains open.
+
+**1.9.7 public HTTPS transport:** The system connector passed a live request to
+`https://example.com/` with verified TLS and its public-only DNS-pinned
+resolver. CI runs the same integration test; deterministic negative tests
+cover unsafe URL forms, DNS answers, address ranges, and redirects. The
+network release gate is checked.
+
+**1.9.7 calendar booking notification slice:** The runnable booking example
+queues confirmation, cancellation, update and reminder emails through the
+project-defined typed `BookingNotificationMail` view. Applications can
+customize its escaped HTML in source; the runtime strips the view's empty
+content slot before queueing. Live MariaDB and PostgreSQL acceptance verifies
+message rendering, no duplicate on idempotent retry, and rollback of outbox
+rows with business transactions. Reminder queueing remains explicitly started
+by an operator or external scheduler. Complete provider synchronization and
+the worker are deferred beyond 1.9.7 by owner amendment (2026-12-05); see
+the calendar corrections below.
+
+**1.9.7 storage lifecycle (`storage-lifecycle`):** Tenant storage accounts now
+support `provider_label`, `location`, `operator`, `quota_bytes`, and `active`
+with operator templates for Wasabi S3, Google Drive, and Microsoft OneDrive.
+Permission- and audit-gated routes (`/__zelyra/storage/account`, `/status`, and
+`/versions/restore`), the persistent `_zelyra_storage_transfers` journal with
+`zelyra files transfers setup|list|recover`, and S3 version restoration without
+bypassing Object Lock are verified on MariaDB and PostgreSQL.
+
+**1.9.7 privacy and retention (`privacy-retention`):** Durable privacy ledger
+tables (`_zelyra_privacy_file_subjects`, `_zelyra_privacy_erasure_tombstones`,
+`_zelyra_privacy_keys` via `zelyra privacy setup-ledger`), tenant- and
+audit-gated endpoints (`/__zelyra/privacy/subjects/{subject_id}/export|erase`,
+`/__zelyra/privacy/keys/rotate|revoke`), explicit `502` partial-failure
+reporting on Object Lock writes, and tombstone-enforcing backup restores
+(`zelyra files restore`) are verified on MariaDB and PostgreSQL.
+
+**1.9.7 shared email (`email`):** Selectable tenant accounts, permission/role
+enforcement, Mailjet/Mandrill adapter mocks, signed Mandrill callbacks, local
+TLS SMTP sink with `.ics` attachments, graphical delivery admin UI
+(`GET /__zelyra/mail/delivery/ui`), and selective terminal retention pruning
+(`zelyra outbox prune-retention`) are verified on MariaDB and PostgreSQL.
+
+**1.9.7 calendar corrections:** The booking example binds customer email to
+its idempotency hash. Month counts use the declared occupying states, and
+cross-day event labels include dates. Existing example hashes require upgrade
+consideration; provider synchronization/worker is deferred beyond 1.9.7 by
+owner amendment (2026-12-05). Chromium checks
+authenticated views without JavaScript, the public JSON routes, and the public
+booking/cancellation/rescheduling forms on both databases. The booking form
+now offers resource-local slot suggestions; rescheduling still accepts manual
+UTC intervals.
+
+The calendar example also accepts caller-provided reminder subject and body via
+`queue_booking_reminders_with_message`; this does not add a template editor.
+
+Authenticated calendar views can export their selected window with `format=ical`;
+the export uses tenant authorization and audit, omits customer data, and does
+not replace the optional token-bound public feed or provider synchronization.
+
+The calendar example can add and deactivate tenant-bound weekly availability
+rules using the booking resource lock. The calling application must enforce
+administrative permissions and audit; schedule HTTP/UI remains open.
+The example also replaces date exceptions atomically under the same lock;
+empty windows close the date, and existing bookings are retained.
+An exception can also be cleared to restore the weekly schedule.
+Trusted-tenant booking-token building blocks in the example use hash-only
+storage, 15-minute expiry, revocation, and single-use transactional reservation.
+An opt-in public booking endpoint resolves the tenant from the token hash and
+checks token consumption, booking and audit in one transaction on MariaDB and
+PostgreSQL. Separate trusted-tenant cancellation-token building blocks bind one
+booking and atomically consume the token with cancellation, audit and outbox.
+Operators can issue, list and revoke cancellation tokens locally by ID; local
+commands do not authenticate the operator. A server-rendered action page now
+provides a token-bound slot picker for public booking plus cancellation and
+rescheduling forms. Authenticated, audited issue/revoke now covers booking,
+cancellation, rescheduling and feed tokens; local operator commands remain for
+trusted embedding callers.
+Rescheduling retains manual UTC input.
+Direct feed subscriptions use a GET URL with a separately issued, revocable
+30-day token.
+The [provider adapter](calendar-provider.en.md) offers embedding callers
+bounded Google/Microsoft event creation and conditional Google updates with
+mock-host coverage. It is not yet a complete synchronized, audited worker.
+
+An independently enabled public cancellation endpoint resolves one booking from a
+single-use token and commits cancellation, token use and audit together. The
+public action page now provides the cancellation form; direct feed subscriptions
+are available through the GET feed endpoint.
+
+Trusted-tenant rescheduling tokens bind one booking and commit token consumption
+with the checked reschedule, audit and outbox. Local operator commands can issue,
+list and revoke tokens; the public action page now provides a rescheduling form.
+
+Rescheduling tokens now bind the resource at issuance and reject a different
+resource at redemption; older unreleased example schemas require a reviewed migration.
+
+An independently enabled public endpoint permits time-only rescheduling on the
+resource bound to the single-use token; tenant, booking and resource IDs are
+resolved server-side. Rescheduling still accepts manual UTC values. Booking
+offers a token-bound free-slot picker using the resource time zone; persistent provider synchronization/worker is deferred
+beyond 1.9.7 by owner amendment (2026-12-05).
+
+Feed-token operator primitives issue resource-bound hash-only tokens with
+15-minute request-token expiry and audited revocation. A separate operator task
+issues 30-day subscription tokens. The GET URL is audited, revocable, bounded,
+and omits customer data; query bearers require protection and request-target
+logging must be disabled.
+
+Optional token-authenticated POST and GET routes return a bounded, audited
+iCalendar feed for one resource without customer details. The 15-minute token
+supports individual requests; the separate 30-day token supports subscriptions.
+
+Direct authenticated calendar navigation accepts narrowly checked top-level
+Fetch Metadata; cross-site and mutating requests remain protected. Chromium
+checks views, print and tenant isolation without JavaScript on both databases,
+and checks public booking, rescheduling, cancellation and feed requests in a
+real browser. Chromium also submits each public action form on both databases.
+Booking uses resource-local slot suggestions and clears them if date, duration,
+or capacity changes; rescheduling retains manual UTC.

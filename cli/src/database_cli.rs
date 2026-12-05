@@ -306,6 +306,74 @@ fn schema_plan_changes_json(plan: &zelyra_database::SchemaPlan) -> Vec<Value> {
         .collect()
 }
 
+fn unique_preflight_needs_existing_data_check(
+    check: &zelyra_database::UniqueIndexPreflight,
+    desired: &Schema,
+    current: &Schema,
+) -> bool {
+    let current_table = current
+        .tables
+        .iter()
+        .find(|table| table.name == check.table);
+    let Some(desired_table) = desired
+        .tables
+        .iter()
+        .find(|table| table.name == check.table)
+    else {
+        return true;
+    };
+    let Some(current_table) = current_table else {
+        return false;
+    };
+    check.columns.iter().all(|column_name| {
+        if current_table
+            .columns
+            .iter()
+            .any(|column| column.name == *column_name)
+        {
+            return true;
+        }
+        !desired_table.columns.iter().any(|column| {
+            column.name == *column_name && column.nullable && column.default.is_none()
+        })
+    })
+}
+
+fn foreign_key_preflight_needs_existing_data_check(
+    check: &zelyra_database::ForeignKeyPreflight,
+    desired: &Schema,
+    current: &Schema,
+) -> bool {
+    let Some(current_table) = current
+        .tables
+        .iter()
+        .find(|table| table.name == check.table)
+    else {
+        return false;
+    };
+    let Some(desired_table) = desired
+        .tables
+        .iter()
+        .find(|table| table.name == check.table)
+    else {
+        return true;
+    };
+    let columns = if check.columns.is_empty() {
+        std::slice::from_ref(&check.column)
+    } else {
+        &check.columns
+    };
+    !columns.iter().any(|column_name| {
+        current_table
+            .columns
+            .iter()
+            .all(|column| column.name != *column_name)
+            && desired_table.columns.iter().any(|column| {
+                column.name == *column_name && column.nullable && column.default.is_none()
+            })
+    })
+}
+
 fn schema_plan_preflights_json(plan: &zelyra_database::SchemaPlan) -> Vec<Value> {
     plan.nullability_preflights
         .iter()
@@ -3007,6 +3075,13 @@ pub(super) fn database_command(mut args: impl Iterator<Item = String>) -> ExitCo
                 }
             }
             for check in &plan.unique_index_preflights {
+                // A newly added nullable column without a default is NULL for
+                // every pre-migration row. MariaDB, PostgreSQL and SQLite
+                // permit multiple NULL entries in a unique key, so querying a
+                // column that does not exist yet is both invalid and needless.
+                if !unique_preflight_needs_existing_data_check(check, &schema, &current) {
+                    continue;
+                }
                 match count_duplicate_value_groups(
                     &url,
                     schema.backend(),
@@ -3033,6 +3108,12 @@ pub(super) fn database_command(mut args: impl Iterator<Item = String>) -> ExitCo
                 }
             }
             for check in &plan.foreign_key_preflights {
+                // Every old row receives NULL in a new nullable source column
+                // without a default, so no old row can be an FK orphan. Skip
+                // a query that references the column before its ALTER runs.
+                if !foreign_key_preflight_needs_existing_data_check(check, &schema, &current) {
+                    continue;
+                }
                 match count_foreign_key_orphans(&url, schema.backend(), check) {
                     Ok(0) => {}
                     Ok(count) => {
@@ -4164,6 +4245,70 @@ mod tests {
             unique: false,
             default: None,
         }
+    }
+
+    #[test]
+    fn unique_preflight_skips_only_new_nullable_columns_with_no_default() {
+        let current = migration_schema(vec![migration_id_column()]);
+        let index = zelyra_database::UniqueIndexPreflight {
+            table: "customers".into(),
+            columns: vec!["tenant_id".into(), "id".into()],
+        };
+        let nullable_added = migration_schema(vec![
+            migration_id_column(),
+            zelyra_database::Column {
+                name: "tenant_id".into(),
+                sql_type: "BIGINT".into(),
+                nullable: true,
+                primary_key: false,
+                auto: false,
+                unique: false,
+                default: None,
+            },
+        ]);
+        assert!(!unique_preflight_needs_existing_data_check(
+            &index,
+            &nullable_added,
+            &current
+        ));
+
+        let required_added = migration_schema(vec![
+            migration_id_column(),
+            zelyra_database::Column {
+                name: "tenant_id".into(),
+                sql_type: "BIGINT".into(),
+                nullable: false,
+                primary_key: false,
+                auto: false,
+                unique: false,
+                default: Some("1".into()),
+            },
+        ]);
+        assert!(unique_preflight_needs_existing_data_check(
+            &index,
+            &required_added,
+            &current
+        ));
+
+        let foreign_key = zelyra_database::ForeignKeyPreflight {
+            table: "customers".into(),
+            column: "tenant_id".into(),
+            columns: vec!["tenant_id".into()],
+            referenced_table: "tenants".into(),
+            referenced_column: "id".into(),
+            referenced_columns: vec!["id".into()],
+            referenced_table_exists: true,
+        };
+        assert!(!foreign_key_preflight_needs_existing_data_check(
+            &foreign_key,
+            &nullable_added,
+            &current
+        ));
+        assert!(foreign_key_preflight_needs_existing_data_check(
+            &foreign_key,
+            &required_added,
+            &current
+        ));
     }
 
     #[test]

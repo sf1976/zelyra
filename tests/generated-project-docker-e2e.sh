@@ -910,6 +910,7 @@ fi
 docker compose --project-name "${compose_project}" \
     --env-file "${project_dir}/.env" \
     -f "${project_dir}/docker-compose.mariadb.yml" up --detach mariadb >/dev/null
+mariadb_recovered=false
 for _ in $(seq 1 90); do
     if docker compose --project-name "${compose_project}" \
         --env-file "${project_dir}/.env" \
@@ -917,15 +918,21 @@ for _ in $(seq 1 90); do
         exec -T mariadb sh -c \
         'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb-admin --user=root ping' \
         >/dev/null 2>&1; then
+        mariadb_recovered=true
         break
     fi
     sleep 1
 done
-docker compose --project-name "${compose_project}" \
-    --env-file "${project_dir}/.env" \
-    -f "${project_dir}/docker-compose.mariadb.yml" \
-    exec -T mariadb sh -c \
-    'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb-admin --user=root ping' >/dev/null
+if [[ "${mariadb_recovered}" != true ]]; then
+    docker compose --project-name "${compose_project}" \
+        --env-file "${project_dir}/.env" \
+        -f "${project_dir}/docker-compose.mariadb.yml" ps mariadb >&2 || true
+    docker compose --project-name "${compose_project}" \
+        --env-file "${project_dir}/.env" \
+        -f "${project_dir}/docker-compose.mariadb.yml" logs --tail=100 mariadb >&2 || true
+    echo "error: MariaDB did not recover within 90 seconds after the interrupted transaction" >&2
+    exit 1
+fi
 business_data_after_crash="$(docker compose --project-name "${compose_project}" \
     --env-file "${project_dir}/.env" \
     -f "${project_dir}/docker-compose.mariadb.yml" \

@@ -49,6 +49,16 @@ fn crud_record_action(scope: Option<&str>) -> Option<zelyra_ast::CrudRecordActio
     }
 }
 
+fn is_safe_email_account_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
@@ -694,21 +704,62 @@ impl<'a> Parser<'a> {
                 format!("FileSystem(scope: {trimmed})")
             }
             "Email" => {
-                let (key, key_span) = self.ident("`templates`")?;
-                if key != "templates" {
-                    return Err(ParseError {
-                        message: "expected `templates: [...]` inside `Email(...)`".into(),
-                        span: key_span,
-                    });
-                }
-                self.expect(TokenKind::Colon, "`:` after `templates`")?;
-                let templates = self.parse_string_allowlist("allowed email template name")?;
-                for template in &templates {
-                    if template.trim().is_empty() || template.chars().any(char::is_whitespace) {
-                        return self.error(format!("invalid `Email` template name `{template}`"));
+                let mut templates = Vec::new();
+                let mut accounts = Vec::new();
+                loop {
+                    let (key, key_span) = self.ident("`templates` or `accounts`")?;
+                    self.expect(TokenKind::Colon, "`:` after email capability scope")?;
+                    match key.as_str() {
+                        "templates" if templates.is_empty() => {
+                            templates =
+                                self.parse_string_allowlist("allowed email template name")?;
+                            for template in &templates {
+                                if template.trim().is_empty()
+                                    || template.chars().any(char::is_whitespace)
+                                {
+                                    return self.error(format!(
+                                        "invalid `Email` template name `{template}`"
+                                    ));
+                                }
+                            }
+                        }
+                        "accounts" if accounts.is_empty() => {
+                            accounts = self.parse_string_allowlist("allowed email account ID")?;
+                            for account in &accounts {
+                                if !is_safe_email_account_id(account) {
+                                    return self
+                                        .error(format!("invalid `Email` account ID `{account}`"));
+                                }
+                            }
+                        }
+                        "templates" | "accounts" => {
+                            return self
+                                .error(format!("duplicate `{key}` scope inside `Email(...)`"));
+                        }
+                        _ => {
+                            return Err(ParseError {
+                                message: "expected `templates: [...]` or `accounts: [...]` inside `Email(...)`".into(),
+                                span: key_span,
+                            });
+                        }
                     }
+                    if !self.at(&TokenKind::Comma) {
+                        break;
+                    }
+                    self.advance();
+                    self.skip_newlines();
                 }
-                format!("Email(templates: [{}])", templates.join(", "))
+                if templates.is_empty() && accounts.is_empty() {
+                    return self.error("`Email(...)` must scope at least one template or account");
+                }
+                let mut scopes = Vec::new();
+                if !templates.is_empty() {
+                    scopes.push(format!("templates: [{}]", templates.join(", ")));
+                }
+                if !accounts.is_empty() {
+                    scopes.push(format!("accounts: [{}]", accounts.join(", ")));
+                }
+                format!("Email({})", scopes.join(", "))
             }
             _ => {
                 return Err(ParseError {
@@ -886,6 +937,7 @@ impl<'a> Parser<'a> {
         let mut requires_auth = false;
         let mut permissions = Vec::new();
         let mut input = Vec::new();
+        let mut session_user_id = false;
         let mut validates_table = None;
         let mut output = None;
         let mut responses = Vec::new();
@@ -916,6 +968,25 @@ impl<'a> Parser<'a> {
                     });
                 }
                 validates_table = Some(self.ident("table name after `validates`")?.0);
+            } else if self.at_word("session") {
+                let (_, session_span) = self.ident("`session`")?;
+                if session_user_id {
+                    return Err(ParseError {
+                        message: "API session context may only be declared once".into(),
+                        span: session_span,
+                    });
+                }
+                self.expect(TokenKind::LBrace, "`{` after API session")?;
+                let (field, field_span) = self.ident("API session field")?;
+                if field != "user_id" {
+                    return Err(ParseError {
+                        message: "the only supported API session field is `user_id`".into(),
+                        span: field_span,
+                    });
+                }
+                self.skip_newlines();
+                self.expect(TokenKind::RBrace, "`}` after API session field")?;
+                session_user_id = true;
             } else if self.at(&TokenKind::Version) {
                 self.advance();
                 if version.is_some() {
@@ -1056,7 +1127,7 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::RBrace, "`}` after API errors")?;
             } else {
                 return self
-                    .error("expected `handler`, `requires auth`, `permits`, `validates`, `version`, `deprecated`, `rate_limit`, `input`, `output`, `responses`, or `errors` in API definition");
+                    .error("expected `handler`, `requires auth`, `permits`, `validates`, `session`, `version`, `deprecated`, `rate_limit`, `input`, `output`, `responses`, or `errors` in API definition");
             }
             self.skip_newlines();
         }
@@ -1071,6 +1142,7 @@ impl<'a> Parser<'a> {
             requires_auth,
             permissions,
             input,
+            session_user_id,
             validates_table,
             output,
             responses,
@@ -1090,6 +1162,7 @@ impl<'a> Parser<'a> {
         let mut table = None;
         let mut login_enabled_column = None;
         let mut membership_table = None;
+        let mut delegated_access_table = None;
         let mut tenant_owner = None;
         let mut session_table = None;
         let mut permissions_table = None;
@@ -1125,6 +1198,7 @@ impl<'a> Parser<'a> {
                 TokenKind::ResetTokens => "reset_tokens",
                 TokenKind::Ident(name) if name == "reset_rate_limits" => "reset_rate_limits",
                 TokenKind::Ident(name) if name == "memberships" => "memberships",
+                TokenKind::Ident(name) if name == "delegated_access" => "delegated_access",
                 TokenKind::Ident(name) if name == "tenant_owner" => "tenant_owner",
                 TokenKind::Ident(name) if name == "login_enabled" => "login_enabled",
                 TokenKind::ResetRateLimit => "reset_rate_limit",
@@ -1234,6 +1308,12 @@ impl<'a> Parser<'a> {
             match field {
                 "table" => table = Some(value),
                 "memberships" => membership_table = Some(value),
+                "delegated_access" => {
+                    if delegated_access_table.is_some() {
+                        return self.error("delegated_access may only be declared once");
+                    }
+                    delegated_access_table = Some(value);
+                }
                 "sessions" => session_table = Some(value),
                 "permissions" => permissions_table = Some(value),
                 "roles" => roles_table = Some(value),
@@ -1267,6 +1347,7 @@ impl<'a> Parser<'a> {
             table,
             login_enabled_column,
             membership_table,
+            delegated_access_table,
             tenant_owner_table: tenant_owner.as_ref().map(|(table, _)| table.clone()),
             tenant_owner_column: tenant_owner.map(|(_, column)| column),
             session_table,
@@ -2095,6 +2176,8 @@ impl<'a> Parser<'a> {
         let mut search = Vec::new();
         let mut filters = Vec::new();
         let mut data = Vec::new();
+        let mut session_user_id = false;
+        let mut public_token = None;
         let mut requires_auth = false;
         let mut permissions = Vec::new();
         self.skip_newlines();
@@ -2115,6 +2198,67 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.expect(TokenKind::RBrace, "`}` after page input")?;
+            } else if matches!(&self.current().kind, TokenKind::Ident(name) if name == "session") {
+                self.advance();
+                self.expect(TokenKind::LBrace, "`{` after page session")?;
+                let (identity, _) = self.ident("session identity")?;
+                if identity != "user_id" {
+                    return self.error("page session currently supports only `user_id`");
+                }
+                self.expect(TokenKind::RBrace, "`}` after page session")?;
+                if std::mem::replace(&mut session_user_id, true) {
+                    return self.error("page session `user_id` may only be declared once");
+                }
+            } else if matches!(&self.current().kind, TokenKind::Ident(name) if name == "public_token")
+            {
+                let marker = self.advance();
+                if public_token.is_some() {
+                    return Err(ParseError {
+                        message: "duplicate `public_token` block in page".into(),
+                        span: marker.span,
+                    });
+                }
+                self.expect(TokenKind::LBrace, "`{` after page `public_token`")?;
+                let mut table = None;
+                let mut hash_field = None;
+                let mut viewed_field = None;
+                self.skip_newlines();
+                while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+                    let (property, property_span) = self.ident("page public token property")?;
+                    self.expect(TokenKind::Colon, "`:` after page public token property")?;
+                    let value = self.field_ident("page public token value")?.0;
+                    let target = match property.as_str() {
+                        "target" => &mut table,
+                        "hash_field" => &mut hash_field,
+                        "viewed_field" => &mut viewed_field,
+                        _ => {
+                            return Err(ParseError {
+                                message: format!("unknown page public token property `{property}`"),
+                                span: property_span,
+                            })
+                        }
+                    };
+                    if target.replace(value).is_some() {
+                        return Err(ParseError {
+                            message: format!("duplicate `{property}` in page public token block"),
+                            span: property_span,
+                        });
+                    }
+                    self.skip_newlines();
+                }
+                let end = self.expect(TokenKind::RBrace, "`}` after page public token block")?;
+                let (Some(table), Some(hash_field)) = (table, hash_field) else {
+                    return Err(ParseError {
+                        message: "page `public_token` requires `table` and `hash_field`".into(),
+                        span: marker.span.join(end),
+                    });
+                };
+                public_token = Some(zelyra_ast::PagePublicTokenDef {
+                    table,
+                    hash_field,
+                    viewed_field,
+                    span: marker.span.join(end),
+                });
             } else if self.at(&TokenKind::View) {
                 self.advance();
                 self.expect(TokenKind::Colon, "`:` after `view`")?;
@@ -2230,7 +2374,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 permissions.push(self.string_value("permission")?);
             } else {
-                return self.error("expected `load`, `html`, `view`, `content_type`, `paginated`, `sort`, `search`, `filter`, `requires auth`, or `permits` in page definition");
+                return self.error("expected `load`, `html`, `view`, `content_type`, `paginated`, `sort`, `search`, `filter`, `session`, `public_token`, `requires auth`, or `permits` in page definition");
             }
             self.skip_newlines();
         }
@@ -2250,6 +2394,8 @@ impl<'a> Parser<'a> {
             search,
             filters,
             data,
+            session_user_id,
+            public_token,
             requires_auth,
             permissions,
             span: start.join(end),
@@ -3237,6 +3383,7 @@ impl<'a> Parser<'a> {
         };
         self.expect(TokenKind::LBrace, "`{` after table name")?;
         let mut columns = Vec::new();
+        let mut calendars = Vec::new();
         let mut validations = Vec::new();
         let mut state_machines = Vec::new();
         let mut indexes = Vec::new();
@@ -3255,6 +3402,8 @@ impl<'a> Parser<'a> {
                 access = self.table_access_definition()?;
             } else if self.at_word_followed_by("validate", &TokenKind::LBrace) {
                 validations.extend(self.table_validation_block()?);
+            } else if self.at_calendar_block() {
+                calendars.push(self.calendar_definition()?);
             } else if self.at_table_states_block() {
                 state_machines.push(self.table_state_machine_block()?);
             } else {
@@ -3266,6 +3415,7 @@ impl<'a> Parser<'a> {
         Ok(TableDef {
             name,
             columns,
+            calendars,
             validations,
             state_machines,
             indexes,
@@ -3274,6 +3424,150 @@ impl<'a> Parser<'a> {
             tenant_scope,
             is_ledger,
             is_auditable,
+            span: start.join(end),
+        })
+    }
+
+    fn at_calendar_block(&self) -> bool {
+        self.at_word("calendar")
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|token| matches!(token.kind, TokenKind::Ident(_)))
+            && self
+                .tokens
+                .get(self.pos + 2)
+                .is_some_and(|token| token.kind == TokenKind::LBrace)
+    }
+
+    fn calendar_definition(&mut self) -> Result<zelyra_ast::CalendarDef, ParseError> {
+        let (_, start) = self.ident("`calendar`")?;
+        let (name, _) = self.ident("calendar name")?;
+        self.expect(TokenKind::LBrace, "`{` after calendar name")?;
+        let mut resource = None;
+        let mut starts_at = None;
+        let mut ends_at = None;
+        let mut state = None;
+        let mut occupying_states = None;
+        let mut occupying_states_span = None;
+        self.skip_newlines();
+        while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+            let (field, field_span) = self.field_ident("calendar field")?;
+            self.expect(TokenKind::Colon, "`:` after calendar field")?;
+            match field.as_str() {
+                "resource" => {
+                    if resource.is_some() {
+                        return Err(ParseError {
+                            message: "calendar `resource` may only be declared once".into(),
+                            span: field_span,
+                        });
+                    }
+                    resource = Some(self.field_ident("resource column")?);
+                }
+                "starts_at" => {
+                    if starts_at.is_some() {
+                        return Err(ParseError {
+                            message: "calendar `starts_at` may only be declared once".into(),
+                            span: field_span,
+                        });
+                    }
+                    starts_at = Some(self.field_ident("start timestamp column")?);
+                }
+                "ends_at" => {
+                    if ends_at.is_some() {
+                        return Err(ParseError {
+                            message: "calendar `ends_at` may only be declared once".into(),
+                            span: field_span,
+                        });
+                    }
+                    ends_at = Some(self.field_ident("end timestamp column")?);
+                }
+                "state" => {
+                    if state.is_some() {
+                        return Err(ParseError {
+                            message: "calendar `state` may only be declared once".into(),
+                            span: field_span,
+                        });
+                    }
+                    state = Some(self.field_ident("state column")?);
+                }
+                "occupying_states" => {
+                    if occupying_states.is_some() {
+                        return Err(ParseError {
+                            message: "calendar `occupying_states` may only be declared once".into(),
+                            span: field_span,
+                        });
+                    }
+                    self.expect(TokenKind::LBracket, "`[` before occupying states")?;
+                    let mut values = Vec::new();
+                    self.skip_newlines();
+                    while !self.at(&TokenKind::RBracket) && !self.at(&TokenKind::Eof) {
+                        let (value, value_span) = self.state_label("state label")?;
+                        values.push((value, value_span));
+                        self.skip_newlines();
+                        if self.at(&TokenKind::Comma) {
+                            self.advance();
+                            self.skip_newlines();
+                        } else if !self.at(&TokenKind::RBracket) {
+                            return self.error("expected `,` or `]` after occupying state");
+                        }
+                    }
+                    let end = self.expect(TokenKind::RBracket, "`]` after occupying states")?;
+                    occupying_states_span = Some(field_span.join(end));
+                    occupying_states = Some(values);
+                }
+                _ => {
+                    return Err(ParseError {
+                        message: format!("unknown calendar field `{field}`"),
+                        span: field_span,
+                    });
+                }
+            }
+            self.skip_newlines();
+        }
+        let end = self.expect(TokenKind::RBrace, "`}` after calendar definition")?;
+        let Some((resource_field, resource_span)) = resource else {
+            return Err(ParseError {
+                message: "calendar requires a `resource` column".into(),
+                span: start.join(end),
+            });
+        };
+        let Some((starts_at_field, starts_at_span)) = starts_at else {
+            return Err(ParseError {
+                message: "calendar requires a `starts_at` column".into(),
+                span: start.join(end),
+            });
+        };
+        let Some((ends_at_field, ends_at_span)) = ends_at else {
+            return Err(ParseError {
+                message: "calendar requires an `ends_at` column".into(),
+                span: start.join(end),
+            });
+        };
+        let Some((state_field, state_span)) = state else {
+            return Err(ParseError {
+                message: "calendar requires a `state` column".into(),
+                span: start.join(end),
+            });
+        };
+        let Some(occupying_states) = occupying_states else {
+            return Err(ParseError {
+                message: "calendar requires `occupying_states`".into(),
+                span: start.join(end),
+            });
+        };
+        Ok(zelyra_ast::CalendarDef {
+            name,
+            resource_field,
+            resource_span,
+            starts_at_field,
+            starts_at_span,
+            ends_at_field,
+            ends_at_span,
+            state_field,
+            state_span,
+            occupying_states,
+            occupying_states_span: occupying_states_span.unwrap_or(start),
             span: start.join(end),
         })
     }
@@ -6336,6 +6630,49 @@ mod tests {
     }
 
     #[test]
+    fn parses_authenticated_page_session_identity() {
+        let source = r#"
+            page "/tenants" {
+                requires auth
+                session { user_id }
+                load tenants = sql<Tenant[]> {
+                    SELECT id, name FROM tenants WHERE owner_id = :user_id
+                }
+                html { <h1>Tenants</h1> }
+            }
+        "#;
+        let program = parse(&lex(source).unwrap()).unwrap();
+        assert!(program.pages[0].requires_auth);
+        assert!(program.pages[0].session_user_id);
+    }
+
+    #[test]
+    fn parses_public_token_page_context() {
+        let source = r#"
+            page "/quote/{token}" {
+                public_token {
+                    target: quotes
+                    hash_field: accept_token_hash
+                    viewed_field: portal_viewed_at
+                }
+                load quote = sql<Quote> {
+                    SELECT id, tenant_id, quote_number FROM quotes
+                    WHERE id = :public_record_id AND tenant_id = :public_tenant_id
+                }
+                html { <h1>{quote.quote_number}</h1> }
+            }
+        "#;
+        let program = parse(&lex(source).unwrap()).unwrap();
+        let public_token = program.pages[0].public_token.as_ref().unwrap();
+        assert_eq!(public_token.table, "quotes");
+        assert_eq!(public_token.hash_field, "accept_token_hash");
+        assert_eq!(
+            public_token.viewed_field.as_deref(),
+            Some("portal_viewed_at")
+        );
+    }
+
+    #[test]
     fn parses_page_content_type() {
         let source = r#"
             page "/sitemap.xml" {
@@ -7162,6 +7499,7 @@ mod tests {
                     sessions: auth_sessions
                     login_enabled: is_approved
                     memberships: tenant_memberships
+                    delegated_access: tenant_access_grants
                     tenant_owner: tenants.user_id
                 }
                 crud Invoice -> invoices {
@@ -7174,6 +7512,10 @@ mod tests {
         assert_eq!(
             program.auth[0].membership_table.as_deref(),
             Some("tenant_memberships")
+        );
+        assert_eq!(
+            program.auth[0].delegated_access_table.as_deref(),
+            Some("tenant_access_grants")
         );
         assert_eq!(
             program.auth[0].login_enabled_column.as_deref(),
@@ -7728,6 +8070,15 @@ mod tests {
         assert!(!program.apis[0].requires_auth);
         assert_eq!(program.apis[0].input[0].name, "id");
         assert_eq!(program.apis[0].errors[1].status, 404);
+    }
+
+    #[test]
+    fn parses_server_verified_api_session_user_context() {
+        let program = parse(
+            &lex(r#"api POST "/import" { requires auth session { user_id } handler ingest_csv input { csv: String } output String } fn ingest_csv(csv: String, user_id: Id) -> String { return csv } fn main() { }"#).unwrap(),
+        ).unwrap();
+        assert!(program.apis[0].session_user_id);
+        assert_eq!(program.apis[0].input.len(), 1);
     }
 
     #[test]
@@ -8303,6 +8654,44 @@ fn run_recurring_invoices() { }
             parse(&lex("schedule nightly { command: sync timezone: \"UTC\" }").unwrap())
                 .unwrap_err();
         assert!(missing_cron.message.contains("requires `cron`"));
+    }
+
+    #[test]
+    fn parses_nested_calendar_binding_and_occupying_states() {
+        let source = r#"
+            table appointments {
+                calendar Appointments {
+                    resource: room
+                    starts_at: begins_at
+                    ends_at: finishes_at
+                    state: status
+                    occupying_states: [Requested, Confirmed]
+                }
+            }
+        "#;
+        let program = parse(&lex(source).unwrap()).unwrap();
+        let calendar = &program.tables[0].calendars[0];
+        assert_eq!(calendar.name, "Appointments");
+        assert_eq!(calendar.resource_field, "room");
+        assert_eq!(calendar.starts_at_field, "begins_at");
+        assert_eq!(calendar.ends_at_field, "finishes_at");
+        assert_eq!(calendar.state_field, "status");
+        assert_eq!(
+            calendar
+                .occupying_states
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["Requested", "Confirmed"]
+        );
+
+        let duplicate = parse(
+            &lex(r#"table appointments { calendar A { resource: room resource: other starts_at: begins ends_at: finishes state: status occupying_states: [Busy] } }"#).unwrap(),
+        )
+        .unwrap_err();
+        assert!(duplicate
+            .message
+            .contains("resource` may only be declared once"));
     }
 
     #[test]
