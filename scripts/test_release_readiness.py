@@ -349,6 +349,7 @@ class ReleaseReadinessTests(unittest.TestCase):
                 "1.9.0",
                 "1.9.1",
                 "1.9.2",
+                "1.9.7",
             }:
                 self.assertEqual(
                     failures,
