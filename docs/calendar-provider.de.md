@@ -1,4 +1,4 @@
-# Kalenderanbieter-Runtime-Adapter — Arbeitszweig
+# Kalenderanbieter-Runtime-Adapter — Umfang und Grenzen von 1.9.7
 
 `zelyra_runtime::calendar_provider::write_event` ist eine ausdrückliche
 Embedding-API für einen ausgehenden Kalenderschreibvorgang. Sie ist kein
@@ -38,6 +38,9 @@ Aufrufer separat speichern; ein Fehler beweist keine ausgebliebene Änderung.
 Mock-Host-Tests prüfen Anfragen, Netzwerkpolicy, bedingte Google- und
 Microsoft-Änderungen, Konflikte, mandanten-/kalendergebundene Kennungen und
 unklare Antworten. Es wurde kein echtes Google- oder Microsoft-Konto verwendet.
-Automatische Synchronisierung, Abgleich und persistente Retries samt Audit
-bleiben offen. Öffentliche Kalender-Tokenendpunkte sind vom Provideradapter
-getrennt und in der [Buchungsanleitung](calendar-booking.de.md) beschrieben.
+Automatische Synchronisierung, Abgleich, dauerhafter Worker, Retries und Audit
+sind gemäß Umfangsänderung des Projektverantwortlichen vom 05.12.2026
+ausdrücklich nicht Teil von 1.9.7. Sie bleiben Folgearbeit; dieser Adapter darf
+nicht als vollständiger Synchronisationsdienst beschrieben werden. Öffentliche
+Kalender-Tokenendpunkte sind vom Provideradapter getrennt und in der
+[Buchungsanleitung](calendar-booking.de.md) beschrieben.

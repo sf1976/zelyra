@@ -125,7 +125,7 @@ business applications at each stage:
 | 1.9.4 🧪 | **Typed CRUD Relationship Actions** | Actions receive relation keys as IDs and load row values using the checked storage schema. [Release notes](release-notes/1.9.4.en.md). |
 | 1.9.5 🧪 | **Transactional Auto-Sequence Validation** | Validate generated sequence values inside the creation transaction; broader Laravel runtime requirements remain follow-up work. [Release notes](release-notes/1.9.5.en.md). |
 | 1.9.6 🧪 | **Verified Production, Business Rules & Data Safety** | Thirty prioritized requests cover signed production starts, guarded updates, runtime and audit integrity, expiring permissions, idempotency, write/schema safety, cross-table invariants, workflow and rule analysis, privacy, resilience, isolation, backend parity, and proof requirements. The first bounded fix prevents users from having to enter required fields whose values are generated automatically. Existing support, gaps, and work status are itemized in the [1.9.6 assessment](release-plans/1.9.6-scope.en.md); the remaining requests are not yet delivered. |
-| 1.9.7 🧪 | **Calendar, Storage, Email, Secure Authorization and Compiler Diagnostics** | Make compiler and runtime diagnostics exceptionally clear and actionable, with stable codes, exact source locations, plain-language causes, relevant rule context, and concrete fixes. English is the default; `--error-language en|de` selects the language. The requested [`E-BUSINESS-014` acceptance example](release-plans/1.9.7-diagnostics.en.md) describes a violated four-eyes rule. The SQL checker must also accept valid MariaDB clauses such as `GROUP_CONCAT(... ORDER BY ... SEPARATOR ...)` and `TIMESTAMPDIFF` units contextually, without allowing actual unknown columns through; the [SQL compatibility defects](release-plans/1.9.7-sql-compat.en.md) require regression coverage. Also evaluate `UNION`/`UNION ALL` only after independently tenant-verifying every SELECT branch. A restricted public-slug lookup for tenant-scoped records must prove global uniqueness and bind internal tenant/record IDs; see [security and acceptance criteria](release-plans/1.9.7-tenant-authorization.en.md). Until then, public appointment paths keep the tenant ID explicit and fail closed. The typed API must accept `text/calendar` as a non-executable string media type so standards-compliant iCalendar feeds can be served; [acceptance criteria](release-plans/1.9.7-content-types.en.md) cover compiler, runtime, and documentation parity. Also make authorization role- and permission-aware per tenant; the [acceptance criteria](release-plans/1.9.7-tenant-authorization.en.md) cover the data model, runtime paths, admin UI, migration, and end-to-end isolation. Calendars become a shared native business capability for resources, schedules, conflict checks, atomic booking, time zones/DST, views, and iCalendar; see [scope and acceptance](release-plans/1.9.7-calendar.en.md). A typed local-date/time-to-UTC resolver with explicit DST policies is implemented in the branch; the remaining calendar surface and acceptance are open. Providers such as Google/Microsoft remain runtime adapters. |
+| 1.9.7 🧪 | **Calendar, Storage, Email, Secure Authorization and Compiler Diagnostics** | Make compiler and runtime diagnostics exceptionally clear and actionable, with stable codes, exact source locations, plain-language causes, relevant rule context, and concrete fixes. English is the default; `--error-language en|de` selects the language. The requested [`E-BUSINESS-014` acceptance example](release-plans/1.9.7-diagnostics.en.md) describes a violated four-eyes rule. The SQL checker must also accept valid MariaDB clauses such as `GROUP_CONCAT(... ORDER BY ... SEPARATOR ...)` and `TIMESTAMPDIFF` units contextually, without allowing actual unknown columns through; the [SQL compatibility defects](release-plans/1.9.7-sql-compat.en.md) require regression coverage. Also evaluate `UNION`/`UNION ALL` only after independently tenant-verifying every SELECT branch. A restricted public-slug lookup for tenant-scoped records must prove global uniqueness and bind internal tenant/record IDs; see [security and acceptance criteria](release-plans/1.9.7-tenant-authorization.en.md). Until then, public appointment paths keep the tenant ID explicit and fail closed. The typed API must accept `text/calendar` as a non-executable string media type so standards-compliant iCalendar feeds can be served; [acceptance criteria](release-plans/1.9.7-content-types.en.md) cover compiler, runtime, and documentation parity. Also make authorization role- and permission-aware per tenant; the [acceptance criteria](release-plans/1.9.7-tenant-authorization.en.md) cover the data model, runtime paths, admin UI, migration, and end-to-end isolation. Calendars become a shared native business capability for resources, schedules, conflict checks, atomic booking, time zones/DST, views, and iCalendar; see [scope and acceptance](release-plans/1.9.7-calendar.en.md). The accepted 1.9.7 slice includes the implemented typed calendar bindings and helpers plus the live-tested example booking, scheduling, token and feed flows. A persistent Google/Microsoft synchronization worker is excluded by the owner scope amendment dated 2026-12-05; bounded one-shot provider-write adapters are the implemented integration surface, and the worker is follow-up work. |
 | 2.0.0 🗺️ | **The Proof-Carrying Business Language (LTS)** | Stable `1.0` language line (3-year LTS maintenance); **mandatory independent proof verification** via the standalone Proof Checker in the release and deployment pipeline; versioned contracts for `reflect`, `certify`, `diff-verify`, `lsp`, `zelyra.lock`, and Zelyra UI CSS; full MariaDB/PostgreSQL parity within defined scope; reproducible Mini-ERP reference with independently verified `zelyra-proof.json`; retain positive and negative regression gates for nested finite payload exhaustiveness (including bare `None`); plus the binding project-initialization and database-configuration gate below. |
 
 **1.9.7 storage:** The [shared storage module](release-plans/1.9.7-storage.en.md)
@@ -278,12 +278,12 @@ rollback. The authenticated manager issues and revokes booking, cancellation,
 rescheduling and feed tokens with transactional operator audit. Confirmation,
 cancellation, update and reminder mail use the project-defined typed
 `BookingNotificationMail` view; its HTML can be customized in source and
-runtime rendering strips the empty content slot. The calendar release gate
-remains open for complete provider synchronization/retry/reconciliation and
-broader acceptance. The runtime has bounded provider-write adapters, but no
-provider worker. Existing local token
-tasks remain available to trusted embedding callers. See the
-[calendar plan](release-plans/1.9.7-calendar.en.md).
+runtime rendering strips the empty content slot. The 1.9.7 calendar gate accepts the live-tested example flows listed in the
+[release plan](release-plans/1.9.7-calendar.en.md). The runtime has bounded
+one-shot provider-write adapters, but no persistent provider worker. By the
+owner scope amendment dated 2026-12-05, synchronization, retries, reconciliation
+and audit by a worker are follow-up work outside 1.9.7. Existing local token
+tasks remain available to trusted embedding callers.
 
 ### Additional Binding 2.0.0 Gate: Project Initialization & Database Configuration
 
@@ -2775,7 +2775,7 @@ sovereignty), the following extensions are explicitly scheduled for post-1.0 dev
 This file must be updated whenever a milestone changes status or a design
 decision creates a new required or optional work item.
 
-**1.9.7 delivery audit:** The frozen scope now has mandatory bilingual release gates. Existing green CI does not establish completion of storage, email, calendar, SQL or diagnostics. The release guard rejects missing, unchecked or waived scope gates.
+**1.9.7 delivery audit:** The original scope audit added mandatory bilingual release gates; the owner amended the calendar-worker and production-snapshot items on 2026-12-05. Existing green CI alone does not establish completion. The release guard checks every retained gate in both languages.
 
 **1.9.7 SQL set queries:** Top-level `UNION`/`UNION ALL`, including non-recursive CTEs, now verify tenant predicates and nominal parameter identity independently in every branch. Column aliases, parameter types and tableview projection checks remain branch-local. Public record-token queries still reject set operations; parenthesized sets, subqueries and `INTERSECT`/`EXCEPT` remain unsupported.
 
@@ -2804,7 +2804,8 @@ content slot before queueing. Live MariaDB and PostgreSQL acceptance verifies
 message rendering, no duplicate on idempotent retry, and rollback of outbox
 rows with business transactions. Reminder queueing remains explicitly started
 by an operator or external scheduler. Complete provider synchronization and
-the worker remain open; see the calendar corrections below.
+the worker are deferred beyond 1.9.7 by owner amendment (2026-12-05); see
+the calendar corrections below.
 
 **1.9.7 storage lifecycle (`storage-lifecycle`):** Tenant storage accounts now
 support `provider_label`, `location`, `operator`, `quota_bytes`, and `active`
@@ -2831,7 +2832,8 @@ TLS SMTP sink with `.ics` attachments, graphical delivery admin UI
 **1.9.7 calendar corrections:** The booking example binds customer email to
 its idempotency hash. Month counts use the declared occupying states, and
 cross-day event labels include dates. Existing example hashes require upgrade
-consideration; provider synchronization remains open. Chromium checks
+consideration; provider synchronization/worker is deferred beyond 1.9.7 by
+owner amendment (2026-12-05). Chromium checks
 authenticated views without JavaScript, the public JSON routes, and the public
 booking/cancellation/rescheduling forms on both databases. The booking form
 now offers resource-local slot suggestions; rescheduling still accepts manual
@@ -2884,8 +2886,8 @@ resource at redemption; older unreleased example schemas require a reviewed migr
 An independently enabled public endpoint permits time-only rescheduling on the
 resource bound to the single-use token; tenant, booking and resource IDs are
 resolved server-side. Rescheduling still accepts manual UTC values. Booking
-offers a token-bound free-slot picker using the resource time zone; full provider
-synchronization remains open.
+offers a token-bound free-slot picker using the resource time zone; persistent provider synchronization/worker is deferred
+beyond 1.9.7 by owner amendment (2026-12-05).
 
 Feed-token operator primitives issue resource-bound hash-only tokens with
 15-minute request-token expiry and audited revocation. A separate operator task

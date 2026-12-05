@@ -1,4 +1,4 @@
-# Calendar provider runtime adapter — working branch
+# Calendar provider runtime adapter — 1.9.7 scope and limits
 
 `zelyra_runtime::calendar_provider::write_event` is an explicit embedding API
 for one outbound calendar write. It is not a Zelyra-language builtin, CLI
@@ -36,6 +36,8 @@ must not assume a failed request had no effect.
 Mock-host tests cover request construction, network policy, conditional Google
 and Microsoft updates, provider conflicts, tenant/calendar-scoped identifiers,
 and ambiguous responses. No live Google or Microsoft account was exercised.
-Automatic synchronization, reconciliation, and persistent retries and audit
-remain open release work. Public calendar token endpoints are separate
+Automatic synchronization, reconciliation, a persistent worker, retries and
+audit are explicitly outside 1.9.7 scope by the project-owner amendment of
+2026-12-05. They remain follow-up work; this adapter must not be described as
+a complete synchronization service. Public calendar token endpoints are separate
 from this provider adapter and are described in the [booking guide](calendar-booking.en.md).
