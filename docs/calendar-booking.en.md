@@ -72,8 +72,9 @@ release yet.
 
 All code paths that create reservations must use the same resource-row lock.
 Writers that bypass this application and issue direct SQL are outside this
-coordination guarantee. The demo has no authentication or HTTP endpoint and
-must be used only with a disposable database.
+coordination guarantee. The demo has no user authentication and must be used
+only with a disposable database. Its public booking endpoint is disabled by
+default and requires the explicit project setting below.
 
 ## Run against a disposable database
 
@@ -139,8 +140,51 @@ same key returns an error; a different key for an already-full room returns a
 capacity error. Timestamps in the CLI arguments are Unix epoch milliseconds.
 The demo operator commands accept primitive JSON numbers and perform explicit
 conversions to the nominal `TenantId`, `Id`, and `Timestamp` types. Application
-functions keep those nominal types; HTTP tenant identity must come from the
-verified session.
+functions keep those nominal types; authenticated HTTP calls use verified
+session identity, while the optional public booking route derives the tenant
+from the bearer token.
+
+## Optional public booking endpoint
+
+For this example, `[calendar] public_booking = true` in `zelyra.toml` enables
+`POST /__zelyra/calendar/book`. The `web` and `api` features and the database,
+email, clock and random capabilities must be enabled. The source must retain
+the example's checked token, audit and booking schema and handler contract;
+`zelyra check` and `zelyra serve` reject incompatible schema and handler
+signatures. The project owner must review the handler's actual behavior and
+permission boundaries; the signature check is not a proof.
+
+Issue a short-lived token locally with `zelyra task run main.zyl issue_token
+--args '[7,11]'`. Output is a JSON pair `[token_id, bearer_token]`: treat the
+second element as a secret, transmit it only over an authenticated private
+channel and do not write it to logs. `zelyra task run main.zyl list_tokens
+--args '[7]'` lists at most
+200 newest token records without bearer values or hashes. To revoke, run
+`zelyra task run main.zyl revoke_token --args '[7,TOKEN_ID]'`; its boolean
+result is false if the token is absent, already consumed or already revoked.
+These commands are operator-only; the application must control operating-system
+and database access. The example audit records tenant, token hash, room, action
+and booking ID, but does not establish a verified operator identity.
+
+Send the bearer token in the HTTPS JSON request body, never as a URL or command
+argument. The body contains `token` (string), `starts_at` and `ends_at` (UTC
+epoch milliseconds), `request_key` (string), `customer_email` (string), and
+`units` (positive integer). Unknown fields, including a supplied tenant ID,
+are rejected. On success the response is `201` with `booking_id`; a well-formed
+token that is missing, expired, used or revoked when checked returns `404`,
+and an unavailable booking returns `409`. Invalid input returns `400`; a
+failure or expiry during processing can return `503` or `409` and rolls back.
+Responses from the handler use `no-store`. The route has a per-process
+limit of 30 requests per minute per connecting IP; configure a suitable proxy
+and distributed rate limit for public deployments. Run behind TLS and disable
+request-body logging in proxies and monitoring. The host and database clocks
+must be synchronized; both check expiry.
+
+The token hash resolves one tenant and is locked during booking. Token status,
+the matching reservation, and its audit row are checked before the common
+transaction commits. Audit failure rolls back the booking and token use.
+Tokens are single-use: after success a retry returns `404`. There is no public
+management, cancellation or rescheduling endpoint in this example.
 
 ## Boundaries
 
@@ -154,8 +198,8 @@ the resource lock; expiry rolls back the booking and outbox entry. A successful
 token is single-use, including on retry. `Clock` and `Random` are
 explicitly required. Issuance and revocation require an administrator check
 and audit supplied by the calling application. These functions require a
-server-verified tenant; they are not public routes, do not resolve a tenant
-from an untrusted request, and do not provide booking-management tokens.
+server-verified tenant; the optional route establishes that context from the
+token hash. They do not provide booking-management tokens.
 
 Applications may call `queue_booking_reminders_with_message` with a subject
 and body; each must be nonempty and is limited to 200 and 10,000 characters
@@ -181,7 +225,7 @@ same or changed-resource rescheduling checks capacity and availability
 transactionally and queues one generic update email; a same-target retry does
 not duplicate it. Reminder queueing is transactional and idempotent, but uses a
 generic default message and requires an external scheduler.
-The platform has a tenant-authorized native calendar view; the example does not
-provide public booking/management tokens or external provider synchronization.
+The platform has a tenant-authorized native calendar view. The optional route
+provides public booking but no public management or provider synchronization.
 Schedule management UI/API, broader browser acceptance, and upgrade review also
 remain release-gate requirements.

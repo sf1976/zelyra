@@ -250,7 +250,8 @@ pub fn check_scoped_sql_with_requirements(
 }
 mod ast_interpreter;
 pub use ast_interpreter::execution_api::{
-    execute, execute_api_function_with_capabilities_and_policies,
+    execute, execute_api_function_captured_with_transactional_query,
+    execute_api_function_with_capabilities_and_policies,
     execute_captured_with_capabilities_and_policies,
     execute_captured_with_database_and_capabilities_and_policies,
     execute_captured_with_database_and_host_services, execute_captured_with_host_services,
@@ -268,7 +269,7 @@ pub use ast_interpreter::execution_api::{
     execute_with_database, execute_with_database_and_capabilities,
     execute_with_database_and_capabilities_and_filesystem_policy,
     execute_with_database_and_capabilities_and_policies, execute_with_database_and_host_services,
-    execute_with_host_services,
+    execute_with_host_services, VerifiedApiTransactionContext,
 };
 /// Decode native database rows using the same checked projection used by the
 /// AST, MIR, and bytecode execution backends.

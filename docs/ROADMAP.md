@@ -2832,7 +2832,7 @@ TLS SMTP sink with `.ics` attachments, graphical delivery admin UI
 **1.9.7 calendar corrections:** The booking example binds customer email to
 its idempotency hash. Month counts use the declared occupying states, and
 cross-day event labels include dates. Existing example hashes require upgrade
-consideration; public tokens, provider adapters and browser acceptance remain open.
+consideration; public management tokens, provider synchronization and browser acceptance remain open.
 
 The calendar example also accepts caller-provided reminder subject and body via
 `queue_booking_reminders_with_message`; this does not add a template editor.
@@ -2849,7 +2849,9 @@ empty windows close the date, and existing bookings are retained.
 An exception can also be cleared to restore the weekly schedule.
 Trusted-tenant booking-token building blocks in the example use hash-only
 storage, 15-minute expiry, revocation, and single-use transactional reservation.
-They do not yet provide public tenant resolution or management links.
+An opt-in public booking endpoint resolves the tenant from the token hash and
+checks token consumption, booking and audit in one transaction on MariaDB and
+PostgreSQL. Public management and feed links remain open.
 The [provider adapter](calendar-provider.en.md) offers embedding callers
 bounded Google/Microsoft event creation and conditional Google updates with
 mock-host coverage. It is not yet a complete synchronized, audited worker.

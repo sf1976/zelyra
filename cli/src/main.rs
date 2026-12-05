@@ -58,6 +58,7 @@ mod account_cli;
 mod architecture;
 mod auth_permission_schema;
 mod auth_reset_limits;
+mod calendar_public_booking;
 mod calendar_views;
 mod canonical_templates;
 mod command_dispatch;
@@ -6468,6 +6469,13 @@ fn project_uses_reserved_route(program: &zelyra_ast::Program, reserved_path: &st
         .pages
         .iter()
         .any(|page| zelyra_web::route_pattern_matches_path(&page.path, reserved_path))
+        || program.forms.iter().any(|form| {
+            let path = form
+                .path
+                .clone()
+                .unwrap_or_else(|| format!("/forms/{}", form.name));
+            zelyra_web::route_pattern_matches_path(&path, reserved_path)
+        })
         || program
             .apis
             .iter()
@@ -8673,6 +8681,47 @@ fn validate_project_features(path: &str, program: &zelyra_ast::Program) -> Resul
             return Err(());
         }
     };
+    let public_calendar_booking = match calendar_public_booking::project_enabled(path) {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            diagnostic(path, "E-CALENDAR-005", &error, 1, 1);
+            return Err(());
+        }
+    };
+    if public_calendar_booking
+        && (!feature_enabled(&features, "api") || !feature_enabled(&features, "web"))
+    {
+        diagnostic(
+            path,
+            "E-FEATURE-001",
+            "public calendar booking requires the API and web features",
+            1,
+            1,
+        );
+        return Err(());
+    }
+    if public_calendar_booking && !calendar_public_booking::compatible_program(program) {
+        diagnostic(
+            path,
+            "E-CALENDAR-005",
+            "public booking requires the native booking token table and handler contract",
+            1,
+            1,
+        );
+        return Err(());
+    }
+    if public_calendar_booking
+        && project_uses_reserved_route(program, calendar_public_booking::PATH)
+    {
+        diagnostic(
+            path,
+            "E-WEB-005",
+            "route conflicts with the enabled public calendar booking endpoint",
+            1,
+            1,
+        );
+        return Err(());
+    }
     let web_used = !program.pages.is_empty()
         || !program.forms.is_empty()
         || !program.tableviews.is_empty()
@@ -12966,6 +13015,36 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let public_calendar_booking = match calendar_public_booking::project_enabled(&path) {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            diagnostic(&path, "E-CALENDAR-005", &error, 1, 1);
+            return ExitCode::from(1);
+        }
+    };
+    if public_calendar_booking {
+        match project_features(&path) {
+            Ok(features)
+                if feature_enabled(&features, "api") && feature_enabled(&features, "web") => {}
+            Ok(_) => {
+                diagnostic(
+                    &path,
+                    "E-FEATURE-001",
+                    "public calendar booking requires the API and web features",
+                    1,
+                    1,
+                );
+                return ExitCode::from(1);
+            }
+            Err(error) => {
+                diagnostic(&path, "E-FEATURE-001", &error, 1, 1);
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if public_calendar_booking && validate_program(&path, &source, program.clone()).is_err() {
+        return ExitCode::from(1);
+    }
     let runtime_policy = match project_runtime_policy(&path) {
         Ok(policy) => policy,
         Err(error) => {
@@ -12985,6 +13064,7 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
         && program.cruds.is_empty()
         && program.tableviews.is_empty()
         && program.apis.is_empty()
+        && !public_calendar_booking
     {
         eprintln!("error[E-WEB-001]: {path} does not define a page, form, CRUD resource, or API");
         return ExitCode::from(1);
@@ -13483,13 +13563,27 @@ fn serve_command(mut args: impl Iterator<Item = String>) -> ExitCode {
             }
         }
     }
-    let api_routes = generated_api_routes(
+    let mut api_routes = generated_api_routes(
         &program,
         capability_grants.as_ref(),
         runtime_policy.as_ref(),
         auth_route.as_ref(),
         Some(&upload_storage),
     );
+    if public_calendar_booking {
+        match calendar_public_booking::api_route(
+            &program,
+            database_url.clone(),
+            capability_grants.as_ref(),
+            runtime_policy.as_ref(),
+        ) {
+            Ok(route) => api_routes.push(route),
+            Err(error) => {
+                diagnostic(&path, "E-CALENDAR-005", &error, 1, 1);
+                return ExitCode::from(1);
+            }
+        }
+    }
     match task_cli::setup_declared_schedules(std::path::Path::new(&path), false) {
         Ok(messages) => {
             for message in messages {

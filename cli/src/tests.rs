@@ -4334,6 +4334,22 @@ fn project_routes_cannot_shadow_file_retention_administration() {
 }
 
 #[test]
+fn project_forms_cannot_shadow_public_calendar_booking() {
+    let direct =
+        parse(&lex(r#"form Booking { route: "/__zelyra/calendar/book" }"#).unwrap()).unwrap();
+    let wildcard =
+        parse(&lex(r#"form Booking { route: "/__zelyra/calendar/{name}" }"#).unwrap()).unwrap();
+    assert!(project_uses_reserved_route(
+        &direct,
+        calendar_public_booking::PATH
+    ));
+    assert!(project_uses_reserved_route(
+        &wildcard,
+        calendar_public_booking::PATH
+    ));
+}
+
+#[test]
 fn project_routes_cannot_shadow_builtin_health_or_metrics_endpoints() {
     let direct = parse(
         &lex(r#"page "/__zelyra/health/live" { html { <main>Project page</main> } }"#).unwrap(),

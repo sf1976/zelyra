@@ -64,6 +64,16 @@ table booking_tokens scoped by tenant_id: TenantId {
     revoked: Bool required default false
 }
 
+table booking_token_audit scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    token_hash: String(64) required
+    room_id: Id required
+    action: String(24) required
+    booking_id: Id?
+    created_at: Timestamp required default now
+}
+
 table booking_events scoped by tenant_id: TenantId {
     id: Id primary auto
     tenant_id: TenantId required
@@ -101,11 +111,12 @@ struct RoomCapacity { capacity: Int time_zone: String dst_policy: String }
 struct BookingWindow { starts_at: Timestamp ends_at: Timestamp }
 struct BookingCapacityEvent { starts_at: Timestamp ends_at: Timestamp units: Int }
 struct BookingToken { room_id: Id expires_at: Timestamp consumed: Bool revoked: Bool }
+struct BookingTokenSummary { id: Id room_id: Id expires_at: Timestamp consumed: Bool revoked: Bool }
 
 // These are trusted-tenant building blocks, not public endpoints. Issuance
 // requires an administrator permission and audit in the calling application.
 fn issue_booking_token(tenant_id: TenantId, room_id: Id) -> Result<String, String>
-    uses Random, Clock, Database(read: [booking_rooms]), Database(write: [booking_tokens])
+    uses Random, Clock, Database(read: [booking_rooms]), Database(write: [booking_tokens, booking_token_audit])
 {
     token = uuid_v4() + uuid_v4()
     token_hash = hash_sha256(token)
@@ -124,22 +135,73 @@ fn issue_booking_token(tenant_id: TenantId, room_id: Id) -> Result<String, Strin
             INSERT INTO booking_tokens (tenant_id, room_id, token_hash, expires_at, consumed, revoked)
             VALUES (:tenant_id, :room_id, :token_hash, :expires_at, false, false)
         }
+        sql {
+            INSERT INTO booking_token_audit (tenant_id, token_hash, room_id, action)
+            VALUES (:tenant_id, :token_hash, :room_id, 'issued')
+        }
         return Ok(token)
     }
 }
 
 fn revoke_booking_token(tenant_id: TenantId, token: String) -> Result<Bool, String>
-    uses Database(read: [booking_tokens]), Database(write: [booking_tokens])
+    uses Database(read: [booking_tokens]), Database(write: [booking_tokens, booking_token_audit])
 {
     if len(token) != 72 { return Err("Invalid booking token") }
     token_hash = hash_sha256(token)
     transaction {
-        rows = sql_decode<Id[]>(sql<Int[]> {
-            SELECT id FROM booking_tokens WHERE tenant_id = :tenant_id AND token_hash = :token_hash AND consumed = false AND revoked = false FOR UPDATE
+        rows = sql_decode<BookingToken[]>(sql<Int[]> {
+            SELECT room_id, expires_at, consumed, revoked FROM booking_tokens WHERE tenant_id = :tenant_id AND token_hash = :token_hash AND consumed = false AND revoked = false FOR UPDATE
         })
         if len(rows) == 0 { return Ok(false) }
         sql {
             UPDATE booking_tokens SET revoked = true WHERE tenant_id = :tenant_id AND token_hash = :token_hash AND consumed = false AND revoked = false
+        }
+        room_id = rows[0].room_id
+        sql {
+            INSERT INTO booking_token_audit (tenant_id, token_hash, room_id, action)
+            VALUES (:tenant_id, :token_hash, :room_id, 'revoked')
+        }
+        return Ok(true)
+    }
+}
+
+fn list_booking_tokens(tenant_id: TenantId) -> BookingTokenSummary[]
+    uses Database(read: [booking_tokens])
+{
+    return sql_decode<BookingTokenSummary[]>(sql<Int[]> {
+        SELECT id, room_id, expires_at, consumed, revoked FROM booking_tokens
+        WHERE tenant_id = :tenant_id ORDER BY id DESC LIMIT 200
+    })
+}
+
+fn issued_booking_token_id(tenant_id: TenantId, token_hash: String) -> Id
+    uses Database(read: [booking_tokens])
+{
+    return sql_decode<Id>(sql<Int> {
+        SELECT id FROM booking_tokens WHERE tenant_id = :tenant_id AND token_hash = :token_hash
+    })
+}
+
+fn revoke_booking_token_by_id(tenant_id: TenantId, token_id: Id) -> Result<Bool, String>
+    uses Database(read: [booking_tokens]), Database(write: [booking_tokens, booking_token_audit])
+{
+    transaction {
+        rows = sql_decode<BookingTokenSummary[]>(sql<Int[]> {
+            SELECT id, room_id, expires_at, consumed, revoked FROM booking_tokens
+            WHERE tenant_id = :tenant_id AND id = :token_id FOR UPDATE
+        })
+        if len(rows) == 0 { return Ok(false) }
+        if rows[0].consumed || rows[0].revoked { return Ok(false) }
+        token_hash = sql_decode<String>(sql<Int> {
+            SELECT token_hash FROM booking_tokens WHERE tenant_id = :tenant_id AND id = :token_id
+        })
+        sql {
+            UPDATE booking_tokens SET revoked = true WHERE tenant_id = :tenant_id AND id = :token_id AND consumed = false AND revoked = false
+        }
+        room_id = rows[0].room_id
+        sql {
+            INSERT INTO booking_token_audit (tenant_id, token_hash, room_id, action)
+            VALUES (:tenant_id, :token_hash, :room_id, 'revoked')
         }
         return Ok(true)
     }
@@ -458,7 +520,7 @@ fn reserve_with_booking_token(tenant_id: TenantId, token: String,
                               requested_units: Int) -> Result<Id, String>
     uses Clock, Database(read: [booking_tokens, booking_rooms, booking_windows, booking_weekly_rules,
                                booking_date_exceptions, booking_date_exception_windows, booking_events]),
-         Database(write: [booking_tokens, booking_events, _zelyra_outbox]), Email
+         Database(write: [booking_tokens, booking_token_audit, booking_events, _zelyra_outbox]), Email
 {
     if len(token) != 72 { return Err("Invalid booking token") }
     token_hash = hash_sha256(token)
@@ -481,6 +543,12 @@ fn reserve_with_booking_token(tenant_id: TenantId, token: String,
                 sql {
                     UPDATE booking_tokens SET consumed = true
                     WHERE tenant_id = :tenant_id AND token_hash = :token_hash AND consumed = false AND revoked = false
+                }
+                room_id = rows[0].room_id
+                booking_id = id
+                sql {
+                    INSERT INTO booking_token_audit (tenant_id, token_hash, room_id, action, booking_id)
+                    VALUES (:tenant_id, :token_hash, :room_id, 'consumed', :booking_id)
                 }
                 return Ok(id)
             }
@@ -677,6 +745,9 @@ fn main() {}
 // Operator CLI commands. prepare_demo inserts synthetic data and refuses
 // duplicate room IDs; run it only against an empty disposable demo database.
 command prepare_demo { handler: prepare_demo_cli }
+command issue_token { handler: issue_booking_token_cli }
+command list_tokens { handler: list_booking_tokens_cli }
+command revoke_token { handler: revoke_booking_token_cli }
 command reserve { handler: reserve_booking_cli }
 command cancel { handler: cancel_booking_cli }
 command remind { handler: queue_booking_reminders_cli }
@@ -708,6 +779,39 @@ fn prepare_demo_cli(tenant_number: Int, room_number: Int)
     tenant_id = json_decode<TenantId>(json_encode(tenant_number))
     room_id = json_decode<Id>(json_encode(room_number))
     prepare_demo(tenant_id, room_id)
+}
+
+// Operator-only: stdout contains a bearer secret. Deliver it privately and do
+// not record the output in logs or shell history.
+fn issue_booking_token_cli(tenant_number: Int, room_number: Int)
+    uses Random, Clock, Database(read: [booking_rooms, booking_tokens]), Database(write: [booking_tokens, booking_token_audit])
+{
+    tenant_id = json_decode<TenantId>(json_encode(tenant_number))
+    room_id = json_decode<Id>(json_encode(room_number))
+    result = issue_booking_token(tenant_id, room_id)
+    match result {
+        Err(message) => { assert(false, message) }
+        Ok(token) => {
+            token_hash = hash_sha256(token)
+            token_id = issued_booking_token_id(tenant_id, token_hash)
+            print(json_encode((token_id, token)))
+        }
+    }
+}
+
+fn list_booking_tokens_cli(tenant_number: Int) uses Database(read: [booking_tokens]) {
+    tenant_id = json_decode<TenantId>(json_encode(tenant_number))
+    print(json_encode(list_booking_tokens(tenant_id)))
+}
+
+fn revoke_booking_token_cli(tenant_number: Int, token_number: Int)
+    uses Database(read: [booking_tokens]), Database(write: [booking_tokens, booking_token_audit])
+{
+    tenant_id = json_decode<TenantId>(json_encode(tenant_number))
+    token_id = json_decode<Id>(json_encode(token_number))
+    result = revoke_booking_token_by_id(tenant_id, token_id)
+    assert_ok(result)
+    print(json_encode(result))
 }
 
 fn reserve_booking_cli(tenant_number: Int, room_number: Int, start_millis: Int,

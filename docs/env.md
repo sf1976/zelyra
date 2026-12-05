@@ -1,5 +1,22 @@
 # Zelyra: `.env` und Konfiguration
 
+## Optionale öffentliche Kalenderbuchung (Arbeitszweig 1.9.7)
+
+`[calendar] public_booking` in `zelyra.toml` ist ein Boolescher Wert, hat den
+Standard `false` und keine Umgebungsüberschreibung. Er betrifft `zelyra check`
+und `zelyra serve`. `true` aktiviert einen unauthentifizierten
+Bearer-Token-Buchungsendpunkt für das geprüfte Schema und den Handler des
+nativen Buchungsbeispiels. Er benötigt die Features `web` und `api` sowie die
+Beispiel-Fähigkeiten `Database`, `Email`, `Clock` und `Random`. Ungültige Typen,
+fehlende Vertragsfelder, deaktivierte Features oder unpassende Schema- und
+Handler-Signaturen schlagen geschlossen fehl. Der Projekteigentümer muss das
+Handler-Verhalten prüfen; die Signaturprüfung ist kein Verhaltensbeweis. Dies
+ist eine sicherheitsrelevante Betreiberentscheidung;
+das Token selbst ist geheim und gehört nicht in diese Einstellung. Der
+Projekteigentümer verantwortet Ausgabe, Berechtigungen und Transport.
+Body-Format, Mandantenbindung, Auditgrenzen, TLS, Ratenbegrenzung und Tests
+beschreibt die [Buchungsanleitung](calendar-booking.de.md#optionaler-öffentlicher-buchungsendpunkt).
+
 Diese Datei ist die zentrale Referenz für umgebungsabhängige Einstellungen
 und optionale Projekt-Schalter. Sie muss aktualisiert werden, wenn eine neue
 Zelyra-Einstellung hinzukommt oder sich eine bestehende Einstellung ändert.

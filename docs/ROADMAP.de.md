@@ -2951,7 +2951,7 @@ lokaler TLS-SMTP-Sink mit `.ics`-Anhang, grafische Verwaltungsansicht
 **1.9.7 Kalenderkorrekturen:** Das Buchungsbeispiel bindet die Kundenadresse an
 den Idempotenz-Hash. Monatszahlen verwenden die deklarierten belegenden Zustände;
 Ereignisse über Tagesgrenzen zeigen Datumsangaben. Bestehende Beispiel-Hashes
-erfordern eine Upgrade-Betrachtung; öffentliche Tokens, Anbieteradapter und
+erfordern eine Upgrade-Betrachtung; öffentliche Verwaltungstokens, Anbietersynchronisierung und
 Browserabnahme bleiben offen.
 
 Das Kalenderbeispiel akzeptiert über `queue_booking_reminders_with_message`
@@ -2969,8 +2969,10 @@ Datums-Ausnahmen ersetzt das Beispiel ebenfalls atomar unter derselben Sperre;
 eine leere Fensterliste schließt den Tag, bestehende Buchungen bleiben erhalten.
 Ausnahmen können entfernt werden, damit wieder die Wochenregeln gelten.
 Das Beispiel enthält Token-Bausteine für geprüfte Mandanten: Hashspeicherung,
-15 Minuten Gültigkeit, Widerruf und einmalige transaktionale Buchung. Öffentliche
-Mandantenauflösung und Verwaltungslinks sind damit noch nicht umgesetzt.
+15 Minuten Gültigkeit, Widerruf und einmalige transaktionale Buchung.
+Ein optionaler öffentlicher Buchungsendpunkt löst den Mandanten aus dem Hash
+auf und prüft Verbrauch, Buchung und Audit in einer Transaktion auf MariaDB
+und PostgreSQL. Öffentliche Verwaltungs- und Feed-Links bleiben offen.
 Der [Anbieteradapter](calendar-provider.de.md) bietet Embedding-Aufrufern
 begrenzte Google-/Microsoft-Terminanlage und bedingte Google-Änderungen mit
 Mock-Host-Abnahme. Ein vollständiger synchronisierender, auditierter Worker fehlt.

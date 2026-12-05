@@ -66,7 +66,8 @@ noch nicht Bestandteil eines stabilen Releases.
 
 Alle Pfade, die Buchungen anlegen, müssen dieselbe Ressourcensperre verwenden.
 Direkte SQL-Schreibzugriffe außerhalb dieser Anwendung nehmen nicht an dieser
-Koordination teil. Das Demo besitzt weder Authentifizierung noch HTTP-Endpunkt
+Koordination teil. Das Demo besitzt keine Benutzeranmeldung; der optionale
+öffentliche Buchungsendpunkt ist standardmäßig deaktiviert
 und darf nur mit einer Wegwerfdatenbank verwendet werden.
 
 ## Mit einer Wegwerfdatenbank ausführen
@@ -135,8 +136,54 @@ bei vollem Raum einen Kapazitätsfehler. Zeitstempel in den CLI-Argumenten sind
 Unix-Epoch-Millisekunden. Die Demo-Betreiberbefehle akzeptieren primitive
 JSON-Zahlen und konvertieren sie ausdrücklich in die nominalen Typen
 `TenantId`, `Id` und `Timestamp`. Anwendungsfunktionen behalten diese
-nominalen Typen bei; bei HTTP muss die Mandantenidentität aus der verifizierten
-Sitzung stammen.
+nominalen Typen bei. Bei authentifiziertem HTTP kommt die Mandantenidentität
+aus der verifizierten Sitzung, beim optionalen öffentlichen Buchungsendpunkt
+aus dem Bearer-Token.
+
+## Optionaler öffentlicher Buchungsendpunkt
+
+Für dieses Beispiel aktiviert `[calendar] public_booking = true` in der
+`zelyra.toml` den Endpunkt `POST /__zelyra/calendar/book`. Die Features `web`
+und `api` sowie die Fähigkeiten für Datenbank, E-Mail, Uhr und Zufall müssen
+aktiviert sein. Der Quelltext muss Token-, Audit- und Buchungsschema sowie den
+Handler-Vertrag des Beispiels beibehalten; `zelyra check` und `zelyra serve`
+weisen unpassende Schema- und Handler-Signaturen zurück. Der
+Anwendungseigentümer muss das tatsächliche Handler-Verhalten und seine
+Berechtigungsgrenzen prüfen; die Signaturprüfung ist kein Verhaltensbeweis.
+
+Ein Betreiber erzeugt ein kurzlebiges Token lokal mit `zelyra task run main.zyl
+issue_token --args '[7,11]'`. Die Ausgabe ist das JSON-Paar `[token_id,
+bearer_token]`: Der zweite Wert ist geheim, muss über einen geschützten Kanal
+übermittelt werden und gehört nicht in Logs. `zelyra task run main.zyl
+list_tokens --args '[7]'` listet
+höchstens 200 neueste Token-Datensätze ohne Geheimwerte oder Hashes. Der Widerruf
+erfolgt mit `zelyra task run main.zyl revoke_token --args '[7,TOKEN_ID]'`; das
+Ergebnis ist false, wenn das Token fehlt, verbraucht oder widerrufen ist. Diese
+Befehle sind nur für Betreiber bestimmt; die Anwendung muss Betriebssystem- und
+Datenbankzugriff schützen. Das Beispiel-Audit protokolliert Mandant, Token-Hash,
+Raum, Aktion und Buchungs-ID, aber keine verifizierte Betreiberidentität.
+
+Das Bearer-Token gehört ausschließlich in den JSON-Request-Body über HTTPS,
+nicht in URLs oder Kommandoargumente. Der Body enthält `token` (String),
+`starts_at` und `ends_at` (UTC-Epoch-Millisekunden), `request_key` (String),
+`customer_email` (String) und `units` (positive Ganzzahl). Unbekannte Felder,
+darunter eine übergebene Mandanten-ID, werden abgewiesen. Erfolg liefert `201`
+mit `booking_id`; ein korrekt geformtes Token, das bei der Prüfung fehlt,
+abgelaufen, verbraucht oder widerrufen ist, liefert `404`, eine nicht mögliche
+Buchung `409`. Ungültige Eingaben liefern `400`; bei Fehler oder Ablauf während
+der Verarbeitung sind `503` oder `409` möglich und die Transaktion rollt zurück.
+Antworten des Handlers
+verwenden `no-store`. Pro Prozess und verbindender IP gelten 30 Anfragen pro
+Minute; für öffentliche Installationen sind ein passender Proxy und eine
+verteilte Ratenbegrenzung erforderlich. TLS muss vorgeschaltet und die
+Request-Body-Protokollierung in Proxy und Monitoring deaktiviert sein. Host-
+und Datenbankuhr müssen synchron laufen; beide prüfen den Ablauf.
+
+Der Token-Hash löst einen Mandanten auf und wird während der Buchung gesperrt.
+Tokenzustand, zugehörige Buchung und Auditzeile werden vor dem Commit der
+gemeinsamen Transaktion geprüft. Ein Auditfehler rollt Buchung und Tokenverbrauch
+zurück. Tokens sind einmalig: Nach Erfolg liefert ein Retry `404`. Öffentliche
+Verwaltung, Stornierung und Umbuchung bietet dieses Beispiel noch nicht.
 
 ## Grenzen
 
@@ -151,9 +198,8 @@ zurückgerollt. Ein erfolgreicher Token ist auch beim Retry nur einmal nutzbar.
 `Clock` und `Random` müssen
 ausdrücklich aktiviert sein. Die aufrufende Anwendung muss Ausgabe und Widerruf
 mit Administratorrechten und Audit schützen. Die Funktionen setzen einen
-serverseitig geprüften Mandanten voraus; sie sind keine öffentlichen Routen,
-lösen keinen Mandanten aus ungeprüften Eingaben auf und bieten keine Tokens
-für die Buchungsverwaltung.
+serverseitig geprüften Mandanten voraus; der optionale Endpunkt gewinnt diesen
+aus dem Token-Hash. Tokens für die Buchungsverwaltung sind nicht enthalten.
 
 Das Beispiel enthält `add_weekly_availability` und
 `disable_weekly_availability` zum Anlegen und Deaktivieren von Wochenregeln.
@@ -194,7 +240,8 @@ Ressourcen prüfen Kapazität und Verfügbarkeit atomar und senden eine generisc
 Aktualisierungs-Mail. Erinnerungen sind je Buchung idempotent, verwenden aber
 einen generischen Text und benötigen einen externen Scheduler. Wochenregeln und
 Datums-Ausnahmen werden im Beispiel persistiert und angewendet. Weiterhin fehlen
-Verwaltungs-UI/API für Pläne, eigene Vorlagen, öffentliche Buchungs-/
-Verwaltungs-Tokens und die Synchronisierung mit externen Anbietern. Die
+Verwaltungs-UI/API für Pläne, eigene Vorlagen, öffentliche Verwaltungs-Tokens
+und die Synchronisierung mit externen Anbietern. Die optionale Route erlaubt
+öffentliche Buchungen. Die
 Plattform bietet eine mandantenautorisierte native Kalenderansicht. Die offenen
 Punkte bleiben zusammen mit breiter Browser- und Upgrade-Abnahme Release-Gates.

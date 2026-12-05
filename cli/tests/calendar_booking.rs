@@ -276,7 +276,7 @@ impl CalendarFixture {
         zelyra_database::execute_query(&self.url, sql, params).unwrap()
     }
     fn cleanup(&self) {
-        self.apply("DROP TABLE IF EXISTS booking_date_exception_windows; DROP TABLE IF EXISTS booking_date_exceptions; DROP TABLE IF EXISTS booking_weekly_rules; DROP TABLE IF EXISTS booking_tokens; DROP TABLE IF EXISTS booking_events; DROP TABLE IF EXISTS booking_windows; DROP TABLE IF EXISTS booking_rooms;");
+        self.apply("DROP TABLE IF EXISTS booking_date_exception_windows; DROP TABLE IF EXISTS booking_date_exceptions; DROP TABLE IF EXISTS booking_weekly_rules; DROP TABLE IF EXISTS booking_token_audit; DROP TABLE IF EXISTS booking_tokens; DROP TABLE IF EXISTS booking_events; DROP TABLE IF EXISTS booking_windows; DROP TABLE IF EXISTS booking_rooms;");
     }
     fn count(&self, room: i64) -> i64 {
         self.query(
@@ -1770,6 +1770,15 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     assert_denied(expired_during_booking);
     assert_eq!(fixture.count(26), before_expiry_booking);
     assert_eq!(fixture.outbox_count(), before_expiry_outbox);
+    assert_eq!(
+        fixture
+            .query(
+                "SELECT COUNT(*) FROM booking_token_audit WHERE action = 'consumed'",
+                vec![]
+            )
+            .rows[0][0],
+        "0"
+    );
     let gate = Arc::new(Barrier::new(3));
     let results = thread::scope(|scope| {
         let a = Arc::clone(&gate);
@@ -1797,6 +1806,7 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
             .count(),
         1
     );
+    assert_eq!(fixture.query("SELECT COUNT(*) FROM booking_token_audit WHERE action = 'consumed' AND tenant_id = 7 AND booking_id IS NOT NULL", vec![]).rows[0][0], "1");
     assert_eq!(
         results
             .iter()
@@ -1829,4 +1839,219 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     let expired = issue();
     fixture.apply("UPDATE booking_tokens SET expires_at = '2020-01-01 00:00:00' WHERE tenant_id = 7 AND consumed = false AND revoked = false");
     assert_denied(redeem(&expired, START + 3 * HOUR, 7, Some(7)).unwrap());
+}
+
+#[test]
+#[ignore = "requires disposable MariaDB/PostgreSQL database zelyra_calendar197_test"]
+fn public_booking_runs_through_cli_server_and_project_env() {
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        process::{Child, Stdio},
+        time::Duration,
+    };
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let fixture = CalendarFixture::open();
+    let directory = temporary_directory("public-booking-http");
+    fs::create_dir_all(&directory).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let entry = directory.join("main.zyl");
+    let source = include_str!("../../examples/native_calendar_booking.zyl");
+    fs::write(
+        &entry,
+        if fixture.postgres {
+            source.replace("engine: mariadb", "engine: postgres")
+        } else {
+            source.to_owned()
+        },
+    )
+    .unwrap();
+    let config = directory.join("zelyra.toml");
+    fs::write(&config, "[calendar]\npublic_booking = true\n[capabilities]\ndatabase = true\nemail = true\nclock = true\nrandom = true\n[features]\napi = false\n").unwrap();
+    let env_path = directory.join(".env");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&env_path)
+            .unwrap();
+        writeln!(file, "ZELYRA_DATABASE_MAIN_URL={}", fixture.url).unwrap();
+    }
+    #[cfg(not(unix))]
+    fs::write(
+        &env_path,
+        format!("ZELYRA_DATABASE_MAIN_URL={}\n", fixture.url),
+    )
+    .unwrap();
+    let disabled = Command::new(binary())
+        .args(["serve", entry.to_str().unwrap(), "127.0.0.1:0"])
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .env_remove("DATABASE_URL")
+        .env_remove("ZELYRA_FEATURE_API")
+        .output()
+        .unwrap();
+    assert!(!disabled.status.success());
+    assert!(String::from_utf8_lossy(&disabled.stderr)
+        .contains("public calendar booking requires the API and web features"));
+    let disabled_check = Command::new(binary())
+        .args(["check", entry.to_str().unwrap()])
+        .env_remove("ZELYRA_FEATURE_API")
+        .output()
+        .unwrap();
+    assert!(!disabled_check.status.success());
+    assert!(String::from_utf8_lossy(&disabled_check.stderr)
+        .contains("public calendar booking requires the API and web features"));
+    fs::write(&config, "[calendar]\npublic_booking = true\n[capabilities]\ndatabase = true\nemail = true\nclock = true\nrandom = true\n").unwrap();
+    let issued = Command::new(binary())
+        .args([
+            "task",
+            "run",
+            entry.to_str().unwrap(),
+            "issue_token",
+            "--args",
+            "[7,11]",
+        ])
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .env_remove("DATABASE_URL")
+        .env_remove("ZELYRA_FEATURE_API")
+        .output()
+        .unwrap();
+    assert!(
+        issued.status.success(),
+        "{}",
+        String::from_utf8_lossy(&issued.stderr)
+    );
+    let issued_token = String::from_utf8_lossy(&issued.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<(i64, String)>(line).ok())
+        .find(|(id, value)| *id > 0 && value.len() == 72)
+        .expect("issue_token must return a token");
+    let (token_id, token) = issued_token;
+    let listed = Command::new(binary())
+        .args([
+            "task",
+            "run",
+            entry.to_str().unwrap(),
+            "list_tokens",
+            "--args",
+            "[7]",
+        ])
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .env_remove("DATABASE_URL")
+        .env_remove("ZELYRA_FEATURE_API")
+        .output()
+        .unwrap();
+    assert!(listed.status.success());
+    let listed_stdout = String::from_utf8_lossy(&listed.stdout);
+    assert!(listed_stdout.contains(&token_id.to_string()));
+    assert!(!listed_stdout.contains(&token));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let child = Command::new(binary())
+        .args(["serve", entry.to_str().unwrap(), &address.to_string()])
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .env_remove("DATABASE_URL")
+        .env_remove("ZELYRA_FEATURE_API")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut server = Server(child);
+    let mut stream = None;
+    for _ in 0..200 {
+        if let Ok(connection) = TcpStream::connect_timeout(&address, Duration::from_millis(100)) {
+            stream = Some(connection);
+            break;
+        }
+        assert!(
+            server.0.try_wait().unwrap().is_none(),
+            "calendar server exited before listening"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let mut stream = stream.expect("calendar server did not start");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let body = serde_json::json!({"token":token,"starts_at":START,"ends_at":START+HOUR,"request_key":"public-http","customer_email":"public@example.test","units":1}).to_string();
+    write!(stream, "POST /__zelyra/calendar/book HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(
+        response.starts_with("HTTP/1.1 201 "),
+        "public booking did not return 201: {response}"
+    );
+    assert!(response
+        .to_ascii_lowercase()
+        .contains("cache-control: no-store"));
+    assert!(!response.contains(&token));
+    let another = Command::new(binary())
+        .args([
+            "task",
+            "run",
+            entry.to_str().unwrap(),
+            "issue_token",
+            "--args",
+            "[7,11]",
+        ])
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .env_remove("DATABASE_URL")
+        .env_remove("ZELYRA_FEATURE_API")
+        .output()
+        .unwrap();
+    assert!(another.status.success());
+    let (other_id, other_token) = String::from_utf8_lossy(&another.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<(i64, String)>(line).ok())
+        .find(|(id, value)| *id > 0 && value.len() == 72)
+        .unwrap();
+    for (tenant, expected) in [(9, "false"), (7, "true"), (7, "false")] {
+        let args = format!("[{tenant},{other_id}]");
+        let revoked = Command::new(binary())
+            .args([
+                "task",
+                "run",
+                entry.to_str().unwrap(),
+                "revoke_token",
+                "--args",
+                &args,
+            ])
+            .env_remove("ZELYRA_DATABASE_MAIN_URL")
+            .env_remove("DATABASE_URL")
+            .env_remove("ZELYRA_FEATURE_API")
+            .output()
+            .unwrap();
+        assert!(revoked.status.success());
+        assert!(String::from_utf8_lossy(&revoked.stdout)
+            .lines()
+            .any(|line| line.trim() == expected));
+        assert!(!String::from_utf8_lossy(&revoked.stdout).contains(&other_token));
+    }
+    let mut revoked_stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+    revoked_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let revoked_body = serde_json::json!({"token":other_token,"starts_at":START,"ends_at":START+HOUR,"request_key":"revoked-http","customer_email":"public@example.test","units":1}).to_string();
+    write!(revoked_stream, "POST /__zelyra/calendar/book HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", revoked_body.len(), revoked_body).unwrap();
+    let mut revoked_response = String::new();
+    revoked_stream
+        .read_to_string(&mut revoked_response)
+        .unwrap();
+    assert!(revoked_response.starts_with("HTTP/1.1 404 "));
+    drop(server);
+    fs::remove_dir_all(directory).unwrap();
 }

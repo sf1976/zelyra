@@ -1,0 +1,654 @@
+//! Explicitly enabled public entry point for the native booking example.
+//! The request never supplies a tenant: only a globally unique token hash may
+//! establish tenant context, and the checked handler consumes it transactionally.
+
+use super::file_retention_admin::no_store;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{collections::HashSet, sync::Arc};
+use zelyra_ast::{Program, Type};
+use zelyra_database::{
+    is_postgres_url, with_advisory_decision_transaction, DatabaseError, Query, QueryValue,
+};
+use zelyra_runtime::{
+    execute_api_function_captured_with_transactional_query, RuntimePolicy, Value,
+    VerifiedApiTransactionContext,
+};
+use zelyra_web::{ApiRoute, Response};
+
+pub(super) const PATH: &str = "/__zelyra/calendar/book";
+const MAX_BODY_BYTES: usize = 4096;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BookingRequest {
+    token: String,
+    starts_at: i64,
+    ends_at: i64,
+    request_key: String,
+    customer_email: String,
+    units: i64,
+}
+
+pub(super) fn project_enabled(path: &str) -> Result<bool, String> {
+    let Some(config) = super::project_config_path(path)? else {
+        return Ok(false);
+    };
+    let source = std::fs::read_to_string(config)
+        .map_err(|_| "cannot read project configuration".to_owned())?;
+    let value: toml::Value =
+        toml::from_str(&source).map_err(|_| "invalid project configuration".to_owned())?;
+    let Some(calendar) = value.get("calendar") else {
+        return Ok(false);
+    };
+    let table = calendar
+        .as_table()
+        .ok_or("calendar configuration must be a table")?;
+    match table.get("public_booking") {
+        None => Ok(false),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| "calendar.public_booking must be a boolean".into()),
+    }
+}
+
+pub(super) fn compatible_program(program: &Program) -> bool {
+    if !program
+        .types
+        .iter()
+        .any(|alias| alias.name == "TenantId" && alias.target == Type::Named("Id".into()))
+    {
+        return false;
+    }
+    let Some(table) = program
+        .tables
+        .iter()
+        .find(|table| table.name == "booking_tokens")
+    else {
+        return false;
+    };
+    let Some(audit) = program
+        .tables
+        .iter()
+        .find(|table| table.name == "booking_token_audit")
+    else {
+        return false;
+    };
+    let physical = |column: &zelyra_ast::ColumnDef| {
+        column
+            .storage_name
+            .as_deref()
+            .is_none_or(|name| name == column.name)
+    };
+    let has_column = |table: &zelyra_ast::TableDef, name: &str, ty: Type| {
+        table.columns.iter().any(|column| {
+            column.name == name && column.required && column.ty == ty && physical(column)
+        })
+    };
+    if !audit.tenant_scope.as_ref().is_some_and(|scope| {
+        scope.column == "tenant_id" && scope.tenant_type == Type::Named("TenantId".into())
+    }) || !has_column(audit, "tenant_id", Type::Named("TenantId".into()))
+        || !has_column(audit, "token_hash", Type::String)
+        || !has_column(audit, "room_id", Type::Named("Id".into()))
+        || !has_column(audit, "action", Type::String)
+        || !audit.columns.iter().any(|column| {
+            column.name == "booking_id"
+                && column.ty == Type::Option(Box::new(Type::Named("Id".into())))
+                && physical(column)
+        })
+    {
+        return false;
+    }
+    if !table.tenant_scope.as_ref().is_some_and(|scope| {
+        scope.column == "tenant_id" && scope.tenant_type == Type::Named("TenantId".into())
+    }) {
+        return false;
+    }
+    let column = |name: &str| table.columns.iter().find(|column| column.name == name);
+    if !has_column(table, "tenant_id", Type::Named("TenantId".into()))
+        || !column("token_hash").is_some_and(|column| {
+            column.required
+                && column.ty == Type::String
+                && column.length == Some(64)
+                && column.unique
+                && physical(column)
+        })
+        || !has_column(table, "expires_at", Type::Timestamp)
+        || !["consumed", "revoked"]
+            .iter()
+            .all(|name| has_column(table, name, Type::Bool))
+        || !column("room").is_some_and(|column| {
+            column.required
+                && column.ty == Type::Named("booking_rooms".into())
+                && column
+                    .storage_name
+                    .as_deref()
+                    .is_none_or(|name| name == "room_id")
+        })
+    {
+        return false;
+    }
+    let Some(events) = program
+        .tables
+        .iter()
+        .find(|table| table.name == "booking_events")
+    else {
+        return false;
+    };
+    if !events.tenant_scope.as_ref().is_some_and(|scope| {
+        scope.column == "tenant_id" && scope.tenant_type == Type::Named("TenantId".into())
+    }) || !has_column(events, "tenant_id", Type::Named("TenantId".into()))
+        || !events.columns.iter().any(|column| {
+            column.name == "id"
+                && column.primary_key
+                && column.ty == Type::Named("Id".into())
+                && physical(column)
+        })
+        || !events.columns.iter().any(|column| {
+            column.name == "room"
+                && column.required
+                && column.ty == Type::Named("booking_rooms".into())
+                && column
+                    .storage_name
+                    .as_deref()
+                    .is_none_or(|name| name == "room_id")
+        })
+        || !has_column(events, "starts_at", Type::Timestamp)
+        || !has_column(events, "ends_at", Type::Timestamp)
+        || !has_column(events, "units", Type::Int)
+        || !has_column(events, "customer_email", Type::String)
+        || !has_column(events, "request_key_hash", Type::String)
+        || !has_column(events, "status", Type::String)
+    {
+        return false;
+    }
+    let Some(handler) = program
+        .functions
+        .iter()
+        .find(|function| function.name == "reserve_with_booking_token")
+    else {
+        return false;
+    };
+    let expected = [
+        Type::Named("TenantId".into()),
+        Type::String,
+        Type::Timestamp,
+        Type::Timestamp,
+        Type::String,
+        Type::String,
+        Type::Int,
+    ];
+    handler.type_params.is_empty()
+        && handler
+            .params
+            .iter()
+            .map(|param| &param.ty)
+            .eq(expected.iter())
+        && handler.return_type
+            == Some(Type::Result(
+                Box::new(Type::Named("Id".into())),
+                Box::new(Type::String),
+            ))
+}
+
+fn response(status: u16, code: &str) -> Response {
+    let mut result = Response::json(
+        status,
+        serde_json::json!({"error": {"code": code}}).to_string(),
+    );
+    result
+        .headers
+        .push(("Referrer-Policy".into(), "no-referrer".into()));
+    result
+        .headers
+        .push(("X-Content-Type-Options".into(), "nosniff".into()));
+    no_store(result)
+}
+
+/// Explicit opt-in; enabling it for anything other than the checked booking
+/// contract fails closed rather than exposing a partially configured route.
+pub(super) fn api_route(
+    program: &Program,
+    database_url: Option<String>,
+    grants: Option<&HashSet<String>>,
+    policy: Option<&RuntimePolicy>,
+) -> Result<ApiRoute, String> {
+    if !compatible_program(program) {
+        return Err(
+            "public booking requires the native booking token table and handler contract".into(),
+        );
+    }
+    let database_url = database_url.ok_or("public booking requires a configured database")?;
+    if grants.is_some_and(|grants| {
+        !grants.contains("Database")
+            && (!grants.contains("Database(read)") || !grants.contains("Database(write)"))
+    }) {
+        return Err("public booking requires database read and write capabilities".into());
+    }
+    let program = Arc::new(program.clone());
+    let grants = grants.cloned();
+    let policy = policy.cloned();
+    Ok(ApiRoute::new("POST", PATH, move |request, _| {
+        if request.body.len() > MAX_BODY_BYTES {
+            return response(413, "RequestTooLarge");
+        }
+        let json = request.headers.get("content-type").is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+        });
+        if !json {
+            return response(415, "UnsupportedMediaType");
+        }
+        let Ok(input) = serde_json::from_str::<BookingRequest>(&request.body) else {
+            return response(400, "InvalidRequest");
+        };
+        let valid_token = input.token.len() == 72
+            && input
+                .token
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-');
+        let valid_interval =
+            zelyra_ast::temporal::timestamp_bounds_millis().is_some_and(|(min, max)| {
+                input.starts_at >= min && input.ends_at <= max && input.ends_at > input.starts_at
+            });
+        if !valid_token
+            || !valid_interval
+            || input.request_key.is_empty()
+            || input.request_key.len() > 512
+            || input.customer_email.len() > 320
+            || input.customer_email.chars().any(char::is_control)
+            || zelyra_mail::parse_mailbox_parts(&input.customer_email).is_err()
+            || input.units <= 0
+        {
+            return response(400, "InvalidRequest");
+        }
+        let digest = format!("{:x}", Sha256::digest(input.token.as_bytes()));
+        let request_hash = format!("{:x}", Sha256::digest(input.request_key.as_bytes()));
+        let utc_now = if is_postgres_url(&database_url) { "clock_timestamp()" } else { "UTC_TIMESTAMP(6)" };
+        let error = |message: &str| DatabaseError { message: message.into() };
+        let result = with_advisory_decision_transaction(&database_url, &format!("calendar-public:{digest}"), |transaction| {
+            let rows = transaction.execute(&Query {
+                sql: format!("SELECT tenant_id FROM booking_tokens WHERE token_hash = :hash AND consumed = false AND revoked = false AND expires_at > {utc_now} LIMIT 2 FOR UPDATE"),
+                params: vec![("hash".into(), QueryValue::String(digest.clone()))],
+            })?;
+            let [row] = rows.rows.as_slice() else { return Err(error("invalid-token")) };
+            let tenant_id = row.first().and_then(|value| value.parse::<i64>().ok()).filter(|value| *value > 0).ok_or_else(|| error("invalid-token"))?;
+            let outcome = {
+                let mut query = |query: &Query| transaction.execute(query).map_err(|error| error.to_string());
+                execute_api_function_captured_with_transactional_query(&program, "reserve_with_booking_token",
+                    vec![Value::Int(tenant_id), Value::String(input.token), Value::Timestamp(input.starts_at),
+                         Value::Timestamp(input.ends_at), Value::String(input.request_key), Value::String(input.customer_email.clone()), Value::Int(input.units)],
+                    VerifiedApiTransactionContext { database_url: &database_url, grants: grants.as_ref(), policy: policy.as_ref(), tenant_id }, &mut query)
+            };
+            let booking_id = match outcome.value {
+                Some(Value::Result(Ok(id))) => match *id { Value::Int(id) if id > 0 => id, _ => return Err(error("invalid-handler-result")) },
+                Some(Value::Result(Err(_))) => return Err(error("booking-denied")),
+                _ => return Err(error("handler-failed")),
+            };
+            // The token, reservation and audit must all have been written on
+            // this connection before commit. A failed postcondition rolls back.
+            let checked = transaction.execute(&Query {
+                sql: format!("SELECT COUNT(*) FROM booking_tokens t JOIN booking_token_audit a ON a.tenant_id = t.tenant_id AND a.token_hash = t.token_hash JOIN booking_events e ON e.tenant_id = t.tenant_id AND e.id = a.booking_id AND e.room_id = t.room_id WHERE t.tenant_id = :tenant AND t.token_hash = :hash AND t.consumed = true AND t.revoked = false AND t.expires_at > {utc_now} AND a.action = 'consumed' AND a.booking_id = :booking AND e.starts_at = :starts AND e.ends_at = :ends AND e.units = :units AND e.customer_email = :email AND e.request_key_hash = :request_hash AND e.status = 'Confirmed'"),
+                params: vec![("tenant".into(), QueryValue::Int(tenant_id)), ("hash".into(), QueryValue::String(digest.clone())), ("booking".into(), QueryValue::Int(booking_id)), ("starts".into(), QueryValue::Timestamp(input.starts_at)), ("ends".into(), QueryValue::Timestamp(input.ends_at)), ("units".into(), QueryValue::Int(input.units)), ("email".into(), QueryValue::String(input.customer_email)), ("request_hash".into(), QueryValue::String(request_hash))],
+            })?;
+            if checked.rows.first().and_then(|row| row.first()).map(String::as_str) != Some("1") { return Err(error("postcondition-failed")) }
+            Ok(booking_id)
+        });
+        match result {
+            Ok(id) => {
+                let mut result = Response::json(201, serde_json::json!({"booking_id": id}).to_string());
+                result.headers.push(("Referrer-Policy".into(), "no-referrer".into()));
+                result.headers.push(("X-Content-Type-Options".into(), "nosniff".into()));
+                no_store(result)
+            }
+            Err(error) if error.message == "invalid-token" => response(404, "BookingUnavailable"),
+            Err(error) if error.message == "booking-denied" => response(409, "BookingUnavailable"),
+            Err(_) => response(503, "BookingUnavailable"),
+        }
+    })
+    .with_metadata(
+        Some("v1".into()),
+        false,
+        Some(zelyra_ast::ApiRateLimit {
+            requests: 30,
+            window_seconds: 60,
+        }),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_route_requires_globally_unique_hash_and_checked_handler() {
+        let source = include_str!("../../examples/native_calendar_booking.zyl");
+        let parse = |text: &str| zelyra_parser::parse(&zelyra_lexer::lex(text).unwrap()).unwrap();
+        assert!(compatible_program(&parse(source)));
+        assert!(!compatible_program(&parse(&source.replace(
+            "token_hash: String(64) required unique",
+            "token_hash: String(64) required"
+        ))));
+        assert!(!compatible_program(&parse(&source.replace(
+            "fn reserve_with_booking_token(",
+            "fn renamed_booking_handler("
+        ))));
+        assert!(!compatible_program(&parse(&source.replace(
+            "table booking_token_audit scoped by tenant_id: TenantId",
+            "table booking_token_audit"
+        ))));
+        assert!(!compatible_program(&parse(
+            &source.replace("type TenantId = Id", "type TenantId = String")
+        )));
+        assert!(!compatible_program(&parse(&source.replace(
+            "request_key_hash: String(64) required unique within tenant",
+            "request_key_hash: Int required"
+        ))));
+    }
+
+    #[test]
+    fn public_booking_is_opt_in_and_rejects_invalid_configuration() {
+        let directory = std::env::temp_dir().join(format!(
+            "zelyra-public-booking-config-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("main.zyl");
+        std::fs::write(&source, "fn main() {}\n").unwrap();
+        let config = directory.join("zelyra.toml");
+        std::fs::write(&config, "[project]\nname = 'test'\n").unwrap();
+        assert!(!project_enabled(source.to_str().unwrap()).unwrap());
+        std::fs::write(&config, "[calendar]\npublic_booking = true\n").unwrap();
+        assert!(project_enabled(source.to_str().unwrap()).unwrap());
+        std::fs::write(&config, "[calendar]\npublic_booking = false\n").unwrap();
+        assert!(!project_enabled(source.to_str().unwrap()).unwrap());
+        std::fs::write(&config, "[calendar]\npublic_booking = 'true'\n").unwrap();
+        assert!(project_enabled(source.to_str().unwrap()).is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires disposable MariaDB/PostgreSQL database zelyra_calendar197_test"]
+    fn public_booking_resolves_tenant_and_commits_token_booking_and_audit_atomically() {
+        use std::{
+            collections::HashMap,
+            sync::{Arc, Barrier},
+            thread,
+        };
+        let url =
+            std::env::var("ZELYRA_TEST_DATABASE_URL").expect("set disposable test database URL");
+        assert_eq!(
+            url::Url::parse(&url).unwrap().path(),
+            "/zelyra_calendar197_test"
+        );
+        let postgres = is_postgres_url(&url);
+        let source = include_str!("../../examples/native_calendar_booking.zyl");
+        let source = if postgres {
+            source.replace("engine: mariadb", "engine: postgres")
+        } else {
+            source.to_owned()
+        };
+        let program = zelyra_parser::parse(&zelyra_lexer::lex(&source).unwrap()).unwrap();
+        zelyra_runtime::check(&program).unwrap();
+        let apply = |sql: &str| {
+            if postgres {
+                zelyra_database::apply_postgres(&url, sql).unwrap()
+            } else {
+                zelyra_database::apply_mariadb(&url, sql).unwrap()
+            }
+        };
+        let cleanup = "DROP TABLE IF EXISTS booking_date_exception_windows; DROP TABLE IF EXISTS booking_date_exceptions; DROP TABLE IF EXISTS booking_weekly_rules; DROP TABLE IF EXISTS booking_token_audit; DROP TABLE IF EXISTS booking_tokens; DROP TABLE IF EXISTS booking_events; DROP TABLE IF EXISTS booking_windows; DROP TABLE IF EXISTS booking_rooms;";
+        apply(cleanup);
+        zelyra_database::outbox::ensure_outbox(&url).unwrap();
+        apply(
+            &zelyra_database::build_schema(&program)
+                .unwrap()
+                .create_sql(),
+        );
+        apply("INSERT INTO booking_rooms (id, tenant_id, capacity, enabled) VALUES (11, 7, 2, true), (99, 9, 2, true);
+               INSERT INTO booking_windows (tenant_id, room_id, starts_at, ends_at, enabled) VALUES
+               (7, 11, '2024-01-01 00:00:00', '2024-01-01 04:00:00', true),
+               (9, 99, '2024-01-01 00:00:00', '2024-01-01 04:00:00', true);");
+        let issue = |tenant: i64, room: i64| {
+            match zelyra_runtime::execute_api_function_with_capabilities_and_policies(
+                &program,
+                "issue_booking_token",
+                vec![Value::Int(tenant), Value::Int(room)],
+                Some(&url),
+                None,
+                None,
+                Some(tenant),
+            )
+            .unwrap()
+            {
+                Value::Result(Ok(value)) => match *value {
+                    Value::String(token) => token,
+                    _ => panic!("invalid token result"),
+                },
+                _ => panic!("token issuance failed"),
+            }
+        };
+        let app = Arc::new(
+            zelyra_web::WebApp::with_database_url(Vec::new(), Vec::new(), Some(url.clone()))
+                .with_apis(vec![
+                    api_route(&program, Some(url.clone()), None, None).unwrap()
+                ])
+                .with_database_capability(true),
+        );
+        let make_request = |token: &str, start: i64, key: &str| {
+            zelyra_web::Request {
+            method: "POST".into(), target: PATH.into(), path: PATH.into(),
+            headers: HashMap::from([("host".into(), "localhost".into()), ("content-type".into(), "application/json".into())]),
+            body: serde_json::json!({"token":token,"starts_at":start,"ends_at":start+3_600_000,"request_key":key,"customer_email":"calendar@example.test","units":1}).to_string(),
+            remote_addr: None,
+        }
+        };
+        let token = issue(7, 11);
+        let invalid = app.dispatch(&make_request(
+            &token,
+            1_704_067_200_000 + 5 * 3_600_000,
+            "outside",
+        ));
+        assert_eq!(invalid.status, 409);
+        let mut forged = make_request(&token, 1_704_067_200_000, "forged");
+        let mut body: serde_json::Value = serde_json::from_str(&forged.body).unwrap();
+        body["tenant_id"] = 9.into();
+        forged.body = body.to_string();
+        assert_eq!(app.dispatch(&forged).status, 400);
+        let accepted = app.dispatch(&make_request(&token, 1_704_067_200_000, "first"));
+        assert_eq!(accepted.status, 201, "{}", accepted.body);
+        assert!(accepted
+            .headers
+            .iter()
+            .any(|(key, value)| key.eq_ignore_ascii_case("cache-control")
+                && value.contains("no-store")));
+        assert!(!accepted.body.contains(&token) && !accepted.body.contains("calendar@example"));
+        assert_eq!(
+            app.dispatch(&make_request(&token, 1_704_067_200_000, "first"))
+                .status,
+            404
+        );
+        let rows = zelyra_database::execute_query(
+            &url,
+            "SELECT tenant_id FROM booking_events WHERE request_key_hash = :hash",
+            vec![(
+                "hash".into(),
+                QueryValue::String(format!("{:x}", Sha256::digest(b"first"))),
+            )],
+        )
+        .unwrap();
+        assert_eq!(rows.rows[0][0], "7");
+        let other = issue(9, 99);
+        assert_eq!(
+            app.dispatch(&make_request(&other, 1_704_067_200_000, "tenant-nine"))
+                .status,
+            201
+        );
+        let rows = zelyra_database::execute_query(
+            &url,
+            "SELECT tenant_id FROM booking_events WHERE request_key_hash = :hash",
+            vec![(
+                "hash".into(),
+                QueryValue::String(format!("{:x}", Sha256::digest(b"tenant-nine"))),
+            )],
+        )
+        .unwrap();
+        assert_eq!(rows.rows[0][0], "9");
+        let race = issue(7, 11);
+        let request = make_request(&race, 1_704_070_800_000, "race");
+        let gate = Arc::new(Barrier::new(3));
+        let statuses = thread::scope(|scope| {
+            let first_app = Arc::clone(&app);
+            let first_gate = Arc::clone(&gate);
+            let first_request = request.clone();
+            let first = scope.spawn(move || {
+                first_gate.wait();
+                first_app.dispatch(&first_request).status
+            });
+            let second_app = Arc::clone(&app);
+            let second_gate = Arc::clone(&gate);
+            let second_request = request.clone();
+            let second = scope.spawn(move || {
+                second_gate.wait();
+                second_app.dispatch(&second_request).status
+            });
+            gate.wait();
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_eq!(
+            statuses.iter().filter(|status| **status == 201).count(),
+            1,
+            "{statuses:?}"
+        );
+        assert_eq!(
+            statuses.iter().filter(|status| **status == 404).count(),
+            1,
+            "{statuses:?}"
+        );
+        let audit = zelyra_database::execute_query(
+            &url,
+            "SELECT COUNT(*) FROM booking_token_audit WHERE action = 'consumed'",
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(audit.rows[0][0], "3");
+        let revoked = issue(7, 11);
+        assert!(
+            matches!(zelyra_runtime::execute_api_function_with_capabilities_and_policies(
+            &program, "revoke_booking_token", vec![Value::Int(7), Value::String(revoked.clone())],
+            Some(&url), None, None, Some(7)).unwrap(), Value::Result(Ok(value)) if matches!(*value, Value::Bool(true)))
+        );
+        assert_eq!(
+            app.dispatch(&make_request(&revoked, 1_704_067_200_000, "revoked"))
+                .status,
+            404
+        );
+        let expired = issue(7, 11);
+        zelyra_database::execute_query(
+            &url,
+            "UPDATE booking_tokens SET expires_at = :expired WHERE token_hash = :hash",
+            vec![
+                ("expired".into(), QueryValue::Timestamp(1_577_836_800_000)),
+                (
+                    "hash".into(),
+                    QueryValue::String(format!("{:x}", Sha256::digest(expired.as_bytes()))),
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            app.dispatch(&make_request(&expired, 1_704_067_200_000, "expired"))
+                .status,
+            404
+        );
+
+        let dummy_source = r#"fn reserve_with_booking_token(tenant_id: TenantId, token: String, starts_at: Timestamp, ends_at: Timestamp, request_key: String, customer_email: String, requested_units: Int) -> Result<Id, String> uses Database(write: [booking_rooms]) { sql { UPDATE booking_rooms SET capacity = 999 WHERE tenant_id = :tenant_id AND id = 11 } return Ok(json_decode<Id>("1")) }"#;
+        let dummy = zelyra_parser::parse(&zelyra_lexer::lex(dummy_source).unwrap()).unwrap();
+        let mut unsafe_program = program.clone();
+        let handler = unsafe_program
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "reserve_with_booking_token")
+            .unwrap();
+        handler.body = dummy.functions[0].body.clone();
+        handler.capabilities = dummy.functions[0].capabilities.clone();
+        let unsafe_app =
+            zelyra_web::WebApp::with_database_url(Vec::new(), Vec::new(), Some(url.clone()))
+                .with_apis(vec![api_route(
+                    &unsafe_program,
+                    Some(url.clone()),
+                    None,
+                    None,
+                )
+                .unwrap()])
+                .with_database_capability(true);
+        let unconsumed = issue(7, 11);
+        assert_eq!(
+            unsafe_app
+                .dispatch(&make_request(
+                    &unconsumed,
+                    1_704_067_200_000,
+                    "unsafe-handler"
+                ))
+                .status,
+            503
+        );
+        let state = zelyra_database::execute_query(
+            &url,
+            "SELECT consumed FROM booking_tokens WHERE token_hash = :hash",
+            vec![(
+                "hash".into(),
+                QueryValue::String(format!("{:x}", Sha256::digest(unconsumed.as_bytes()))),
+            )],
+        )
+        .unwrap();
+        assert!(matches!(state.rows[0][0].as_str(), "0" | "false" | "f"));
+        let room = zelyra_database::execute_query(
+            &url,
+            "SELECT capacity FROM booking_rooms WHERE tenant_id = 7 AND id = 11",
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(
+            room.rows[0][0], "2",
+            "an unsuccessful handler must not persist a write"
+        );
+
+        // Keep the table present for storage preflight but reject the audit
+        // insert after the reservation has been attempted.
+        apply("DELETE FROM booking_token_audit WHERE action = 'consumed'; ALTER TABLE booking_token_audit ADD CONSTRAINT reject_consumption CHECK (action <> 'consumed');");
+        let fail_audit = issue(7, 11);
+        assert_eq!(
+            app.dispatch(&make_request(
+                &fail_audit,
+                1_704_067_200_000 + 2 * 3_600_000,
+                "audit-failure"
+            ))
+            .status,
+            503
+        );
+        let rows = zelyra_database::execute_query(
+            &url,
+            "SELECT COUNT(*) FROM booking_events WHERE request_key_hash = :hash",
+            vec![(
+                "hash".into(),
+                QueryValue::String(format!("{:x}", Sha256::digest(b"audit-failure"))),
+            )],
+        )
+        .unwrap();
+        assert_eq!(rows.rows[0][0], "0");
+        let state = zelyra_database::execute_query(
+            &url,
+            "SELECT consumed FROM booking_tokens WHERE token_hash = :hash",
+            vec![(
+                "hash".into(),
+                QueryValue::String(format!("{:x}", Sha256::digest(fail_audit.as_bytes()))),
+            )],
+        )
+        .unwrap();
+        assert!(matches!(state.rows[0][0].as_str(), "0" | "false" | "f"));
+        apply(cleanup);
+    }
+}
