@@ -252,6 +252,19 @@ authentifizieren niemanden; das Audit nennt keinen Betreiber. Dispatch-Tests auf
 MariaDB/PostgreSQL prüfen gefälschte Ressourcen-IDs, parallele Einlösung und
 Audit-Rollback; Server-Tests prüfen Ausgabe und Einlösung.
 
+Das Beispiel bietet zusätzlich die Betreiberbefehle `issue_feed_token`,
+`list_feed_tokens` und `revoke_feed_token`. Sie geben ressourcengebundene,
+wiederverwendbare Bearer-Tokens aus, die nach 15 Minuten oder Widerruf ablaufen;
+gespeichert wird nur ein SHA-256-Hash. Die Task-Argumente entsprechen mit
+`[tenant_id, room_id]`, `[tenant_id]` und `[tenant_id, token_id]` den
+Buchungstokens. Die Ausgabe enthält `[token_id, bearer_token]`; stdout ist zu
+schützen und der Bearer vertraulich zu übertragen. Die Liste zeigt maximal 200
+aktuelle Einträge ohne Bearer-Werte oder Hashes; der Widerruf nutzt die ID.
+Die lokale CLI authentifiziert den Betreiber nicht, und das Audit nennt ihn
+nicht. Auditfehler rollen Ausgabe oder Widerruf zurück. Die Token-Tabelle
+verleiht selbst keine Buchungs- oder Verwaltungsrechte; ein öffentlicher
+Feed-Endpunkt fehlt weiterhin.
+
 ## Grenzen
 
 Die Token-Funktionen des Beispiels binden ein aus zwei kryptografisch zufälligen

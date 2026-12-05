@@ -2875,3 +2875,6 @@ An independently enabled public endpoint permits time-only rescheduling on the
 resource bound to the single-use token; tenant, booking and resource IDs are
 resolved server-side. Public feed links and full provider synchronization remain
 open.
+
+Feed-token operator primitives issue resource-bound hash-only tokens with
+15-minute expiry and audited revocation; a public feed endpoint remains open.

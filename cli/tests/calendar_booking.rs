@@ -276,7 +276,7 @@ impl CalendarFixture {
         zelyra_database::execute_query(&self.url, sql, params).unwrap()
     }
     fn cleanup(&self) {
-        self.apply("DROP TABLE IF EXISTS booking_date_exception_windows; DROP TABLE IF EXISTS booking_date_exceptions; DROP TABLE IF EXISTS booking_weekly_rules; DROP TABLE IF EXISTS booking_token_audit; DROP TABLE IF EXISTS booking_tokens; DROP TABLE IF EXISTS booking_cancel_token_audit; DROP TABLE IF EXISTS booking_cancel_tokens; DROP TABLE IF EXISTS booking_reschedule_token_audit; DROP TABLE IF EXISTS booking_reschedule_tokens; DROP TABLE IF EXISTS booking_events; DROP TABLE IF EXISTS booking_windows; DROP TABLE IF EXISTS booking_rooms;");
+        self.apply("DROP TABLE IF EXISTS booking_date_exception_windows; DROP TABLE IF EXISTS booking_date_exceptions; DROP TABLE IF EXISTS booking_weekly_rules; DROP TABLE IF EXISTS booking_token_audit; DROP TABLE IF EXISTS booking_tokens; DROP TABLE IF EXISTS booking_cancel_token_audit; DROP TABLE IF EXISTS booking_cancel_tokens; DROP TABLE IF EXISTS booking_reschedule_token_audit; DROP TABLE IF EXISTS booking_reschedule_tokens; DROP TABLE IF EXISTS booking_feed_token_audit; DROP TABLE IF EXISTS booking_feed_tokens; DROP TABLE IF EXISTS booking_events; DROP TABLE IF EXISTS booking_windows; DROP TABLE IF EXISTS booking_rooms;");
     }
     fn count(&self, room: i64) -> i64 {
         self.query(
@@ -2553,4 +2553,88 @@ fn reschedule_tokens_are_tenant_bound_single_use_and_transactional() {
         vec![("id".into(), QueryValue::Int(second))],
     );
     assert!(matches!(state.rows[0][0].as_str(), "0" | "false" | "f"));
+}
+
+#[test]
+#[ignore = "requires disposable MariaDB/PostgreSQL database zelyra_calendar197_test"]
+fn feed_token_operator_commands_are_tenant_bound_and_audited() {
+    let fixture = CalendarFixture::open();
+    let directory = temporary_directory("feed-token-cli");
+    fs::create_dir_all(&directory).unwrap();
+    let entry = directory.join("main.zyl");
+    let source = include_str!("../../examples/native_calendar_booking.zyl");
+    fs::write(
+        &entry,
+        if fixture.postgres {
+            source.replace("engine: mariadb", "engine: postgres")
+        } else {
+            source.to_owned()
+        },
+    )
+    .unwrap();
+    fs::write(
+        directory.join("zelyra.toml"),
+        "[capabilities]\ndatabase = true\nemail = true\nclock = true\nrandom = true\n",
+    )
+    .unwrap();
+    let command = |name: &str, args: &str| {
+        Command::new(binary())
+            .args(["task", "run", entry.to_str().unwrap(), name, "--args", args])
+            .env("ZELYRA_DATABASE_MAIN_URL", &fixture.url)
+            .output()
+            .unwrap()
+    };
+    let issue = command("issue_feed_token", "[7,11]");
+    assert!(
+        issue.status.success(),
+        "{}",
+        String::from_utf8_lossy(&issue.stderr)
+    );
+    let (id, secret) = String::from_utf8_lossy(&issue.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<(i64, String)>(line).ok())
+        .find(|(id, secret)| *id > 0 && secret.len() == 72)
+        .unwrap();
+    let listed = command("list_feed_tokens", "[7]");
+    assert!(listed.status.success());
+    let text = String::from_utf8_lossy(&listed.stdout);
+    assert!(text.contains(&id.to_string()));
+    assert!(!text.contains(&secret));
+    let rows = fixture.query(
+        "SELECT token_hash FROM booking_feed_tokens WHERE tenant_id = 7 AND id = :id",
+        vec![("id".into(), QueryValue::Int(id))],
+    );
+    assert_ne!(rows.rows[0][0], secret);
+    for (tenant, expected) in [(9, "false"), (7, "true"), (7, "false")] {
+        let output = command("revoke_feed_token", &format!("[{tenant},{id}]"));
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains(expected));
+    }
+    assert_eq!(
+        fixture
+            .query(
+                "SELECT COUNT(*) FROM booking_feed_token_audit WHERE tenant_id = 7",
+                vec![]
+            )
+            .rows[0][0],
+        "2"
+    );
+    assert!(!command("issue_feed_token", "[7,99]").status.success());
+    let next = command("issue_feed_token", "[7,11]");
+    assert!(next.status.success());
+    let (other_id, _) = String::from_utf8_lossy(&next.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<(i64, String)>(line).ok())
+        .find(|(_, value)| value.len() == 72)
+        .unwrap();
+    fixture.apply("DELETE FROM booking_feed_token_audit WHERE action = 'revoked'; ALTER TABLE booking_feed_token_audit ADD CONSTRAINT reject_feed_revoke CHECK (action <> 'revoked');");
+    assert!(!command("revoke_feed_token", &format!("[7,{other_id}]"))
+        .status
+        .success());
+    let state = fixture.query(
+        "SELECT revoked FROM booking_feed_tokens WHERE tenant_id = 7 AND id = :id",
+        vec![("id".into(), QueryValue::Int(other_id))],
+    );
+    assert!(matches!(state.rows[0][0].as_str(), "0" | "false" | "f"));
+    fs::remove_dir_all(directory).unwrap();
 }

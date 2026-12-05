@@ -74,6 +74,25 @@ table booking_token_audit scoped by tenant_id: TenantId {
     created_at: Timestamp required default now
 }
 
+// Reusable read-only feed tokens remain valid until expiry or revocation.
+table booking_feed_tokens scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    room: booking_rooms required
+    token_hash: String(64) required unique
+    expires_at: Timestamp required
+    revoked: Bool required default false
+}
+
+table booking_feed_token_audit scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    token_hash: String(64) required
+    room_id: Id required
+    action: String(24) required
+    created_at: Timestamp required default now
+}
+
 table booking_events scoped by tenant_id: TenantId {
     id: Id primary auto
     tenant_id: TenantId required
@@ -160,6 +179,8 @@ struct RoomCapacity { capacity: Int time_zone: String dst_policy: String }
 struct BookingWindow { starts_at: Timestamp ends_at: Timestamp }
 struct BookingCapacityEvent { starts_at: Timestamp ends_at: Timestamp units: Int }
 struct BookingToken { room_id: Id expires_at: Timestamp consumed: Bool revoked: Bool }
+struct BookingFeedToken { room_id: Id expires_at: Timestamp revoked: Bool }
+struct BookingFeedTokenSummary { id: Id room_id: Id expires_at: Timestamp revoked: Bool }
 struct BookingTokenSummary { id: Id room_id: Id expires_at: Timestamp consumed: Bool revoked: Bool }
 
 // These are trusted-tenant building blocks, not public endpoints. Issuance
@@ -250,6 +271,98 @@ fn revoke_booking_token_by_id(tenant_id: TenantId, token_id: Id) -> Result<Bool,
         room_id = rows[0].room_id
         sql {
             INSERT INTO booking_token_audit (tenant_id, token_hash, room_id, action)
+            VALUES (:tenant_id, :token_hash, :room_id, 'revoked')
+        }
+        return Ok(true)
+    }
+}
+
+fn issue_feed_token(tenant_id: TenantId, room_id: Id) -> Result<String, String>
+    uses Random, Clock, Database(read: [booking_rooms]), Database(write: [booking_feed_tokens, booking_feed_token_audit])
+{
+    token = uuid_v4() + uuid_v4()
+    token_hash = hash_sha256(token)
+    issued_at = now()
+    mutable expires_at = issued_at
+    match timestamp_add_result(issued_at, duration_ms(900000)) {
+        Err(message) => { return Err(message) }
+        Ok(deadline) => { expires_at = deadline }
+    }
+    transaction {
+        rooms = sql_decode<Id[]>(sql<Int[]> {
+            SELECT id FROM booking_rooms WHERE tenant_id = :tenant_id AND id = :room_id AND enabled = true FOR UPDATE
+        })
+        if len(rooms) != 1 { return Err("The resource is unavailable") }
+        sql {
+            INSERT INTO booking_feed_tokens (tenant_id, room_id, token_hash, expires_at, revoked)
+            VALUES (:tenant_id, :room_id, :token_hash, :expires_at, false)
+        }
+        sql {
+            INSERT INTO booking_feed_token_audit (tenant_id, token_hash, room_id, action)
+            VALUES (:tenant_id, :token_hash, :room_id, 'issued')
+        }
+        return Ok(token)
+    }
+}
+
+fn revoke_feed_token(tenant_id: TenantId, token: String) -> Result<Bool, String>
+    uses Database(read: [booking_feed_tokens]), Database(write: [booking_feed_tokens, booking_feed_token_audit])
+{
+    if len(token) != 72 { return Err("Invalid feed token") }
+    token_hash = hash_sha256(token)
+    transaction {
+        rows = sql_decode<BookingFeedToken[]>(sql<Int[]> {
+            SELECT room_id, expires_at, revoked FROM booking_feed_tokens WHERE tenant_id = :tenant_id AND token_hash = :token_hash AND revoked = false FOR UPDATE
+        })
+        if len(rows) == 0 { return Ok(false) }
+        sql {
+            UPDATE booking_feed_tokens SET revoked = true WHERE tenant_id = :tenant_id AND token_hash = :token_hash AND revoked = false
+        }
+        room_id = rows[0].room_id
+        sql {
+            INSERT INTO booking_feed_token_audit (tenant_id, token_hash, room_id, action)
+            VALUES (:tenant_id, :token_hash, :room_id, 'revoked')
+        }
+        return Ok(true)
+    }
+}
+
+fn list_feed_tokens(tenant_id: TenantId) -> BookingFeedTokenSummary[]
+    uses Database(read: [booking_feed_tokens])
+{
+    return sql_decode<BookingFeedTokenSummary[]>(sql<Int[]> {
+        SELECT id, room_id, expires_at, revoked FROM booking_feed_tokens
+        WHERE tenant_id = :tenant_id ORDER BY id DESC LIMIT 200
+    })
+}
+
+fn issued_feed_token_id(tenant_id: TenantId, token_hash: String) -> Id
+    uses Database(read: [booking_feed_tokens])
+{
+    return sql_decode<Id>(sql<Int> {
+        SELECT id FROM booking_feed_tokens WHERE tenant_id = :tenant_id AND token_hash = :token_hash
+    })
+}
+
+fn revoke_feed_token_by_id(tenant_id: TenantId, token_id: Id) -> Result<Bool, String>
+    uses Database(read: [booking_feed_tokens]), Database(write: [booking_feed_tokens, booking_feed_token_audit])
+{
+    transaction {
+        rows = sql_decode<BookingFeedTokenSummary[]>(sql<Int[]> {
+            SELECT id, room_id, expires_at, revoked FROM booking_feed_tokens
+            WHERE tenant_id = :tenant_id AND id = :token_id FOR UPDATE
+        })
+        if len(rows) == 0 { return Ok(false) }
+        if rows[0].revoked { return Ok(false) }
+        token_hash = sql_decode<String>(sql<Int> {
+            SELECT token_hash FROM booking_feed_tokens WHERE tenant_id = :tenant_id AND id = :token_id
+        })
+        sql {
+            UPDATE booking_feed_tokens SET revoked = true WHERE tenant_id = :tenant_id AND id = :token_id AND revoked = false
+        }
+        room_id = rows[0].room_id
+        sql {
+            INSERT INTO booking_feed_token_audit (tenant_id, token_hash, room_id, action)
             VALUES (:tenant_id, :token_hash, :room_id, 'revoked')
         }
         return Ok(true)
@@ -1075,6 +1188,9 @@ command prepare_demo { handler: prepare_demo_cli }
 command issue_token { handler: issue_booking_token_cli }
 command list_tokens { handler: list_booking_tokens_cli }
 command revoke_token { handler: revoke_booking_token_cli }
+command issue_feed_token { handler: issue_feed_token_cli }
+command list_feed_tokens { handler: list_feed_tokens_cli }
+command revoke_feed_token { handler: revoke_feed_token_cli }
 command issue_cancel_token { handler: issue_cancel_token_cli }
 command list_cancel_tokens { handler: list_cancel_tokens_cli }
 command revoke_cancel_token { handler: revoke_cancel_token_cli }
@@ -1143,6 +1259,37 @@ fn revoke_booking_token_cli(tenant_number: Int, token_number: Int)
     tenant_id = json_decode<TenantId>(json_encode(tenant_number))
     token_id = json_decode<Id>(json_encode(token_number))
     result = revoke_booking_token_by_id(tenant_id, token_id)
+    assert_ok(result)
+    print(json_encode(result))
+}
+
+fn issue_feed_token_cli(tenant_number: Int, room_number: Int)
+    uses Random, Clock, Database(read: [booking_rooms, booking_feed_tokens]), Database(write: [booking_feed_tokens, booking_feed_token_audit])
+{
+    tenant_id = json_decode<TenantId>(json_encode(tenant_number))
+    room_id = json_decode<Id>(json_encode(room_number))
+    result = issue_feed_token(tenant_id, room_id)
+    match result {
+        Err(message) => { assert(false, message) }
+        Ok(token) => {
+            token_hash = hash_sha256(token)
+            token_id = issued_feed_token_id(tenant_id, token_hash)
+            print(json_encode((token_id, token)))
+        }
+    }
+}
+
+fn list_feed_tokens_cli(tenant_number: Int) uses Database(read: [booking_feed_tokens]) {
+    tenant_id = json_decode<TenantId>(json_encode(tenant_number))
+    print(json_encode(list_feed_tokens(tenant_id)))
+}
+
+fn revoke_feed_token_cli(tenant_number: Int, token_number: Int)
+    uses Database(read: [booking_feed_tokens]), Database(write: [booking_feed_tokens, booking_feed_token_audit])
+{
+    tenant_id = json_decode<TenantId>(json_encode(tenant_number))
+    token_id = json_decode<Id>(json_encode(token_number))
+    result = revoke_feed_token_by_id(tenant_id, token_id)
     assert_ok(result)
     print(json_encode(result))
 }

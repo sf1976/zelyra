@@ -2998,3 +2998,7 @@ Ein unabhängig aktivierbarer öffentlicher Endpunkt erlaubt zeitliche Umbuchung
 auf die im Einmal-Token gebundene Ressource; Mandanten-, Buchungs- und
 Ressourcen-IDs werden serverseitig ermittelt. Öffentliche Feed-Links und die
 vollständige Anbietersynchronisierung bleiben offen.
+
+Feed-Token-Betreiberbausteine geben ressourcengebundene Tokens mit
+Hashspeicherung, 15 Minuten Ablauf und auditiertem Widerruf aus; ein öffentlicher
+Feed-Endpunkt bleibt offen.

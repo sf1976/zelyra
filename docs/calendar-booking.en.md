@@ -249,6 +249,18 @@ commands do not authenticate the operator, and the audit does not identify one.
 MariaDB/PostgreSQL dispatch tests cover forged resource IDs, parallel use and
 audit rollback; real-server tests cover operator issuance and redemption.
 
+The example also provides `issue_feed_token`, `list_feed_tokens` and
+`revoke_feed_token` operator tasks. They issue resource-bound, reusable bearer
+tokens that expire after 15 minutes or revocation; storage contains only a
+SHA-256 hash. Use the same `[tenant_id, room_id]`, `[tenant_id]` and
+`[tenant_id, token_id]` task arguments as booking tokens. Issuance prints
+`[token_id, bearer_token]`; protect stdout and transmit the bearer privately.
+Listing returns at most 200 recent entries without bearer values or hashes;
+revocation uses the ID. The local CLI does not authenticate the operator and
+the audit does not identify one. Audit failure rolls back issuance or
+revocation. The token table grants no booking or management access by itself;
+a public feed endpoint is not yet implemented.
+
 ## Boundaries
 
 The example's trusted-tenant token functions use two cryptographically random
