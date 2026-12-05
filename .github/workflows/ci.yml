@@ -451,6 +451,8 @@ jobs:
             ZELYRA_TEST_DATABASE_URL="$zelyra_calendar_test_url" \
               cargo test --locked -p zelyra-cli --test calendar_booking cancel_tokens_are_tenant_bound_single_use_and_transactional -- --ignored --exact
             ZELYRA_TEST_DATABASE_URL="$zelyra_calendar_test_url" \
+              cargo test --locked -p zelyra-cli --test calendar_booking reschedule_tokens_are_tenant_bound_single_use_and_transactional -- --ignored --exact
+            ZELYRA_TEST_DATABASE_URL="$zelyra_calendar_test_url" \
               cargo test --locked -p zelyra-cli --bin zelyra calendar_public_booking::tests::public_booking_resolves_tenant_and_commits_token_booking_and_audit_atomically -- --ignored --exact
             ZELYRA_TEST_DATABASE_URL="$zelyra_calendar_test_url" \
               cargo test --locked -p zelyra-cli --test calendar_booking public_booking_runs_through_cli_server_and_project_env -- --ignored --exact

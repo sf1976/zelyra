@@ -208,6 +208,15 @@ den Betreiber nicht und das Audit nennt ihn nicht. Live-Tests prüfen
 Mandantenfälschung, parallele Einlösung und Auditfehler auf MariaDB und
 PostgreSQL. Öffentliche Umbuchungs- und Feed-Tokens fehlen weiterhin.
 
+Das Beispiel bietet zusätzlich die Funktionen `issue_reschedule_token`,
+`reschedule_with_token` und `revoke_reschedule_token` für geprüfte Mandanten.
+Jedes Token bindet eine Buchung, wird als SHA-256-Hash gespeichert, läuft nach
+15 Minuten ab und wird höchstens einmal gemeinsam mit der geprüften Umbuchung,
+Outbox und Audit verbraucht. Ein nicht verfügbares Ziel oder Auditfehler rollt
+den Tokenverbrauch zurück. Der Aufrufer muss Betreiberrechte und geprüften
+Mandanten erzwingen; das Audit nennt keinen Betreiber. Ein öffentlicher
+Umbuchungsendpunkt und Betreiberbefehle fehlen weiterhin.
+
 ## Grenzen
 
 Die Token-Funktionen des Beispiels binden ein aus zwei kryptografisch zufälligen
@@ -228,7 +237,7 @@ Stornotoken bindet genau eine Buchung, läuft nach 15 Minuten ab und wird nur al
 SHA-256-Hash gespeichert. Verbrauch, Stornierung, Outbox und Audit erfolgen
 atomar; ein Fehler rollt die Transaktion zurück. Der Aufrufer muss
 Betreiberrechte und einen geprüften Mandanten durchsetzen; das Audit nennt
-keinen Betreiber. Ein Umbuchungstoken ist damit nicht enthalten. Rohe Tokens sind geheim und gehören weder in
+keinen Betreiber. Separate Umbuchungstokens sind oben beschrieben. Rohe Tokens sind geheim und gehören weder in
 Kommandoargumente noch in URLs oder Logs. Betreiberbefehle `issue_cancel_token`
 mit `[tenant_id, booking_id]`, `list_cancel_tokens` mit `[tenant_id]` und
 `revoke_cancel_token` mit `[tenant_id, token_id]` unterstützen Ausgabe und

@@ -2863,3 +2863,6 @@ mock-host coverage. It is not yet a complete synchronized, audited worker.
 An independently enabled public cancellation endpoint resolves one booking from a
 single-use token and commits cancellation, token use and audit together. Public
 rescheduling and feed links remain open.
+
+Trusted-tenant rescheduling tokens bind one booking and commit token consumption
+with the checked reschedule, audit and outbox. Public rescheduling remains open.

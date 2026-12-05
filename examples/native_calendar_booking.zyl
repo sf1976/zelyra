@@ -121,7 +121,29 @@ table booking_cancel_token_audit scoped by tenant_id: TenantId {
     created_at: Timestamp required default now
 }
 
+// Management tokens authorize a single rescheduling of one confirmed booking.
+// This table is deliberately separate from resource-scoped booking tokens.
+table booking_reschedule_tokens scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    booking: booking_events required
+    token_hash: String(64) required unique
+    expires_at: Timestamp required
+    consumed: Bool required default false
+    revoked: Bool required default false
+}
+
+table booking_reschedule_token_audit scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    token_hash: String(64) required
+    booking_id: Id required
+    action: String(24) required
+    created_at: Timestamp required default now
+}
+
 struct BookingCancelToken { booking_id: Id expires_at: Timestamp consumed: Bool revoked: Bool }
+struct BookingRescheduleToken { booking_id: Id expires_at: Timestamp consumed: Bool revoked: Bool }
 struct BookingCancelTokenSummary { id: Id booking_id: Id expires_at: Timestamp consumed: Bool revoked: Bool }
 
 struct PriorBooking { id: Id request_hash: String }
@@ -870,6 +892,99 @@ fn reschedule_booking(tenant_id: TenantId, booking_id: Id, target_room_id: Id,
         }
         customer_email = current[0].customer_email
         mail_queue(customer_email, "Booking updated", "Your room booking time or resource has changed.")
+        return Ok(true)
+    }
+}
+
+fn issue_reschedule_token(tenant_id: TenantId, booking_id: Id) -> Result<String, String>
+    uses Random, Clock, Database(read: [booking_events]),
+         Database(write: [booking_reschedule_tokens, booking_reschedule_token_audit])
+{
+    token = uuid_v4() + uuid_v4()
+    token_hash = hash_sha256(token)
+    mutable expires_at = now()
+    match timestamp_add_result(expires_at, duration_ms(900000)) {
+        Err(message) => { return Err(message) }
+        Ok(deadline) => { expires_at = deadline }
+    }
+    transaction {
+        rows = sql_decode<BookingStatus[]>(sql<Int[]> {
+            SELECT status FROM booking_events WHERE tenant_id = :tenant_id AND id = :booking_id FOR UPDATE
+        })
+        if len(rows) != 1 || rows[0].status != "Confirmed" { return Err("The booking is unavailable") }
+        sql {
+            INSERT INTO booking_reschedule_tokens (tenant_id, booking_id, token_hash, expires_at, consumed, revoked)
+            VALUES (:tenant_id, :booking_id, :token_hash, :expires_at, false, false)
+        }
+        sql {
+            INSERT INTO booking_reschedule_token_audit (tenant_id, booking_id, token_hash, action)
+            VALUES (:tenant_id, :booking_id, :token_hash, 'issued')
+        }
+        return Ok(token)
+    }
+}
+
+// This composition serializes token consumption with the same checked booking
+// and resource locks used by operator rescheduling. Callers must verify tenant.
+fn reschedule_with_token(tenant_id: TenantId, token: String, target_room_id: Id,
+                         starts_at: Timestamp, ends_at: Timestamp) -> Result<Bool, String>
+    uses Clock, Database(read: [booking_reschedule_tokens, booking_rooms, booking_windows,
+                               booking_weekly_rules, booking_date_exceptions, booking_date_exception_windows, booking_events]),
+         Database(write: [booking_reschedule_tokens, booking_reschedule_token_audit, booking_events, _zelyra_outbox]), Email
+{
+    if len(token) != 72 { return Err("Invalid rescheduling token") }
+    token_hash = hash_sha256(token)
+    transaction {
+        rows = sql_decode<BookingRescheduleToken[]>(sql<Int[]> {
+            SELECT booking_id, expires_at, consumed, revoked FROM booking_reschedule_tokens
+            WHERE tenant_id = :tenant_id AND token_hash = :token_hash FOR UPDATE
+        })
+        if len(rows) != 1 { return Err("Invalid rescheduling token") }
+        if rows[0].consumed || rows[0].revoked || rows[0].expires_at <= now() {
+            return Err("Invalid rescheduling token")
+        }
+        booking_id = rows[0].booking_id
+        result = reschedule_booking(tenant_id, booking_id, target_room_id, starts_at, ends_at)
+        match result {
+            Err(message) => { return Err(message) }
+            Ok(changed) => {
+                if !changed { return Err("The booking was not changed") }
+                if rows[0].expires_at <= now() { return Err("Invalid rescheduling token") }
+                sql {
+                    UPDATE booking_reschedule_tokens SET consumed = true
+                    WHERE tenant_id = :tenant_id AND token_hash = :token_hash AND consumed = false AND revoked = false
+                }
+                sql {
+                    INSERT INTO booking_reschedule_token_audit (tenant_id, booking_id, token_hash, action)
+                    VALUES (:tenant_id, :booking_id, :token_hash, 'consumed')
+                }
+                return Ok(true)
+            }
+        }
+    }
+}
+
+fn revoke_reschedule_token(tenant_id: TenantId, token: String) -> Result<Bool, String>
+    uses Database(read: [booking_reschedule_tokens]), Database(write: [booking_reschedule_tokens, booking_reschedule_token_audit])
+{
+    if len(token) != 72 { return Err("Invalid rescheduling token") }
+    token_hash = hash_sha256(token)
+    transaction {
+        rows = sql_decode<BookingRescheduleToken[]>(sql<Int[]> {
+            SELECT booking_id, expires_at, consumed, revoked FROM booking_reschedule_tokens
+            WHERE tenant_id = :tenant_id AND token_hash = :token_hash FOR UPDATE
+        })
+        if len(rows) != 1 { return Ok(false) }
+        if rows[0].consumed || rows[0].revoked { return Ok(false) }
+        booking_id = rows[0].booking_id
+        sql {
+            UPDATE booking_reschedule_tokens SET revoked = true
+            WHERE tenant_id = :tenant_id AND token_hash = :token_hash AND consumed = false AND revoked = false
+        }
+        sql {
+            INSERT INTO booking_reschedule_token_audit (tenant_id, booking_id, token_hash, action)
+            VALUES (:tenant_id, :booking_id, :token_hash, 'revoked')
+        }
         return Ok(true)
     }
 }

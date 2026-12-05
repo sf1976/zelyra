@@ -208,6 +208,15 @@ not authentication, and the audit does not identify an operator. Live tests
 cover tenant forgery, simultaneous redemption and audit failure on MariaDB and
 PostgreSQL. Public rescheduling and feed tokens remain unavailable.
 
+The example also exposes trusted-tenant `issue_reschedule_token`,
+`reschedule_with_token`, and `revoke_reschedule_token` functions. Each token is
+bound to one booking, stored as a SHA-256 hash, expires after 15 minutes and is
+consumed at most once in the same transaction as the checked reschedule, outbox
+and audit. An unavailable target or audit failure rolls back token consumption.
+The caller must enforce operator permissions and provide the verified tenant;
+the audit does not identify an operator. This building block does not yet expose
+a public rescheduling endpoint or operator commands.
+
 ## Boundaries
 
 The example's trusted-tenant token functions use two cryptographically random
@@ -227,7 +236,7 @@ tokens bind one booking, expire after 15 minutes, store only a SHA-256 hash,
 and are consumed atomically with the cancellation, outbox, and audit. Failed
 cancellation or audit rolls back the transaction. The caller must enforce
 operator authorization and provide a verified tenant; the audit does not
-identify the operator. These functions do not provide a rescheduling token. Raw tokens are secrets and must not be put in
+identify the operator. Separate rescheduling tokens are described above. Raw tokens are secrets and must not be put in
 command arguments, URLs, or logs. Operator commands `issue_cancel_token`
 with `[tenant_id, booking_id]`, `list_cancel_tokens` with `[tenant_id]`, and
 `revoke_cancel_token` with `[tenant_id, token_id]` support issuance and
