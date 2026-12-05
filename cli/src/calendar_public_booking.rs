@@ -1675,7 +1675,7 @@ mod tests {
                 zelyra_database::apply_mariadb(&url, sql).unwrap()
             }
         };
-        let cleanup = "DROP TABLE IF EXISTS booking_date_exception_windows; DROP TABLE IF EXISTS booking_date_exceptions; DROP TABLE IF EXISTS booking_weekly_rules; DROP TABLE IF EXISTS booking_token_audit; DROP TABLE IF EXISTS booking_tokens; DROP TABLE IF EXISTS booking_cancel_token_audit; DROP TABLE IF EXISTS booking_cancel_tokens; DROP TABLE IF EXISTS booking_reschedule_token_audit; DROP TABLE IF EXISTS booking_reschedule_tokens; DROP TABLE IF EXISTS booking_feed_token_audit; DROP TABLE IF EXISTS booking_feed_tokens; DROP TABLE IF EXISTS booking_events; DROP TABLE IF EXISTS booking_windows; DROP TABLE IF EXISTS booking_rooms;";
+        let cleanup = "DROP TABLE IF EXISTS booking_schedule_audit; DROP TABLE IF EXISTS booking_date_exception_windows; DROP TABLE IF EXISTS booking_date_exceptions; DROP TABLE IF EXISTS booking_weekly_rules; DROP TABLE IF EXISTS booking_token_admin_audit; DROP TABLE IF EXISTS booking_feed_token_admin_audit; DROP TABLE IF EXISTS booking_cancel_token_admin_audit; DROP TABLE IF EXISTS booking_reschedule_token_admin_audit; DROP TABLE IF EXISTS booking_token_audit; DROP TABLE IF EXISTS booking_tokens; DROP TABLE IF EXISTS booking_cancel_token_audit; DROP TABLE IF EXISTS booking_cancel_tokens; DROP TABLE IF EXISTS booking_reschedule_token_audit; DROP TABLE IF EXISTS booking_reschedule_tokens; DROP TABLE IF EXISTS booking_feed_token_audit; DROP TABLE IF EXISTS booking_feed_tokens; DROP TABLE IF EXISTS booking_events; DROP TABLE IF EXISTS booking_windows; DROP TABLE IF EXISTS booking_rooms;";
         apply(cleanup);
         zelyra_database::outbox::ensure_outbox(&url).unwrap();
         apply(
