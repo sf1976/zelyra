@@ -122,10 +122,6 @@ pub fn write_event(
     }
     let start = start.to_rfc3339_opts(SecondsFormat::Millis, true);
     let end = end.to_rfc3339_opts(SecondsFormat::Millis, true);
-    if provider == CalendarProvider::Microsoft && matches!(operation, CalendarWrite::Update { .. })
-    {
-        return Err("Microsoft calendar updates require verified conditional-write support");
-    }
     let mut url = url::Url::parse(base).map_err(|_| "calendar provider URL is invalid")?;
     {
         let mut path = url
@@ -378,12 +374,12 @@ mod tests {
     }
 
     #[test]
-    fn microsoft_create_uses_stable_transaction_id_and_update_fails_closed() {
+    fn microsoft_create_and_conditional_update_use_stable_versioned_requests() {
         let host = MockHost::default();
         *host.response.lock().unwrap() =
             response(201, r#"{"id":"graph-event","@odata.etag":"W/\"v1\""}"#);
         let policy = network("graph.microsoft.com");
-        assert!(matches!(
+        assert_eq!(
             write_event(
                 CalendarProvider::Microsoft,
                 &event(),
@@ -392,27 +388,67 @@ mod tests {
                 true,
                 &policy,
                 &host
-            ),
-            Ok(CalendarWriteOutcome::Applied { .. })
-        ));
-        assert!(write_event(
-            CalendarProvider::Microsoft,
-            &event(),
-            CalendarWrite::Update {
-                remote_id: "a/b",
-                etag: "W/\"v1\""
-            },
-            "secret",
-            true,
-            &policy,
-            &host
-        )
-        .is_err());
+            )
+            .unwrap(),
+            CalendarWriteOutcome::Applied {
+                remote_id: "graph-event".into(),
+                etag: Some("W/\"v1\"".into()),
+            }
+        );
+        *host.response.lock().unwrap() =
+            response(200, r#"{"id":"graph-event","@odata.etag":"W/\"v2\""}"#);
+        assert_eq!(
+            write_event(
+                CalendarProvider::Microsoft,
+                &event(),
+                CalendarWrite::Update {
+                    remote_id: "graph-event",
+                    etag: "W/\"v1\""
+                },
+                "secret",
+                true,
+                &policy,
+                &host
+            )
+            .unwrap(),
+            CalendarWriteOutcome::Applied {
+                remote_id: "graph-event".into(),
+                etag: Some("W/\"v2\"".into()),
+            }
+        );
+        *host.response.lock().unwrap() = response(412, "ignored");
+        assert_eq!(
+            write_event(
+                CalendarProvider::Microsoft,
+                &event(),
+                CalendarWrite::Update {
+                    remote_id: "graph-event",
+                    etag: "W/\"v2\""
+                },
+                "secret",
+                true,
+                &policy,
+                &host
+            )
+            .unwrap(),
+            CalendarWriteOutcome::Conflict
+        );
         let requests = host.requests.lock().unwrap();
         let body: serde_json::Value = serde_json::from_slice(&requests[0].3).unwrap();
         assert_eq!(body["transactionId"].as_str().unwrap().len(), 36);
         assert_eq!(body["start"]["timeZone"], "UTC");
-        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[1].0, "PATCH");
+        assert!(requests[1].1.ends_with("/events/graph-event"));
+        assert!(requests[1]
+            .2
+            .iter()
+            .any(|(key, value)| key == "if-match" && value == "W/\"v1\""));
+        assert!(requests[1]
+            .2
+            .iter()
+            .any(|(key, value)| key == "prefer" && value == "IdType=\"ImmutableId\""));
+        assert_eq!(requests[2].0, "PATCH");
+        assert_eq!(requests.len(), 3);
     }
 
     #[test]

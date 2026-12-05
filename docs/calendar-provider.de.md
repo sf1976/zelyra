@@ -19,8 +19,10 @@ einhalten. Der Aufruf überträgt Termininhalt an den gewählten Anbieter und
 Google-Anlage nutzt eine stabile Kennung aus Mandant, Kalender und lokaler ID.
 Google-Änderungen verlangen ein konkretes ETag in `If-Match`; ein Platzhalter
 wird abgelehnt. Microsoft-Anlage verwendet eine stabile `transactionId` und
-fordert unveränderliche IDs an. Microsoft-Änderungen bleiben deaktiviert, bis
-bedingte Terminänderungen verifiziert sind. Siehe die Anbieter-Dokumentation zu
+fordert unveränderliche IDs an. Microsoft-Änderungen verlangen eine konkrete
+Termin-ID und ein ETag in `If-Match`; Platzhalter werden abgelehnt. Mock-Tests
+prüfen erfolgreiche Änderungen und Konflikte mit veralteten Versionen. Siehe
+die Anbieter-Dokumentation zu
 [Google-Anlage](https://developers.google.com/workspace/calendar/api/v3/reference/events/insert),
 [bedingten Google-Änderungen](https://developers.google.com/workspace/calendar/api/guides/version-resources)
 und [Microsoft-Terminen](https://learn.microsoft.com/en-us/graph/api/resources/event?view=graph-rest-1.0).
@@ -33,9 +35,9 @@ oder unerwarteten IDs: Vor einem Retry muss der Anbieterzustand abgeglichen
 werden. Zuordnung, Status, Audit und Wiederholungsentscheidung muss der
 Aufrufer separat speichern; ein Fehler beweist keine ausgebliebene Änderung.
 
-Mock-Host-Tests prüfen Anfragen, Netzwerkpolicy, bedingte Google-Änderungen,
-Konflikte, mandanten-/kalendergebundene Kennungen und unklare Antworten. Es
-wurde kein echtes Google- oder Microsoft-Konto verwendet. Automatische
-Synchronisierung, persistenter Abgleich/Retry/Audit und Microsoft-Änderungen
+Mock-Host-Tests prüfen Anfragen, Netzwerkpolicy, bedingte Google- und
+Microsoft-Änderungen, Konflikte, mandanten-/kalendergebundene Kennungen und
+unklare Antworten. Es wurde kein echtes Google- oder Microsoft-Konto verwendet.
+Automatische Synchronisierung, Abgleich und persistente Retries samt Audit
 bleiben offen. Öffentliche Kalender-Tokenendpunkte sind vom Provideradapter
 getrennt und in der [Buchungsanleitung](calendar-booking.de.md) beschrieben.

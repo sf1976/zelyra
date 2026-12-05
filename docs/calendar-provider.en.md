@@ -18,8 +18,9 @@ provider; this operation never changes local bookings.
 Google event creation uses a stable tenant-, calendar-, and local-ID-derived
 identifier. Google updates require a concrete ETag in `If-Match`; wildcard
 updates are rejected. Microsoft creation uses a stable `transactionId` and
-requests immutable IDs. Microsoft updates are disabled until conditional event
-updates have been verified. See the [Google insert](https://developers.google.com/workspace/calendar/api/v3/reference/events/insert),
+requests immutable IDs. Microsoft updates require a concrete event ID and ETag
+in `If-Match`; wildcard updates are rejected. Mock tests check successful
+updates and stale-version conflicts. See the [Google insert](https://developers.google.com/workspace/calendar/api/v3/reference/events/insert),
 [Google conditional modification](https://developers.google.com/workspace/calendar/api/guides/version-resources),
 and [Microsoft event](https://learn.microsoft.com/en-us/graph/api/resources/event?view=graph-rest-1.0)
 documentation for provider behavior.
@@ -33,8 +34,8 @@ caller must persist mapping, status, audit, and retry decisions separately and
 must not assume a failed request had no effect.
 
 Mock-host tests cover request construction, network policy, conditional Google
-updates, provider conflicts, tenant/calendar-scoped identifiers, and ambiguous
-responses. No live Google or Microsoft account was exercised. Automatic
-synchronization, reconciliation, persistent retries and audit, and Microsoft
-updates remain open release work. Public calendar token endpoints are separate
+and Microsoft updates, provider conflicts, tenant/calendar-scoped identifiers,
+and ambiguous responses. No live Google or Microsoft account was exercised.
+Automatic synchronization, reconciliation, and persistent retries and audit
+remain open release work. Public calendar token endpoints are separate
 from this provider adapter and are described in the [booking guide](calendar-booking.en.md).
