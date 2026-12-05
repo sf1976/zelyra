@@ -261,6 +261,7 @@ transactionally and queues one generic update email; a same-target retry does
 not duplicate it. Reminder queueing is transactional and idempotent, but uses a
 generic default message and requires an external scheduler.
 The platform has a tenant-authorized native calendar view. The optional route
-provides public booking but no public management or provider synchronization.
+provides public booking and cancellation; public rescheduling and complete
+provider synchronization remain open.
 Schedule management UI/API, broader browser acceptance, and upgrade review also
 remain release-gate requirements.

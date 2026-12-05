@@ -276,8 +276,8 @@ Ressourcen prüfen Kapazität und Verfügbarkeit atomar und senden eine generisc
 Aktualisierungs-Mail. Erinnerungen sind je Buchung idempotent, verwenden aber
 einen generischen Text und benötigen einen externen Scheduler. Wochenregeln und
 Datums-Ausnahmen werden im Beispiel persistiert und angewendet. Weiterhin fehlen
-Verwaltungs-UI/API für Pläne, eigene Vorlagen, öffentliche Verwaltungs-Tokens
-und die Synchronisierung mit externen Anbietern. Die optionale Route erlaubt
-öffentliche Buchungen. Die
+Verwaltungs-UI/API für Pläne, eigene Vorlagen, öffentliche Umbuchungstokens
+und die vollständige Synchronisierung mit externen Anbietern. Die optionalen
+Routen erlauben öffentliche Buchungen und Stornierungen. Die
 Plattform bietet eine mandantenautorisierte native Kalenderansicht. Die offenen
 Punkte bleiben zusammen mit breiter Browser- und Upgrade-Abnahme Release-Gates.

@@ -2951,7 +2951,7 @@ lokaler TLS-SMTP-Sink mit `.ics`-Anhang, grafische Verwaltungsansicht
 **1.9.7 Kalenderkorrekturen:** Das Buchungsbeispiel bindet die Kundenadresse an
 den Idempotenz-Hash. Monatszahlen verwenden die deklarierten belegenden Zustände;
 Ereignisse über Tagesgrenzen zeigen Datumsangaben. Bestehende Beispiel-Hashes
-erfordern eine Upgrade-Betrachtung; öffentliche Verwaltungstokens, Anbietersynchronisierung und
+erfordern eine Upgrade-Betrachtung; öffentliche Umbuchungstokens, Anbietersynchronisierung und
 Browserabnahme bleiben offen.
 
 Das Kalenderbeispiel akzeptiert über `queue_booking_reminders_with_message`
