@@ -2986,5 +2986,6 @@ aus einem einmaligen Token auf und committet Stornierung, Tokenverbrauch und
 Audit gemeinsam. Öffentliche Umbuchungs- und Feed-Links bleiben offen.
 
 Umbuchungstokens für geprüfte Mandanten binden eine Buchung und verbrauchen das
-Token gemeinsam mit geprüfter Umbuchung, Audit und Outbox. Öffentliche
-Umbuchung bleibt offen.
+Token gemeinsam mit geprüfter Umbuchung, Audit und Outbox. Lokale Befehle
+geben Tokens aus, listen sie auf und widerrufen sie; öffentliche Umbuchung
+bleibt offen.

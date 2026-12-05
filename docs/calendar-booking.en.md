@@ -214,8 +214,13 @@ bound to one booking, stored as a SHA-256 hash, expires after 15 minutes and is
 consumed at most once in the same transaction as the checked reschedule, outbox
 and audit. An unavailable target or audit failure rolls back token consumption.
 The caller must enforce operator permissions and provide the verified tenant;
-the audit does not identify an operator. This building block does not yet expose
-a public rescheduling endpoint or operator commands.
+the audit does not identify an operator. The operator commands `issue_reschedule_token [tenant_id, booking_id]`,
+`list_reschedule_tokens [tenant_id]` and `revoke_reschedule_token [tenant_id,
+token_id]` use the same `task run ... --args` syntax as cancellation. Issuance
+prints `[token_id, bearer_token]`; protect stdout and transmit the bearer only
+privately. Listing returns at most 200 recent entries without bearer values or
+hashes, and revocation uses the ID. Local commands do not authenticate the
+operator. A public rescheduling endpoint remains open.
 
 ## Boundaries
 

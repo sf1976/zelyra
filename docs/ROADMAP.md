@@ -2865,4 +2865,5 @@ single-use token and commits cancellation, token use and audit together. Public
 rescheduling and feed links remain open.
 
 Trusted-tenant rescheduling tokens bind one booking and commit token consumption
-with the checked reschedule, audit and outbox. Public rescheduling remains open.
+with the checked reschedule, audit and outbox. Local operator commands can issue,
+list and revoke tokens; public rescheduling remains open.

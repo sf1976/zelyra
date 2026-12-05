@@ -214,8 +214,14 @@ Jedes Token bindet eine Buchung, wird als SHA-256-Hash gespeichert, läuft nach
 15 Minuten ab und wird höchstens einmal gemeinsam mit der geprüften Umbuchung,
 Outbox und Audit verbraucht. Ein nicht verfügbares Ziel oder Auditfehler rollt
 den Tokenverbrauch zurück. Der Aufrufer muss Betreiberrechte und geprüften
-Mandanten erzwingen; das Audit nennt keinen Betreiber. Ein öffentlicher
-Umbuchungsendpunkt und Betreiberbefehle fehlen weiterhin.
+Mandanten erzwingen; das Audit nennt keinen Betreiber. Die Betreiberbefehle `issue_reschedule_token [tenant_id, booking_id]`,
+`list_reschedule_tokens [tenant_id]` und `revoke_reschedule_token [tenant_id,
+token_id]` verwenden dieselbe `task run ... --args`-Syntax wie bei der
+Stornierung. Die Ausgabe enthält `[token_id, bearer_token]`; stdout ist zu
+schützen und der Bearer nur vertraulich zu übertragen. Die Liste zeigt maximal
+200 aktuelle Einträge ohne Bearer-Werte oder Hashes; der Widerruf nutzt die ID.
+Lokale Befehle authentifizieren den Betreiber nicht. Ein öffentlicher
+Umbuchungsendpunkt fehlt weiterhin.
 
 ## Grenzen
 
