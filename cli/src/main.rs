@@ -58,6 +58,7 @@ mod account_cli;
 mod architecture;
 mod auth_permission_schema;
 mod auth_reset_limits;
+mod calendar_admin;
 mod calendar_public_booking;
 mod calendar_views;
 mod canonical_templates;
@@ -8858,6 +8859,25 @@ fn validate_project_features(path: &str, program: &zelyra_ast::Program) -> Resul
         );
         return Err(());
     }
+    if calendar_admin::compatible_program(program)
+        && !program.auth.is_empty()
+        && [
+            calendar_admin::MANAGE_UI_PATH,
+            calendar_admin::MANAGE_UI_SCRIPT_PATH,
+            calendar_admin::MANAGE_SCHEDULE_PATH,
+        ]
+        .iter()
+        .any(|reserved| project_uses_reserved_route(program, reserved))
+    {
+        diagnostic(
+            path,
+            "E-CALENDAR-006",
+            "route conflicts with authenticated calendar schedule administration",
+            1,
+            1,
+        );
+        return Err(());
+    }
     let web_used = !program.pages.is_empty()
         || !program.forms.is_empty()
         || !program.tableviews.is_empty()
@@ -14584,6 +14604,13 @@ fn generated_api_routes(
     {
         routes.push(route);
     }
+    routes.extend(calendar_admin::routes(
+        program,
+        auth_route,
+        database_url.clone(),
+        capability_grants,
+        runtime_policy,
+    ));
     if let Some(route) =
         mail_overview::retry_api_route(program, auth_route, database_url.clone(), capability_grants)
     {

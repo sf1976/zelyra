@@ -4406,6 +4406,49 @@ fn project_routes_cannot_shadow_public_calendar_action_page() {
 }
 
 #[test]
+fn project_routes_cannot_shadow_calendar_schedule_administration() {
+    let direct = parse(
+        &lex(r#"page "/__zelyra/calendar/manage" { html { <main>Project page</main> } }"#).unwrap(),
+    )
+    .unwrap();
+    let wildcard = parse(
+        &lex(r#"api POST "/__zelyra/calendar/manage/{resource}" { output String }"#).unwrap(),
+    )
+    .unwrap();
+    let direct_script = parse(
+        &lex(r#"page "/__zelyra/calendar/manage.js" { html { <main>Project page</main> } }"#)
+            .unwrap(),
+    )
+    .unwrap();
+    let direct_schedule =
+        parse(&lex(r#"api GET "/__zelyra/calendar/manage/schedule" { output String }"#).unwrap())
+            .unwrap();
+    let unrelated =
+        parse(&lex(r#"page "/calendar/manage" { html { <main>Calendar</main> } }"#).unwrap())
+            .unwrap();
+    assert!(project_uses_reserved_route(
+        &direct,
+        calendar_admin::MANAGE_UI_PATH
+    ));
+    assert!(project_uses_reserved_route(
+        &direct_script,
+        calendar_admin::MANAGE_UI_SCRIPT_PATH
+    ));
+    assert!(project_uses_reserved_route(
+        &direct_schedule,
+        calendar_admin::MANAGE_SCHEDULE_PATH
+    ));
+    for path in [
+        calendar_admin::MANAGE_UI_PATH,
+        calendar_admin::MANAGE_UI_SCRIPT_PATH,
+        calendar_admin::MANAGE_SCHEDULE_PATH,
+    ] {
+        assert!(project_uses_reserved_route(&wildcard, path));
+        assert!(!project_uses_reserved_route(&unrelated, path));
+    }
+}
+
+#[test]
 fn project_routes_cannot_shadow_builtin_health_or_metrics_endpoints() {
     let direct = parse(
         &lex(r#"page "/__zelyra/health/live" { html { <main>Project page</main> } }"#).unwrap(),

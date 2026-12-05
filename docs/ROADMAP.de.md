@@ -289,13 +289,17 @@ Buchung, Stornierung und Umbuchung. Feed-Tokens sind gehasht, widerrufbar und al
 Feed-Download und alle drei Aktionsformulare. Die Formulare erwarten UTC-Zeiten;
 eine freie Terminwahl ist nicht enthalten.
 
-Das Kalender-Release-Gate bleibt offen: Verwaltung von Plänen/Regeln per UI/API,
-authentifizierte Betreiberverwaltung der Tokens, eigene Nachrichtenvorlagen,
-vollständige Providersynchronisierung mit Retry/Abgleich sowie die Abnahme
-dieser Verwaltungsoberflächen fehlen. Die Laufzeit enthält begrenzte
+Eine authentifizierte Verwaltung von Wochenregeln und Datums-Ausnahmen nutzt
+jetzt `calendar.manage`, verifizierten Sitzungsmandanten und Betreiber-ID sowie
+transaktionales Plan-Audit. Chromium-/Serverabnahme deckt die Oberfläche auf
+MariaDB und PostgreSQL ab, einschließlich verweigerter Berechtigungen,
+Mandantenisolation, Konfliktregeln und Audit-Rollback. Das Kalender-Release-Gate
+bleibt wegen freier Terminsuche, authentifizierter Betreiberverwaltung der
+Tokens, eigener Nachrichtenvorlagen, vollständiger Providersynchronisierung mit
+Retry/Abgleich sowie breiterer Abnahme offen. Die Laufzeit enthält begrenzte
 Provider-Schreibadapter, aber keinen Provider-Worker. Die lokalen
-Tokenverwaltungsaufgaben des Beispiels authentifizieren keinen Betreiber. Siehe den
-[Kalenderplan](release-plans/1.9.7-calendar.de.md).
+Tokenverwaltungsaufgaben des Beispiels authentifizieren keinen Betreiber. Siehe
+den [Kalenderplan](release-plans/1.9.7-calendar.de.md).
 
 ### Zusätzliche verbindliche 2.0.0-Gate: Projektinitialisierung & Datenbankkonfiguration
 

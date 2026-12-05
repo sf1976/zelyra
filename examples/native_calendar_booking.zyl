@@ -42,6 +42,18 @@ table booking_date_exception_windows scoped by tenant_id: TenantId {
     validate { ends_at > starts_at: "Exception window must end after it starts" }
 }
 
+table booking_schedule_audit scoped by tenant_id: TenantId {
+    id: Id primary auto
+    tenant_id: TenantId required
+    actor_user_id: Id required
+    room_id: Id required
+    action: String(32) required
+    rule_id: Id?
+    weekday: Int?
+    on_date: Date?
+    created_at: Timestamp required default now
+}
+
 table booking_windows scoped by tenant_id: TenantId {
     id: Id primary auto
     tenant_id: TenantId required
@@ -386,9 +398,10 @@ fn revoke_feed_token_by_id(tenant_id: TenantId, token_id: Id) -> Result<Bool, St
 
 // Application entry points must enforce an administrator permission before
 // calling these functions. The resource lock serializes changes with booking.
-fn add_weekly_availability(tenant_id: TenantId, room_id: Id, weekday: Int,
+fn add_weekly_availability(tenant_id: TenantId, actor_user_id: Id, room_id: Id, weekday: Int,
                            starts_at: Time, ends_at: Time) -> Result<Bool, String>
-    uses Database(read: [booking_rooms]), Database(write: [booking_weekly_rules])
+    uses Database(read: [booking_rooms, booking_weekly_rules]),
+         Database(write: [booking_weekly_rules, booking_schedule_audit])
 {
     if weekday < 1 || weekday > 7 || ends_at <= starts_at {
         return Err("A weekly rule needs an ISO weekday and a non-empty same-day interval")
@@ -402,12 +415,25 @@ fn add_weekly_availability(tenant_id: TenantId, room_id: Id, weekday: Int,
             INSERT INTO booking_weekly_rules (tenant_id, room_id, weekday, starts_at, ends_at, enabled)
             VALUES (:tenant_id, :room_id, :weekday, :starts_at, :ends_at, true)
         }
+        rule_ids = sql_decode<Id[]>(sql<Int[]> {
+            SELECT id FROM booking_weekly_rules
+            WHERE tenant_id = :tenant_id AND room_id = :room_id AND weekday = :weekday
+                AND starts_at = :starts_at AND ends_at = :ends_at AND enabled = true
+            ORDER BY id DESC LIMIT 1
+        })
+        if len(rule_ids) != 1 { return Err("The weekly rule could not be recorded") }
+        rule_id = rule_ids[0]
+        sql {
+            INSERT INTO booking_schedule_audit (tenant_id, actor_user_id, room_id, action, rule_id, weekday)
+            VALUES (:tenant_id, :actor_user_id, :room_id, 'weekly_rule_added', :rule_id, :weekday)
+        }
         return Ok(true)
     }
 }
 
-fn disable_weekly_availability(tenant_id: TenantId, room_id: Id, rule_id: Id) -> Result<Bool, String>
-    uses Database(read: [booking_rooms, booking_weekly_rules]), Database(write: [booking_weekly_rules])
+fn disable_weekly_availability(tenant_id: TenantId, actor_user_id: Id, room_id: Id, rule_id: Id) -> Result<Bool, String>
+    uses Database(read: [booking_rooms, booking_weekly_rules]),
+         Database(write: [booking_weekly_rules, booking_schedule_audit])
 {
     transaction {
         rooms = sql_decode<Id[]>(sql<Int[]> {
@@ -422,16 +448,20 @@ fn disable_weekly_availability(tenant_id: TenantId, room_id: Id, rule_id: Id) ->
             UPDATE booking_weekly_rules SET enabled = false
             WHERE tenant_id = :tenant_id AND room_id = :room_id AND id = :rule_id AND enabled = true
         }
+        sql {
+            INSERT INTO booking_schedule_audit (tenant_id, actor_user_id, room_id, action, rule_id)
+            VALUES (:tenant_id, :actor_user_id, :room_id, 'weekly_rule_disabled', :rule_id)
+        }
         return Ok(true)
     }
 }
 
 // Replaces a local-date exception atomically. An empty list means closure;
 // otherwise each tuple is a same-day local replacement window.
-fn set_date_exception(tenant_id: TenantId, room_id: Id, on_date: Date,
+fn set_date_exception(tenant_id: TenantId, actor_user_id: Id, room_id: Id, on_date: Date,
                       windows: Tuple<Time, Time>[]) -> Result<Bool, String>
     uses Database(read: [booking_rooms, booking_date_exceptions]),
-         Database(write: [booking_date_exceptions, booking_date_exception_windows])
+         Database(write: [booking_date_exceptions, booking_date_exception_windows, booking_schedule_audit])
 {
     if len(windows) > 1000 { return Err("A date exception supports at most 1000 windows") }
     for window in windows {
@@ -473,14 +503,18 @@ fn set_date_exception(tenant_id: TenantId, room_id: Id, on_date: Date,
                 VALUES (:tenant_id, :exception_id, :starts_at, :ends_at)
             }
         }
+        sql {
+            INSERT INTO booking_schedule_audit (tenant_id, actor_user_id, room_id, action, on_date)
+            VALUES (:tenant_id, :actor_user_id, :room_id, 'date_exception_set', :on_date)
+        }
         return Ok(true)
     }
 }
 
 // Clear the override so the normal weekly schedule applies again.
-fn clear_date_exception(tenant_id: TenantId, room_id: Id, on_date: Date) -> Result<Bool, String>
+fn clear_date_exception(tenant_id: TenantId, actor_user_id: Id, room_id: Id, on_date: Date) -> Result<Bool, String>
     uses Database(read: [booking_rooms, booking_date_exceptions]),
-         Database(write: [booking_date_exceptions, booking_date_exception_windows])
+         Database(write: [booking_date_exceptions, booking_date_exception_windows, booking_schedule_audit])
 {
     transaction {
         rooms = sql_decode<Id[]>(sql<Int[]> {
@@ -498,6 +532,10 @@ fn clear_date_exception(tenant_id: TenantId, room_id: Id, on_date: Date) -> Resu
         }
         sql {
             DELETE FROM booking_date_exceptions WHERE tenant_id = :tenant_id AND room_id = :room_id AND id = :exception_id
+        }
+        sql {
+            INSERT INTO booking_schedule_audit (tenant_id, actor_user_id, room_id, action, on_date)
+            VALUES (:tenant_id, :actor_user_id, :room_id, 'date_exception_cleared', :on_date)
         }
         return Ok(true)
     }

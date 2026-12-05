@@ -267,12 +267,16 @@ forms and the public HTTP routes on both databases, including direct feed
 download. The current forms accept UTC times and do not provide a free-slot
 picker.
 
-The calendar release gate remains open for schedule/rule administration UI/API,
+An authenticated weekly-rule/date-exception manager now uses `calendar.manage`,
+the verified session tenant and operator ID, and transactional schedule audit.
+Chromium/server acceptance covers the manager on MariaDB and PostgreSQL,
+including permission denial, tenant isolation, overlap rejection and audit
+rollback. The calendar release gate remains open for free-slot browsing,
 authenticated operator token management, custom notification templates,
-complete provider synchronization/retry/reconciliation, and acceptance of those
-management interfaces. The runtime has bounded provider-write adapters, but no
-provider worker. The example's local token-management tasks do not authenticate
-an operator. See the [calendar plan](release-plans/1.9.7-calendar.en.md).
+complete provider synchronization/retry/reconciliation, and broader acceptance.
+The runtime has bounded provider-write adapters, but no provider worker. The
+example's local token-management tasks do not authenticate an operator. See the
+[calendar plan](release-plans/1.9.7-calendar.en.md).
 
 ### Additional Binding 2.0.0 Gate: Project Initialization & Database Configuration
 

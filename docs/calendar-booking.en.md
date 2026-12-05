@@ -57,18 +57,43 @@ release yet.
   `add_weekly_availability` and `disable_weekly_availability` for weekly
   rules. They validate input, bind the tenant and resource, and serialize with
   bookings using the resource lock. Disable is idempotent and existing bookings
-  are retained. The caller must enforce administrator permissions and audit;
-  these functions do not expose an authenticated HTTP API or schedule editor.
+  are retained. The authenticated schedule manager described below calls these
+  functions with the verified tenant and operator identity.
   `set_date_exception` replaces one local date's windows in a transaction: an
   empty list closes the date; otherwise up to 1,000 nonempty same-day windows
-  replace its recurring schedule. Existing bookings are retained. The same
-  caller-side permission and audit requirements apply to this function.
+  replace its recurring schedule. Existing bookings are retained. Changes made
+  through the authenticated manager are audited in the same transaction.
   `clear_date_exception` removes the override so weekly rules apply again;
   repeating it returns false and existing bookings remain unchanged.
 - Tenant-scoped queries and API-session tenant binding are checked by the
   runtime. The live acceptance test exercises concurrent last-slot requests,
   tenant isolation, duplicate retries, cancellation, weighted-capacity
   contention, rescheduling, and rollback on MariaDB and PostgreSQL.
+
+## Authenticated schedule management
+
+When the project has authentication configured and the example's checked
+schedule and audit schema and functions are present, Zelyra serves
+`GET /__zelyra/calendar/manage` and the JSON API at
+`GET|POST /__zelyra/calendar/manage/schedule`. The signed-in operator needs
+`calendar.manage`, a verified tenant session, and a session user ID. The
+example itself has no login system; the host project supplies authentication,
+tenant membership checks, and permission grants. A `tenant_id` query value is
+only a tenant selector passed through the normal membership check. Resource
+ownership always comes from the verified tenant, and mutation bodies cannot
+choose a tenant.
+
+The page lists enabled and disabled weekly rules and the 100 most recent date
+overrides. It can add or disable a weekly rule, set or clear a date override,
+and mark a date closed by saving an empty replacement schedule. Times are shown
+and entered in the selected resource's local time zone. Every mutation invokes
+the example's checked schedule functions and records the verified operator,
+tenant, resource, and change in `booking_schedule_audit` in the same transaction;
+missing audit evidence rolls the change back. Requests are bounded and
+rate-limited. Browser/server acceptance covers permission denial, tenant
+isolation, overlapping-rule rejection, audit, and audit-failure rollback on
+MariaDB and PostgreSQL. The manager does not provide free-slot booking or
+operator token management.
 
 All code paths that create reservations must use the same resource-row lock.
 Writers that bypass this application and issue direct SQL are outside this
@@ -268,8 +293,8 @@ audit rollback; real-server tests cover operator issuance and redemption.
 The live integration test exercises booking, rescheduling, cancellation and
 both feed transports from Chromium with JavaScript enabled; CI runs it on both
 MariaDB and PostgreSQL. The public action page covers its current manual UTC
-form flow; a free-slot calendar, schedule administration and a complete provider
-worker remain open.
+form flow; a free-slot calendar, authenticated operator token management,
+custom notification templates, and a complete provider worker remain open.
 
 ## Optional public action page
 
@@ -294,8 +319,9 @@ must be served over TLS; disable request-body logging at the proxy.
 
 Chromium exercises successful booking, rescheduling and cancellation through
 these forms on MariaDB and PostgreSQL. These checks cover the present UTC form
-flow; they do not establish schedule administration, a free-slot calendar, or
-authenticated operator token management. The action page is not enabled by
+flow; they do not establish a free-slot calendar or authenticated operator
+token management. The separate schedule manager has its own authenticated
+MariaDB/PostgreSQL browser acceptance. The action page is not enabled by
 default and appears only when at least one corresponding public endpoint is
 enabled.
 
@@ -402,8 +428,9 @@ same or changed-resource rescheduling checks capacity and availability
 transactionally and queues one generic update email; a same-target retry does
 not duplicate it. Reminder queueing is transactional and idempotent, but uses a
 generic default message and requires an external scheduler.
-The platform has a tenant-authorized native calendar view. Optional routes
-provide public booking, cancellation, time-only rescheduling, and a bounded
-iCalendar feed; complete provider synchronization remains open.
-Schedule management UI/API, broader browser acceptance, and upgrade review also
-remain release-gate requirements.
+The platform has a tenant-authorized native calendar view and authenticated
+weekly/date schedule management. Optional routes provide public booking,
+cancellation, time-only rescheduling, and a bounded iCalendar feed. A free-slot
+picker, authenticated operator token management, custom templates, complete
+provider synchronization, broader browser acceptance, and upgrade review remain
+release-gate requirements.

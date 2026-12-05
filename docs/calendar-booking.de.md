@@ -70,6 +70,33 @@ Koordination teil. Das Demo besitzt keine Benutzeranmeldung; der optionale
 öffentliche Buchungsendpunkt ist standardmäßig deaktiviert
 und darf nur mit einer Wegwerfdatenbank verwendet werden.
 
+## Authentifizierte Planverwaltung
+
+Wenn das Hostprojekt Authentifizierung eingerichtet hat und das geprüfte Plan-
+und Auditschema sowie die Funktionen des Beispiels vorhanden sind, stellt
+Zelyra `GET /__zelyra/calendar/manage` und die JSON-API
+`GET|POST /__zelyra/calendar/manage/schedule` bereit. Der angemeldete Betreiber
+benötigt `calendar.manage`, eine verifizierte Mandantensitzung und eine
+Sitzungsbenutzer-ID. Das Beispiel selbst enthält keine Anmeldung; das
+Hostprojekt liefert Authentifizierung, Mitgliedschaftsprüfung und
+Berechtigungszuweisungen. Ein `tenant_id`-Querywert ist nur eine gewünschte
+Mandantenauswahl und durchläuft die normale Mitgliedschaftsprüfung. Die
+Ressourcenzugehörigkeit stammt immer aus dem verifizierten Mandanten;
+Änderungsanfragen können keinen Mandanten im Body setzen.
+
+Die Seite zeigt aktivierte/deaktivierte Wochenregeln und die 100 neuesten
+Datums-Ausnahmen. Sie kann Wochenregeln hinzufügen/deaktivieren sowie
+Datums-Ausnahmen setzen/löschen; eine leere Ersatzliste markiert den Tag als
+geschlossen. Zeiten werden in der lokalen Zeitzone der Ressource angezeigt und
+eingegeben. Jede Änderung ruft die geprüften Planfunktionen des Beispiels auf
+und schreibt verifizierten Betreiber, Mandant, Ressource und Änderung in
+`booking_schedule_audit` innerhalb derselben Transaktion. Fehlt der Audit-
+Nachweis, wird auch die Planänderung zurückgerollt. Anfragen sind begrenzt und
+rate-limitiert. Die Browser-/Serverabnahme prüft Berechtigungsverweigerung,
+Mandantenisolation, Konfliktregeln, Audit und Rollback bei Auditfehlern auf
+MariaDB und PostgreSQL. Die Oberfläche bietet weder freie Terminwahl noch
+Tokenverwaltung für Betreiber.
+
 ## Mit einer Wegwerfdatenbank ausführen
 
 Verwende eine neue, leere Datenbank, die dir gehört. Diese Befehle dürfen nie
@@ -150,8 +177,9 @@ Umbuchungs-, Stornierungs- und Feed-Anfragen laufen ebenfalls in Chromium auf
 beiden Datenbanken. Eine öffentliche Aktionsseite bietet Buchungs-, Storno- und
 Umbuchungsformulare; Chromium übermittelt alle drei Formulare auf beiden
 Datenbanken. Nutzer geben explizite UTC-Zeitfenster ein, statt freie Zeiten
-auswählen zu können. Verwaltungsoberfläche für Pläne und authentifizierte
-Betreiberverwaltung für Tokens bleiben offen.
+auswählen zu können. Die separate authentifizierte Planverwaltung ist auf
+beiden Datenbanken ebenfalls per Chromium abgenommen. Die freie Terminwahl und
+authentifizierte Betreiberverwaltung für Tokens bleiben offen.
 
 ## Optionaler öffentlicher Buchungsendpunkt
 
@@ -274,7 +302,7 @@ Der Live-Integrationstest prüft Buchung, Umbuchung, Stornierung und beide
 Feed-Transporte zusätzlich in Chromium mit aktiviertem JavaScript; die CI
 führt ihn auf MariaDB und PostgreSQL aus. Die öffentliche Aktionsseite deckt
 den aktuellen manuellen UTC-Formularablauf ab; freie Terminwahl,
-Planverwaltungsoberfläche und vollständiger Provider-Worker bleiben offen.
+authentifizierte Tokenverwaltung und vollständiger Provider-Worker bleiben offen.
 
 ## Optionale öffentliche Aktionsseite
 
@@ -301,8 +329,9 @@ Request-Bodies protokollieren.
 
 Chromium prüft erfolgreiche Buchung, Umbuchung und Stornierung über diese
 Formulare auf MariaDB und PostgreSQL. Die Abnahme gilt für den manuellen
-UTC-Formularablauf; sie umfasst keine Planverwaltung, freie Terminwahl oder
-authentifizierte Betreiberverwaltung für Tokens. Die Aktionsseite ist nicht
+UTC-Formularablauf; sie umfasst keine freie Terminwahl oder authentifizierte
+Betreiberverwaltung für Tokens. Die separate Planverwaltung hat eine eigene
+authentifizierte Browserabnahme auf beiden Datenbanken. Die Aktionsseite ist nicht
 standardmäßig aktiv und erscheint nur, wenn mindestens ein zugehöriger
 öffentlicher Endpunkt aktiviert ist.
 
@@ -426,9 +455,10 @@ ersten Zustandswechsel eine Stornierungsmail ein. Umbuchungen zwischen
 Ressourcen prüfen Kapazität und Verfügbarkeit atomar und senden eine generische
 Aktualisierungs-Mail. Erinnerungen sind je Buchung idempotent, verwenden aber
 einen generischen Text und benötigen einen externen Scheduler. Wochenregeln und
-Datums-Ausnahmen werden im Beispiel persistiert und angewendet. Weiterhin fehlen
-Verwaltungs-UI/API für Pläne, eigene Vorlagen und die vollständige
-Synchronisierung mit externen Anbietern. Die optionalen Routen erlauben
+Datums-Ausnahmen werden im Beispiel persistiert, angewendet und über die
+authentifizierte Planverwaltung gepflegt. Weiterhin fehlen freie Terminwahl,
+authentifizierte Betreiberverwaltung für Tokens, eigene Vorlagen und die
+vollständige Synchronisierung mit externen Anbietern. Die optionalen Routen erlauben
 öffentliche Buchungen, Stornierungen, zeitliche Umbuchungen und einen
 begrenzten iCalendar-Feed. Die
 Plattform bietet eine mandantenautorisierte native Kalenderansicht. Die offenen

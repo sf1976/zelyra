@@ -1,4 +1,5 @@
 //! Calendar compiler integration and real-backend reservation acceptance.
+use blake2::{Blake2s256, Digest};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -122,6 +123,49 @@ fn run_public_calendar_browser(
     Some(
         serde_json::from_slice(&output.stdout)
             .expect("browser acceptance emits only a result summary"),
+    )
+}
+
+fn run_calendar_admin_browser(
+    address: std::net::SocketAddr,
+    session: &str,
+    denied_session: &str,
+    mode: &str,
+) -> Option<serde_json::Value> {
+    if std::env::var("ZELYRA_CALENDAR_ADMIN_BROWSER_E2E").as_deref() != Ok("1") {
+        return None;
+    }
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../editor/tests/calendar-schedule-admin-browser-e2e.mjs");
+    let mut child = Command::new("node")
+        .arg(script)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start Chromium calendar admin acceptance");
+    serde_json::to_writer(
+        child.stdin.as_mut().expect("calendar admin test stdin"),
+        &serde_json::json!({
+            "base_url": format!("http://{address}"),
+            "session": session,
+            "denied_session": denied_session,
+            "mode": mode,
+        }),
+    )
+    .expect("write calendar admin acceptance input");
+    child.stdin.take();
+    let output = child
+        .wait_with_output()
+        .expect("wait for Chromium calendar admin acceptance");
+    assert!(
+        output.status.success(),
+        "calendar admin browser acceptance failed ({mode}): {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some(
+        serde_json::from_slice(&output.stdout).expect("calendar admin emits only a result summary"),
     )
 }
 
@@ -271,6 +315,14 @@ struct CalendarFixture {
 
 impl CalendarFixture {
     fn open() -> Self {
+        Self::open_configured(false)
+    }
+
+    fn open_with_admin_auth() -> Self {
+        Self::open_configured(true)
+    }
+
+    fn open_configured(with_admin_auth: bool) -> Self {
         let url = std::env::var("ZELYRA_TEST_DATABASE_URL")
             .expect("set disposable calendar database URL");
         let parsed = url::Url::parse(&url).unwrap();
@@ -285,11 +337,14 @@ impl CalendarFixture {
         ));
         let postgres = zelyra_database::is_postgres_url(&url);
         let source = include_str!("../../examples/native_calendar_booking.zyl");
-        let source = if postgres {
+        let mut source = if postgres {
             source.replace("engine: mariadb", "engine: postgres")
         } else {
             source.to_owned()
         };
+        if with_admin_auth {
+            source.push_str(CALENDAR_ADMIN_AUTH_SOURCE);
+        }
         let source = source
             + r#"
             fn batch_tenants(first: TenantId, second: TenantId) uses Database(write: [booking_rooms]) {
@@ -364,7 +419,7 @@ impl CalendarFixture {
         zelyra_database::execute_query(&self.url, sql, params).unwrap()
     }
     fn cleanup(&self) {
-        self.apply("DROP TABLE IF EXISTS booking_date_exception_windows; DROP TABLE IF EXISTS booking_date_exceptions; DROP TABLE IF EXISTS booking_weekly_rules; DROP TABLE IF EXISTS booking_token_audit; DROP TABLE IF EXISTS booking_tokens; DROP TABLE IF EXISTS booking_cancel_token_audit; DROP TABLE IF EXISTS booking_cancel_tokens; DROP TABLE IF EXISTS booking_reschedule_token_audit; DROP TABLE IF EXISTS booking_reschedule_tokens; DROP TABLE IF EXISTS booking_feed_token_audit; DROP TABLE IF EXISTS booking_feed_tokens; DROP TABLE IF EXISTS booking_events; DROP TABLE IF EXISTS booking_windows; DROP TABLE IF EXISTS booking_rooms;");
+        self.apply("DROP TABLE IF EXISTS calendar_admin_memberships; DROP TABLE IF EXISTS calendar_admin_permissions; DROP TABLE IF EXISTS calendar_admin_sessions; DROP TABLE IF EXISTS calendar_admin_users; DROP TABLE IF EXISTS booking_schedule_audit; DROP TABLE IF EXISTS booking_date_exception_windows; DROP TABLE IF EXISTS booking_date_exceptions; DROP TABLE IF EXISTS booking_weekly_rules; DROP TABLE IF EXISTS booking_token_audit; DROP TABLE IF EXISTS booking_tokens; DROP TABLE IF EXISTS booking_cancel_token_audit; DROP TABLE IF EXISTS booking_cancel_tokens; DROP TABLE IF EXISTS booking_reschedule_token_audit; DROP TABLE IF EXISTS booking_reschedule_tokens; DROP TABLE IF EXISTS booking_feed_token_audit; DROP TABLE IF EXISTS booking_feed_tokens; DROP TABLE IF EXISTS booking_events; DROP TABLE IF EXISTS booking_windows; DROP TABLE IF EXISTS booking_rooms;");
     }
     fn count(&self, room: i64) -> i64 {
         self.query(
@@ -665,6 +720,46 @@ impl Drop for CalendarFixture {
 const START: i64 = 1_704_067_200_000;
 const HOUR: i64 = 3_600_000;
 
+const CALENDAR_ADMIN_AUTH_SOURCE: &str = r#"
+auth calendar_admin_users {
+    table: calendar_admin_users
+    sessions: calendar_admin_sessions
+    permissions: calendar_admin_permissions
+    memberships: calendar_admin_memberships
+}
+
+table calendar_admin_users {
+    id: Id primary auto
+    email: Email required unique
+    password_hash: String(255) required
+    active: Bool required default true
+}
+
+table calendar_admin_sessions {
+    id: Id primary auto
+    user: calendar_admin_users required
+    token_hash: String(64) required unique
+    expires_at: Timestamp required
+}
+
+table calendar_admin_permissions {
+    id: Id primary auto
+    user_id: Int required
+    permission: String(100) required
+}
+
+table calendar_admin_memberships {
+    id: Id primary auto
+    user_id: Int required
+    tenant_id: TenantId required
+    active: Bool required
+}
+
+page "/calendar-admin-test" {
+    html { <main>Calendar admin acceptance</main> }
+}
+"#;
+
 fn utc_millis(date: &str, time: &str) -> i64 {
     chrono::NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%Y-%m-%d %H:%M:%S")
         .unwrap()
@@ -697,31 +792,34 @@ fn assert_denied(value: Value) {
 #[ignore = "requires disposable MariaDB/PostgreSQL database zelyra_calendar197_test"]
 fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     let fixture = CalendarFixture::open();
-    let add_rule = |tenant: i64, room: i64, weekday: i64, start: &str, end: &str, session| {
-        execute_api_function_with_capabilities_and_policies(
-            &fixture.program,
-            "add_weekly_availability",
-            vec![
-                Value::Int(tenant),
-                Value::Int(room),
-                Value::Int(weekday),
-                Value::Time(start.into()),
-                Value::Time(end.into()),
-            ],
-            Some(&fixture.url),
-            None,
-            None,
-            session,
-        )
-    };
-    assert_denied(add_rule(7, 27, 8, "09:00:00", "10:00:00", Some(7)).unwrap());
-    assert_denied(add_rule(7, 27, 1, "10:00:00", "09:00:00", Some(7)).unwrap());
-    assert_denied(add_rule(7, 99, 1, "09:00:00", "10:00:00", Some(7)).unwrap());
-    assert!(add_rule(7, 27, 1, "09:00:00", "10:00:00", Some(9)).is_err());
+    let add_rule =
+        |tenant: i64, actor: i64, room: i64, weekday: i64, start: &str, end: &str, session| {
+            execute_api_function_with_capabilities_and_policies(
+                &fixture.program,
+                "add_weekly_availability",
+                vec![
+                    Value::Int(tenant),
+                    Value::Int(actor),
+                    Value::Int(room),
+                    Value::Int(weekday),
+                    Value::Time(start.into()),
+                    Value::Time(end.into()),
+                ],
+                Some(&fixture.url),
+                None,
+                None,
+                session,
+            )
+        };
+    assert_denied(add_rule(7, 7, 27, 8, "09:00:00", "10:00:00", Some(7)).unwrap());
+    assert_denied(add_rule(7, 7, 27, 1, "10:00:00", "09:00:00", Some(7)).unwrap());
+    assert_denied(add_rule(7, 7, 99, 1, "09:00:00", "10:00:00", Some(7)).unwrap());
+    assert!(add_rule(7, 7, 27, 1, "09:00:00", "10:00:00", Some(9)).is_err());
     assert!(matches!(
-        add_rule(7, 27, 3, "14:00:00", "15:00:00", Some(7)).unwrap(),
+        add_rule(7, 7, 27, 3, "14:00:00", "15:00:00", Some(7)).unwrap(),
         Value::Result(Ok(_))
     ));
+    assert_eq!(fixture.query("SELECT COUNT(*) FROM booking_schedule_audit WHERE tenant_id = 7 AND actor_user_id = 7 AND room_id = 27 AND action = 'weekly_rule_added' AND weekday = 3", vec![]).rows[0][0], "1");
     let rule_booking = fixture
         .call(
             "reserve_booking",
@@ -736,12 +834,13 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         )
         .unwrap();
     assert!(booking_id(&rule_booking).is_some());
-    let exception = |tenant: i64, room: i64, windows: Vec<Value>, session| {
+    let exception = |tenant: i64, actor: i64, room: i64, windows: Vec<Value>, session| {
         execute_api_function_with_capabilities_and_policies(
             &fixture.program,
             "set_date_exception",
             vec![
                 Value::Int(tenant),
+                Value::Int(actor),
                 Value::Int(room),
                 Value::Date("2024-01-10".into()),
                 Value::Array(windows),
@@ -755,10 +854,10 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     let window = |start: &str, end: &str| {
         Value::Tuple(vec![Value::Time(start.into()), Value::Time(end.into())])
     };
-    assert!(exception(7, 27, vec![], Some(9)).is_err());
-    assert_denied(exception(7, 99, vec![], Some(7)).unwrap());
+    assert!(exception(7, 7, 27, vec![], Some(9)).is_err());
+    assert_denied(exception(7, 7, 99, vec![], Some(7)).unwrap());
     assert!(matches!(
-        exception(7, 27, vec![], Some(7)).unwrap(),
+        exception(7, 7, 27, vec![], Some(7)).unwrap(),
         Value::Result(Ok(_))
     ));
     let jan10 = (
@@ -770,7 +869,7 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
             .call("reserve_booking", 7, 27, jan10, "exception-closed", Some(7))
             .unwrap(),
     );
-    assert_denied(exception(7, 27, vec![window("15:00:00", "14:00:00")], Some(7)).unwrap());
+    assert_denied(exception(7, 7, 27, vec![window("15:00:00", "14:00:00")], Some(7)).unwrap());
     assert_denied(
         fixture
             .call(
@@ -785,6 +884,7 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     );
     assert!(matches!(
         exception(
+            7,
             7,
             27,
             vec![
@@ -808,19 +908,20 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         .unwrap();
     let reopened_id = booking_id(&reopened).unwrap();
     assert!(matches!(
-        exception(7, 27, vec![], Some(7)).unwrap(),
+        exception(7, 7, 27, vec![], Some(7)).unwrap(),
         Value::Result(Ok(_))
     ));
     let exception_count = fixture.query("SELECT COUNT(*) FROM booking_date_exceptions WHERE tenant_id = 7 AND room_id = 27 AND on_date = '2024-01-10'", vec![]);
     assert_eq!(exception_count.rows[0][0], "1");
     let remaining_windows = fixture.query("SELECT COUNT(*) FROM booking_date_exception_windows w JOIN booking_date_exceptions e ON w.tenant_id = e.tenant_id AND w.exception_id = e.id WHERE e.tenant_id = 7 AND e.room_id = 27 AND e.on_date = '2024-01-10'", vec![]);
     assert_eq!(remaining_windows.rows[0][0], "0");
-    let clear = |tenant: i64, room: i64, session| {
+    let clear = |tenant: i64, actor: i64, room: i64, session| {
         execute_api_function_with_capabilities_and_policies(
             &fixture.program,
             "clear_date_exception",
             vec![
                 Value::Int(tenant),
+                Value::Int(actor),
                 Value::Int(room),
                 Value::Date("2024-01-10".into()),
             ],
@@ -830,13 +931,13 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
             session,
         )
     };
-    assert!(clear(7, 27, Some(9)).is_err());
-    assert_denied(clear(7, 99, Some(7)).unwrap());
+    assert!(clear(7, 7, 27, Some(9)).is_err());
+    assert_denied(clear(7, 7, 99, Some(7)).unwrap());
     assert!(
-        matches!(clear(7, 27, Some(7)).unwrap(), Value::Result(Ok(result)) if matches!(*result, Value::Bool(true)))
+        matches!(clear(7, 7, 27, Some(7)).unwrap(), Value::Result(Ok(result)) if matches!(*result, Value::Bool(true)))
     );
     assert!(
-        matches!(clear(7, 27, Some(7)).unwrap(), Value::Result(Ok(result)) if matches!(*result, Value::Bool(false)))
+        matches!(clear(7, 7, 27, Some(7)).unwrap(), Value::Result(Ok(result)) if matches!(*result, Value::Bool(false)))
     );
     assert!(matches!(
         fixture.cancel(7, reopened_id, Some(7)).unwrap(),
@@ -860,7 +961,12 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         execute_api_function_with_capabilities_and_policies(
             &fixture.program,
             "disable_weekly_availability",
-            vec![Value::Int(7), Value::Int(room), Value::Int(rule_id)],
+            vec![
+                Value::Int(7),
+                Value::Int(7),
+                Value::Int(room),
+                Value::Int(rule_id),
+            ],
             Some(&fixture.url),
             None,
             None,
@@ -1969,6 +2075,7 @@ fn public_booking_runs_through_cli_server_and_project_env() {
     let env_path = directory.join(".env");
     #[cfg(unix)]
     {
+        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let mut file = fs::OpenOptions::new()
             .write(true)
@@ -2387,6 +2494,180 @@ fn public_booking_runs_through_cli_server_and_project_env() {
         assert_eq!(ui_cancelled["cancelled"], true);
     }
     drop(server);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[ignore = "requires disposable MariaDB/PostgreSQL database zelyra_calendar197_test"]
+fn calendar_schedule_admin_is_authenticated_audited_and_transactional() {
+    use std::{
+        io::Read,
+        net::{TcpListener, TcpStream},
+        process::{Child, Stdio},
+        time::Duration,
+    };
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    assert_eq!(
+        std::env::var("ZELYRA_CALENDAR_ADMIN_BROWSER_E2E").as_deref(),
+        Ok("1"),
+        "enable the Chromium calendar admin E2E for acceptance"
+    );
+    let fixture = CalendarFixture::open_with_admin_auth();
+    let allowed_session = "calendar-admin-allowed-session";
+    let denied_session = "calendar-admin-denied-session";
+    let seed_identity = |user_id: i64, session: &str, grant: bool| {
+        fixture.query(
+            "INSERT INTO calendar_admin_users (id, email, password_hash, active) VALUES (:id, :email, 'test-only', true)",
+            vec![
+                ("id".into(), QueryValue::Int(user_id)),
+                ("email".into(), QueryValue::String(format!("admin-{user_id}@example.test"))),
+            ],
+        );
+        let token_hash = format!("{:x}", Blake2s256::digest(session.as_bytes()));
+        let expires_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+            + 30 * 24 * 60 * 60 * 1000;
+        fixture.query(
+            "INSERT INTO calendar_admin_sessions (id, user_id, token_hash, expires_at) VALUES (:id, :user_id, :token_hash, :expires_at)",
+            vec![
+                ("id".into(), QueryValue::Int(user_id)),
+                ("user_id".into(), QueryValue::Int(user_id)),
+                ("token_hash".into(), QueryValue::String(token_hash)),
+                ("expires_at".into(), QueryValue::Timestamp(expires_at)),
+            ],
+        );
+        fixture.query(
+            "INSERT INTO calendar_admin_memberships (id, user_id, tenant_id, active) VALUES (:id, :user_id, 7, true)",
+            vec![
+                ("id".into(), QueryValue::Int(user_id)),
+                ("user_id".into(), QueryValue::Int(user_id)),
+            ],
+        );
+        if grant {
+            fixture.query(
+                "INSERT INTO calendar_admin_permissions (id, user_id, permission) VALUES (:id, :user_id, 'calendar.manage')",
+                vec![
+                    ("id".into(), QueryValue::Int(user_id)),
+                    ("user_id".into(), QueryValue::Int(user_id)),
+                ],
+            );
+        }
+    };
+    seed_identity(501, allowed_session, true);
+    seed_identity(502, denied_session, false);
+
+    let directory = temporary_directory("calendar-schedule-admin");
+    fs::create_dir_all(&directory).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let entry = directory.join("main.zyl");
+    let mut source = include_str!("../../examples/native_calendar_booking.zyl").to_owned();
+    if fixture.postgres {
+        source = source.replace("engine: mariadb", "engine: postgres");
+    }
+    source.push_str(CALENDAR_ADMIN_AUTH_SOURCE);
+    fs::write(&entry, source).unwrap();
+    fs::write(
+        directory.join("zelyra.toml"),
+        "[capabilities]\ndatabase = true\nemail = true\nclock = true\nrandom = true\n",
+    )
+    .unwrap();
+    let env_path = directory.join(".env");
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&env_path)
+            .unwrap();
+        writeln!(file, "ZELYRA_DATABASE_MAIN_URL={}", fixture.url).unwrap();
+    }
+    #[cfg(not(unix))]
+    fs::write(
+        &env_path,
+        format!("ZELYRA_DATABASE_MAIN_URL={}\n", fixture.url),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let child = Command::new(binary())
+        .args(["serve", entry.to_str().unwrap(), &address.to_string()])
+        .env_remove("ZELYRA_DATABASE_MAIN_URL")
+        .env_remove("DATABASE_URL")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut server = Server(child);
+    let mut ready = false;
+    for _ in 0..200 {
+        if TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
+            ready = true;
+            break;
+        }
+        if server.0.try_wait().unwrap().is_some() {
+            let mut stderr = String::new();
+            if let Some(mut log) = server.0.stderr.take() {
+                let _ = log.read_to_string(&mut stderr);
+            }
+            panic!("calendar admin server exited before listening: {}", stderr);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "calendar admin server did not start");
+
+    let accepted =
+        run_calendar_admin_browser(address, allowed_session, denied_session, "acceptance")
+            .expect("calendar admin Chromium browser test is enabled");
+    assert_eq!(accepted["status"], "accepted");
+    assert_eq!(
+        fixture.query(
+            "SELECT COUNT(*) FROM booking_schedule_audit WHERE tenant_id = 7 AND actor_user_id = 501",
+            vec![],
+        )
+        .rows[0][0],
+        "4",
+        "each successful schedule mutation must be audited with the verified actor"
+    );
+    let denied = run_calendar_admin_browser(address, allowed_session, denied_session, "denied")
+        .expect("calendar admin Chromium browser test is enabled");
+    assert_eq!(denied["status"], 403);
+
+    fixture.apply("UPDATE booking_schedule_audit SET action = 'x'");
+    if fixture.postgres {
+        fixture.apply("ALTER TABLE booking_schedule_audit ALTER COLUMN action TYPE VARCHAR(1)");
+    } else {
+        fixture.apply("ALTER TABLE booking_schedule_audit MODIFY action VARCHAR(1) NOT NULL");
+    }
+    let failed =
+        run_calendar_admin_browser(address, allowed_session, denied_session, "audit_failure")
+            .expect("calendar admin Chromium browser test is enabled");
+    assert_eq!(failed["status"], 503);
+    assert_eq!(
+        fixture.query(
+            "SELECT COUNT(*) FROM booking_weekly_rules WHERE tenant_id = 7 AND room_id = 11 AND weekday = 4 AND starts_at = '09:00:00' AND ends_at = '10:00:00'",
+            vec![],
+        )
+        .rows[0][0],
+        "0",
+        "the schedule mutation must roll back when its audit insert fails"
+    );
     fs::remove_dir_all(directory).unwrap();
 }
 
