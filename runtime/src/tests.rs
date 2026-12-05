@@ -6086,7 +6086,7 @@ table accounts { id: Id primary auto balance: Int required }
 struct Receipt { description: String }
 view ReceiptMail {
     props { description: String }
-    html { <p>{description}</p> }
+    html { <article><p>{description}</p><slot /></article> }
 }
 fn enqueue() uses Email, Database(write) {
     transaction {
@@ -6228,7 +6228,7 @@ fn main() {}
     assert!(payload["html"]
         .as_str()
         .unwrap()
-        .contains("<p>&lt;receipt&gt;</p>"));
+        .contains("<article><p>&lt;receipt&gt;</p></article>"));
     drop(batches);
 
     execute_function_with_host_services_and_capabilities_and_policies(

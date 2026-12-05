@@ -275,10 +275,13 @@ the verified session tenant and operator ID, and transactional schedule audit.
 Chromium/server acceptance covers the manager on MariaDB and PostgreSQL,
 including permission denial, tenant isolation, overlap rejection and audit
 rollback. The authenticated manager issues and revokes booking, cancellation,
-rescheduling and feed tokens with transactional operator audit. The calendar
-release gate remains open for custom notification templates, complete provider
-synchronization/retry/reconciliation, and broader acceptance. The runtime has
-bounded provider-write adapters, but no provider worker. Existing local token
+rescheduling and feed tokens with transactional operator audit. Confirmation,
+cancellation, update and reminder mail use the project-defined typed
+`BookingNotificationMail` view; its HTML can be customized in source and
+runtime rendering strips the empty content slot. The calendar release gate
+remains open for complete provider synchronization/retry/reconciliation and
+broader acceptance. The runtime has bounded provider-write adapters, but no
+provider worker. Existing local token
 tasks remain available to trusted embedding callers. See the
 [calendar plan](release-plans/1.9.7-calendar.en.md).
 
@@ -2794,12 +2797,14 @@ cover unsafe URL forms, DNS answers, address ranges, and redirects. The
 network release gate is checked.
 
 **1.9.7 calendar booking notification slice:** The runnable booking example
-now queues one shared-module confirmation email in the same transaction as
-the reservation. Live MariaDB and PostgreSQL acceptance verifies one message
-per committed booking, no duplicate on idempotent retry, and rollback of the
-outbox row with the business transaction. Later branch work adds
-cancellation/rescheduling messages and transactional reminders; see the
-calendar corrections below. The rest of the calendar gate remains open.
+queues confirmation, cancellation, update and reminder emails through the
+project-defined typed `BookingNotificationMail` view. Applications can
+customize its escaped HTML in source; the runtime strips the view's empty
+content slot before queueing. Live MariaDB and PostgreSQL acceptance verifies
+message rendering, no duplicate on idempotent retry, and rollback of outbox
+rows with business transactions. Reminder queueing remains explicitly started
+by an operator or external scheduler. Complete provider synchronization and
+the worker remain open; see the calendar corrections below.
 
 **1.9.7 storage lifecycle (`storage-lifecycle`):** Tenant storage accounts now
 support `provider_label`, `location`, `operator`, `quota_bytes`, and `active`

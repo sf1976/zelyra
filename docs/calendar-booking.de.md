@@ -330,8 +330,12 @@ führt ihn auf MariaDB und PostgreSQL aus. Slot-API und Terminauswahl im Browser
 sind ebenfalls auf beiden Datenbanken abgenommen, einschließlich lokaler
 Zeitzonenpläne, Datums-Ausnahmen, verbrauchter Tokens und verworfener veralteter
 Vorschläge. Authentifizierte Verwaltung umfasst Ausgabe und Widerruf aller vier
-Tokenfamilien mit verifiziertem Betreiber-Audit auf beiden Datenbanken. Eigene
-Benachrichtigungsvorlagen und ein vollständiger Provider-Worker bleiben offen.
+Tokenfamilien mit verifiziertem Betreiber-Audit auf beiden Datenbanken.
+Bestätigungs-, Storno-, Änderungs- und Erinnerungsmails verwenden die
+projektdefinierte typisierte View `BookingNotificationMail`. Anwendungen können
+deren escaped HTML anpassen; der gemeinsame Renderer entfernt den leeren
+Content-Slot vor dem Einreihen. Vollständige Providersynchronisierung und
+Provider-Worker bleiben offen.
 
 ## Optionale öffentliche Aktionsseite
 
@@ -466,9 +470,10 @@ gelten. Eine Wiederholung liefert false; bestehende Buchungen bleiben erhalten.
 
 Anwendungen können `queue_booking_reminders_with_message` mit Betreff und Text
 aufrufen. Beide müssen nicht leer sein und sind auf 200 beziehungsweise 10.000
-Zeichen begrenzt. Die Standardfunktion behält ihren generischen Text. Der
-Aufrufer liefert den Text; ein Vorlageneditor oder Scheduler entsteht dadurch
-nicht.
+Zeichen begrenzt. Erinnerungen verwenden die projektdefinierte View
+`BookingNotificationMail`, die Anwendungen in ihrem Quelltext anpassen können.
+Der Aufrufer oder ein externer Scheduler muss die Aufgabe starten; einen
+Mandanten-Vorlageneditor gibt es nicht.
 
 Die Idempotenz bindet neben Ressource, Zeitraum und Einheiten auch die
 Kundenadresse. Zeilen aus früheren unveröffentlichten Versionen dieses

@@ -4411,8 +4411,16 @@ fn project_routes_cannot_shadow_calendar_schedule_administration() {
         &lex(r#"page "/__zelyra/calendar/manage" { html { <main>Project page</main> } }"#).unwrap(),
     )
     .unwrap();
-    let wildcard = parse(
+    let wildcard_root =
+        parse(&lex(r#"api POST "/__zelyra/calendar/{resource}" { output String }"#).unwrap())
+            .unwrap();
+    let wildcard_manage = parse(
         &lex(r#"api POST "/__zelyra/calendar/manage/{resource}" { output String }"#).unwrap(),
+    )
+    .unwrap();
+    let wildcard_manage_nested = parse(
+        &lex(r#"api POST "/__zelyra/calendar/manage/{resource}/{action}" { output String }"#)
+            .unwrap(),
     )
     .unwrap();
     let direct_script = parse(
@@ -4441,11 +4449,26 @@ fn project_routes_cannot_shadow_calendar_schedule_administration() {
     for path in [
         calendar_admin::MANAGE_UI_PATH,
         calendar_admin::MANAGE_UI_SCRIPT_PATH,
-        calendar_admin::MANAGE_SCHEDULE_PATH,
     ] {
-        assert!(project_uses_reserved_route(&wildcard, path));
+        assert!(project_uses_reserved_route(&wildcard_root, path));
         assert!(!project_uses_reserved_route(&unrelated, path));
     }
+    for path in [
+        calendar_admin::MANAGE_SCHEDULE_PATH,
+        calendar_admin::MANAGE_TOKENS_UI_PATH,
+        calendar_admin::MANAGE_TOKENS_SCRIPT_PATH,
+    ] {
+        assert!(project_uses_reserved_route(&wildcard_manage, path));
+        assert!(!project_uses_reserved_route(&unrelated, path));
+    }
+    assert!(project_uses_reserved_route(
+        &wildcard_manage_nested,
+        calendar_admin::MANAGE_TOKENS_PATH
+    ));
+    assert!(!project_uses_reserved_route(
+        &unrelated,
+        calendar_admin::MANAGE_TOKENS_PATH
+    ));
 }
 
 #[test]

@@ -416,7 +416,11 @@ impl<'program, 'services> Interpreter<'program, 'services> {
                 "mail_queue_template expects a record for the view",
             ));
         }
-        let html = interpolate_pdf_data(&view.html, &data_value)
+        // A declared view has one default content slot for page composition.
+        // A mail template has no child view to render into that slot, so keep
+        // its markup and data interpolation while removing the empty slot.
+        let template_html = view.html.replace("<slot />", "").replace("<slot/>", "");
+        let html = interpolate_pdf_data(&template_html, &data_value)
             .map_err(|_| self.runtime_error(template.span, "could not render the mail template"))?;
         prepare_mail_queue_query_for_tenant(
             &[

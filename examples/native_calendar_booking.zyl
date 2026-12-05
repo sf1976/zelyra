@@ -3,6 +3,21 @@
 database main { engine: mariadb }
 type TenantId = Id
 
+// Applications can replace this checked view with their own branded markup.
+// The renderer escapes values and the outbox insert remains transactional.
+struct BookingNotificationMailData { booking_id: Id message: String }
+view BookingNotificationMail {
+    props { booking_id: Id message: String }
+    html {
+        <article>
+            <p><strong>Room booking update</strong></p>
+            <p>Booking <strong>{booking_id}</strong></p>
+            <p>{message}</p>
+            <slot />
+        </article>
+    }
+}
+
 table booking_rooms scoped by tenant_id: TenantId {
     id: Id primary auto
     tenant_id: TenantId required
@@ -1194,7 +1209,8 @@ fn reserve_booking(tenant_id: TenantId, room_id: Id, starts_at: Timestamp,
             SELECT id FROM booking_events
             WHERE tenant_id = :tenant_id AND request_key_hash = :request_key_hash
         })
-        mail_queue(customer_email, "Booking confirmed", "Your room booking is confirmed.")
+        mail_queue_template("BookingNotificationMail", customer_email, "Booking confirmed",
+            BookingNotificationMailData { booking_id: booking_id, message: "Your room booking is confirmed." })
         return Ok(booking_id)
     }
 }
@@ -1263,7 +1279,8 @@ fn cancel_booking(tenant_id: TenantId, booking_id: Id) -> Result<Bool, String>
             UPDATE booking_events SET status = 'Cancelled'
             WHERE tenant_id = :tenant_id AND id = :booking_id AND status = 'Confirmed'
         }
-        mail_queue(customer_email, "Booking cancelled", "Your room booking has been cancelled.")
+        mail_queue_template("BookingNotificationMail", customer_email, "Booking cancelled",
+            BookingNotificationMailData { booking_id: booking_id, message: "Your room booking has been cancelled." })
         return Ok(true)
     }
 }
@@ -1482,7 +1499,8 @@ fn queue_booking_reminders_with_message(tenant_id: TenantId, from: Timestamp,
                 WHERE tenant_id = :tenant_id AND id = :booking_id
                   AND status = 'Confirmed' AND reminder_queued = false
             }
-            mail_queue(customer_email, subject, message)
+            mail_queue_template("BookingNotificationMail", customer_email, subject,
+                BookingNotificationMailData { booking_id: booking_id, message: message })
         }
         return Ok(len(rows))
     }
@@ -1575,7 +1593,8 @@ fn reschedule_booking(tenant_id: TenantId, booking_id: Id, target_room_id: Id,
             WHERE tenant_id = :tenant_id AND id = :booking_id AND status = 'Confirmed'
         }
         customer_email = current[0].customer_email
-        mail_queue(customer_email, "Booking updated", "Your room booking time or resource has changed.")
+        mail_queue_template("BookingNotificationMail", customer_email, "Booking updated",
+            BookingNotificationMailData { booking_id: booking_id, message: "Your room booking time or resource has changed." })
         return Ok(true)
     }
 }

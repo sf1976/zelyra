@@ -324,8 +324,11 @@ MariaDB and PostgreSQL. The slot API and browser picker are also accepted on
 both databases, including local time-zone schedules, date exceptions, consumed
 tokens, and stale-suggestion invalidation. Authenticated management covers
 issue/revoke for booking, cancellation, rescheduling and feed tokens, with
-verified-operator audit on both databases. Custom notification templates and a
-complete provider worker remain open.
+verified-operator audit on both databases. Confirmation, cancellation, update
+and reminder messages use the project-defined typed `BookingNotificationMail`
+view. Applications can customize its escaped HTML in source; the shared
+renderer removes the empty content slot before queueing mail. Complete provider
+synchronization and the provider worker remain open.
 
 ## Optional public action page
 
@@ -467,5 +470,6 @@ weekly/date schedule management. Optional routes provide public booking with
 token-scoped free-slot suggestions, cancellation, time-only rescheduling, and a
 bounded iCalendar feed. Authenticated management covers issue/revoke for
 booking, cancellation, rescheduling and feed tokens, with verified-operator
-audit. Custom templates, complete provider synchronization, broader browser
-acceptance, and upgrade review remain release-gate requirements.
+audit. Project-defined typed message templates are implemented and covered by
+the MariaDB/PostgreSQL live tests. Complete provider synchronization, broader
+browser acceptance, and upgrade review remain release-gate requirements.

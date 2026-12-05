@@ -296,9 +296,12 @@ Eine authentifizierte Verwaltung von Wochenregeln und Datums-Ausnahmen nutzt
 jetzt `calendar.manage`, verifizierten Sitzungsmandanten und Betreiber-ID sowie
 transaktionales Plan-Audit. Chromium-/Serverabnahme deckt die Oberfläche auf
 MariaDB und PostgreSQL ab, einschließlich verweigerter Berechtigungen,
-Mandantenisolation, Konfliktregeln und Audit-Rollback. Das Kalender-Release-Gate
-bleibt wegen eigener Nachrichtenvorlagen, vollständiger Providersynchronisierung
-mit Retry/Abgleich sowie breiterer Abnahme offen. Eine authentifizierte
+Mandantenisolation, Konfliktregeln und Audit-Rollback. Bestätigung, Storno,
+Änderung und Erinnerung verwenden die projektdefinierte typisierte View
+`BookingNotificationMail`, deren HTML im Quelltext anpassbar ist; der Renderer
+entfernt den leeren Content-Slot. Das Kalender-Release-Gate bleibt wegen
+vollständiger Providersynchronisierung mit Retry/Abgleich sowie breiterer
+Abnahme offen. Eine authentifizierte
 Verwaltung gibt Buchungs-, Storno-, Umbuchungs- und Feed-Tokens aus und widerruft
 sie mit transaktionalem Betreiber-Audit. Die Laufzeit enthält begrenzte
 Provider-Schreibadapter, aber keinen Provider-Worker. Die übrigen lokalen
@@ -2904,13 +2907,14 @@ Negativtests decken unsichere URL-Formen, DNS-Antworten, Adressbereiche und
 Redirects ab. Das Netzwerk-Release-Gate ist abgehakt.
 
 **1.9.7 Kalender-Benachrichtigung (Teilumfang):** Das ausführbare
-Buchungsbeispiel reiht nun eine Bestätigungsmail über das gemeinsame E-Mail-
-Modul in derselben Transaktion wie die Reservierung ein. Live-Abnahmen auf
-MariaDB und PostgreSQL prüfen genau eine Mail pro bestätigter Buchung, keine
-Duplikat-Mail beim Idempotenz-Retry und Rollback des Outbox-Eintrags zusammen
-mit der Fachtransaktion. Spätere Branch-Schritte ergänzen Storno-/Umbuchungs-
-und Erinnerungsmails; siehe Kalenderkorrekturen unten. Das übrige Kalender-
-Gate bleibt offen.
+Buchungsbeispiel verwendet für Bestätigung, Storno, Änderung und Erinnerung
+die projektdefinierte typisierte View `BookingNotificationMail`. Anwendungen
+können deren escaped HTML im Quelltext anpassen; die Runtime entfernt den
+leeren Content-Slot. Live-Abnahmen auf MariaDB und PostgreSQL prüfen Rendering,
+keine Duplikat-Mail beim Idempotenz-Retry und Rollback der Outbox-Einträge
+zusammen mit der Fachtransaktion. Erinnerungen müssen Betreiber oder externer
+Scheduler ausdrücklich starten. Vollständige Providersynchronisierung und
+Provider-Worker bleiben offen; siehe Kalenderkorrekturen unten.
 
 **1.9.7 Speicher-Lebenszyklus (`storage-lifecycle`):** Mandantenkonten
 unterstützen `provider_label`, `location`, `operator`, `quota_bytes` und

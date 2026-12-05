@@ -1119,6 +1119,10 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
             .unwrap(),
     );
     let outbox_before_first = fixture.outbox_count();
+    let confirmation_messages_before = fixture.query(
+        "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%Your room booking is confirmed.%' AND payload NOT LIKE '%<slot />%'",
+        vec![],
+    ).rows[0][0].parse::<i64>().unwrap();
     let first = fixture.reserve(11, "first");
     assert!(booking_id(&first).is_some(), "{first:?}");
     assert_eq!(fixture.reserve(11, "first"), first);
@@ -1146,6 +1150,14 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         fixture.outbox_count(),
         outbox_before_first + 1,
         "idempotent retry must not duplicate mail"
+    );
+    assert_eq!(
+        fixture.query(
+            "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%Your room booking is confirmed.%' AND payload NOT LIKE '%<slot />%'",
+            vec![],
+        ).rows[0][0].parse::<i64>().unwrap(),
+        confirmation_messages_before + 1,
+        "the configured mail view must render its body and omit the empty view slot"
     );
     assert_denied(
         fixture
@@ -1264,11 +1276,23 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     .is_some());
     let first_booking_id = booking_id(&first).unwrap();
     let outbox_before_cancel = fixture.outbox_count();
+    let cancellation_messages_before = fixture.query(
+        "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%Your room booking has been cancelled.%' AND payload NOT LIKE '%<slot />%'",
+        vec![],
+    ).rows[0][0].parse::<i64>().unwrap();
     assert_eq!(
         fixture.cancel(7, first_booking_id, Some(7)).unwrap(),
         Value::Result(Ok(Box::new(Value::Bool(true))))
     );
     assert_eq!(fixture.outbox_count(), outbox_before_cancel + 1);
+    assert_eq!(
+        fixture.query(
+            "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%Your room booking has been cancelled.%' AND payload NOT LIKE '%<slot />%'",
+            vec![],
+        ).rows[0][0].parse::<i64>().unwrap(),
+        cancellation_messages_before + 1,
+        "the cancellation notification must use the configured mail view"
+    );
     assert_eq!(
         fixture.cancel(7, first_booking_id, Some(7)).unwrap(),
         Value::Result(Ok(Box::new(Value::Bool(false))))
@@ -1295,6 +1319,10 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
     let movable_id = booking_id(&movable).unwrap();
     let moved_range = (START + HOUR, START + 2 * HOUR);
     let outbox_before_reschedule = fixture.outbox_count();
+    let reschedule_messages_before = fixture.query(
+        "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%Your room booking time or resource has changed.%' AND payload NOT LIKE '%<slot />%'",
+        vec![],
+    ).rows[0][0].parse::<i64>().unwrap();
     assert_eq!(
         fixture
             .reschedule(7, movable_id, moved_range, Some(7))
@@ -1302,6 +1330,14 @@ fn native_calendar_booking_serializes_capacity_retries_and_rollback() {
         Value::Result(Ok(Box::new(Value::Bool(true))))
     );
     assert_eq!(fixture.outbox_count(), outbox_before_reschedule + 1);
+    assert_eq!(
+        fixture.query(
+            "SELECT COUNT(*) FROM _zelyra_outbox WHERE payload LIKE '%Your room booking time or resource has changed.%' AND payload NOT LIKE '%<slot />%'",
+            vec![],
+        ).rows[0][0].parse::<i64>().unwrap(),
+        reschedule_messages_before + 1,
+        "the rescheduling notification must use the configured mail view"
+    );
     assert_eq!(
         fixture
             .reschedule(7, movable_id, moved_range, Some(7))
