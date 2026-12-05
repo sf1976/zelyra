@@ -2804,8 +2804,9 @@ network release gate is checked.
 now queues one shared-module confirmation email in the same transaction as
 the reservation. Live MariaDB and PostgreSQL acceptance verifies one message
 per committed booking, no duplicate on idempotent retry, and rollback of the
-outbox row with the business transaction. Cancellation/reminder mail and the
-rest of the calendar gate remain open.
+outbox row with the business transaction. Later branch work adds
+cancellation/rescheduling messages and transactional reminders; see the
+calendar corrections below. The rest of the calendar gate remains open.
 
 **1.9.7 storage lifecycle (`storage-lifecycle`):** Tenant storage accounts now
 support `provider_label`, `location`, `operator`, `quota_bytes`, and `active`
@@ -2832,14 +2833,16 @@ TLS SMTP sink with `.ics` attachments, graphical delivery admin UI
 **1.9.7 calendar corrections:** The booking example binds customer email to
 its idempotency hash. Month counts use the declared occupying states, and
 cross-day event labels include dates. Existing example hashes require upgrade
-consideration; public calendar UI, provider synchronization and browser acceptance remain open.
+consideration; public calendar UI and provider synchronization remain open.
+Chromium checks authenticated views without JavaScript and public JSON routes
+on both databases; acceptance of an interactive public interface remains open.
 
 The calendar example also accepts caller-provided reminder subject and body via
 `queue_booking_reminders_with_message`; this does not add a template editor.
 
 Authenticated calendar views can export their selected window with `format=ical`;
 the export uses tenant authorization and audit, omits customer data, and does
-not implement public feed tokens or provider synchronization.
+not replace the optional token-bound public feed or provider synchronization.
 
 The calendar example can add and deactivate tenant-bound weekly availability
 rules using the booking resource lock. The calling application must enforce
@@ -2854,15 +2857,15 @@ checks token consumption, booking and audit in one transaction on MariaDB and
 PostgreSQL. Separate trusted-tenant cancellation-token building blocks bind one
 booking and atomically consume the token with cancellation, audit and outbox.
 Operators can issue, list and revoke cancellation tokens locally by ID; local
-commands do not authenticate the operator. Public calendar UI and feed links
-remain open.
+commands do not authenticate the operator. Public booking UI and direct feed
+subscription URLs remain open.
 The [provider adapter](calendar-provider.en.md) offers embedding callers
 bounded Google/Microsoft event creation and conditional Google updates with
 mock-host coverage. It is not yet a complete synchronized, audited worker.
 
 An independently enabled public cancellation endpoint resolves one booking from a
 single-use token and commits cancellation, token use and audit together. Public
-calendar UI and feed links remain open.
+booking UI and direct feed subscription URLs remain open.
 
 Trusted-tenant rescheduling tokens bind one booking and commit token consumption
 with the checked reschedule, audit and outbox. Local operator commands can issue,
@@ -2873,7 +2876,7 @@ resource at redemption; older unreleased example schemas require a reviewed migr
 
 An independently enabled public endpoint permits time-only rescheduling on the
 resource bound to the single-use token; tenant, booking and resource IDs are
-resolved server-side. Public feed links and full provider synchronization remain
+resolved server-side. Direct feed subscription URLs and full provider synchronization remain
 open.
 
 Feed-token operator primitives issue resource-bound hash-only tokens with
@@ -2885,4 +2888,6 @@ direct subscription URL.
 
 Direct authenticated calendar navigation accepts narrowly checked top-level
 Fetch Metadata; cross-site and mutating requests remain protected. Chromium
-checks views, print and tenant isolation without JavaScript on both databases.
+checks views, print and tenant isolation without JavaScript on both databases,
+and checks public booking, rescheduling, cancellation and feed requests in a
+real browser.

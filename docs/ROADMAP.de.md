@@ -2921,8 +2921,9 @@ Buchungsbeispiel reiht nun eine Bestätigungsmail über das gemeinsame E-Mail-
 Modul in derselben Transaktion wie die Reservierung ein. Live-Abnahmen auf
 MariaDB und PostgreSQL prüfen genau eine Mail pro bestätigter Buchung, keine
 Duplikat-Mail beim Idempotenz-Retry und Rollback des Outbox-Eintrags zusammen
-mit der Fachtransaktion. Storno-/Erinnerungsmails und das restliche
-Kalender-Gate bleiben offen.
+mit der Fachtransaktion. Spätere Branch-Schritte ergänzen Storno-/Umbuchungs-
+und Erinnerungsmails; siehe Kalenderkorrekturen unten. Das übrige Kalender-
+Gate bleibt offen.
 
 **1.9.7 Speicher-Lebenszyklus (`storage-lifecycle`):** Mandantenkonten
 unterstützen `provider_label`, `location`, `operator`, `quota_bytes` und
@@ -2951,16 +2952,18 @@ lokaler TLS-SMTP-Sink mit `.ics`-Anhang, grafische Verwaltungsansicht
 **1.9.7 Kalenderkorrekturen:** Das Buchungsbeispiel bindet die Kundenadresse an
 den Idempotenz-Hash. Monatszahlen verwenden die deklarierten belegenden Zustände;
 Ereignisse über Tagesgrenzen zeigen Datumsangaben. Bestehende Beispiel-Hashes
-erfordern eine Upgrade-Betrachtung; öffentliche Kalender-UI, Anbietersynchronisierung und
-Browserabnahme bleiben offen.
+erfordern eine Upgrade-Betrachtung; öffentliche Kalender-UI und
+Anbietersynchronisierung bleiben offen. Chromium prüft authentifizierte
+Ansichten ohne JavaScript sowie öffentliche JSON-Routen auf beiden Datenbanken;
+die Abnahme einer interaktiven öffentlichen Oberfläche bleibt offen.
 
 Das Kalenderbeispiel akzeptiert über `queue_booking_reminders_with_message`
 auch vom Aufrufer gelieferte Betreff- und Erinnerungstexte; ein Vorlageneditor
 ist damit nicht enthalten.
 
 Authentifizierte Kalenderansichten exportieren ihren Zeitraum mit `format=ical`;
-der Export nutzt Mandantenrechte und Audit, lässt Kundendaten weg und ergänzt
-weder öffentliche Feed-Tokens noch Anbieter-Synchronisierung.
+der Export nutzt Mandantenrechte und Audit, lässt Kundendaten weg und ersetzt
+nicht den optionalen tokengebundenen öffentlichen Feed oder die Anbietersynchronisierung.
 
 Das Kalenderbeispiel kann mandantengebundene Wochenregeln unter derselben
 Ressourcensperre wie Buchungen anlegen und deaktivieren. Die aufrufende
@@ -2976,14 +2979,15 @@ und PostgreSQL. Separate Stornotoken-Bausteine für geprüfte Mandanten binden
 eine Buchung und verbrauchen das Token atomar mit Stornierung, Audit und Outbox.
 Betreiber können Stornotokens lokal ausgeben, auflisten und per ID widerrufen;
 die lokalen Befehle authentifizieren den Betreiber nicht. Öffentliche
-Verwaltungs- und Feed-Links bleiben offen.
+Buchungsoberfläche und direkte Feed-Abonnement-URLs bleiben offen.
 Der [Anbieteradapter](calendar-provider.de.md) bietet Embedding-Aufrufern
 begrenzte Google-/Microsoft-Terminanlage und bedingte Google-Änderungen mit
 Mock-Host-Abnahme. Ein vollständiger synchronisierender, auditierter Worker fehlt.
 
 Ein unabhängig aktivierbarer öffentlicher Stornierungsendpunkt löst eine Buchung
 aus einem einmaligen Token auf und committet Stornierung, Tokenverbrauch und
-Audit gemeinsam. Eine öffentliche Kalender-UI und Feed-Links bleiben offen.
+Audit gemeinsam. Öffentliche Buchungsoberfläche und direkte
+Feed-Abonnement-URLs bleiben offen.
 
 Umbuchungstokens für geprüfte Mandanten binden eine Buchung und verbrauchen das
 Token gemeinsam mit geprüfter Umbuchung, Audit und Outbox. Lokale Befehle
@@ -2996,8 +3000,8 @@ Migration.
 
 Ein unabhängig aktivierbarer öffentlicher Endpunkt erlaubt zeitliche Umbuchung
 auf die im Einmal-Token gebundene Ressource; Mandanten-, Buchungs- und
-Ressourcen-IDs werden serverseitig ermittelt. Öffentliche Feed-Links und die
-vollständige Anbietersynchronisierung bleiben offen.
+Ressourcen-IDs werden serverseitig ermittelt. Direkte Feed-Abonnement-URLs und
+die vollständige Anbietersynchronisierung bleiben offen.
 
 Feed-Token-Betreiberbausteine geben ressourcengebundene Tokens mit
 Hashspeicherung, 15 Minuten Ablauf und auditiertem Widerruf aus; direkte
@@ -3010,4 +3014,5 @@ gültige Bearer ist keine direkte Abonnement-URL.
 Die direkte authentifizierte Kalendernavigation akzeptiert eng geprüfte Fetch
 Metadata für Aufrufe auf oberster Ebene; fremde und schreibende Anfragen bleiben
 geschützt. Chromium prüft Ansichten, Druck und Mandantentrennung ohne JavaScript
-auf beiden Datenbanken.
+auf beiden Datenbanken und öffentliche Buchungs-, Umbuchungs-, Stornierungs-
+und Feed-Anfragen in einem echten Browser.
